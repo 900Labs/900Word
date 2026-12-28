@@ -103,7 +103,7 @@ python3 scripts/check-linux-choosers.py target/debug/examples/native_choosers
 /usr/bin/python3 scripts/check-linux-accessibility.py target/debug/nine-hundred-word
 ```
 
-The chooser test cancels Save As and Open, verifies the draft and Undo history, then saves and reopens a formatted ODT. Wait for the editor to leave its busy state after Undo and Redo. Visible formatting can change before the file state refresh finishes. The accessibility test uses XTest and reads the native AT-SPI tree to verify the dialog description, focus, Tab order, caret and selection. Spoken screen-reader output requires a separate check.
+The chooser test cancels Save As and Open, verifies the draft and Undo history, then saves and reopens a formatted ODT. Wait for the editor to leave its busy state after Undo and Redo. Visible formatting can change before the file state refresh finishes. On X11 the driver retries a window search up to twice if a transient window disappears during `X_QueryTree`. A failed search never counts as dismissal. The accessibility test uses XTest and reads the native AT-SPI tree to verify the dialog description, focus, Tab order, caret and selection. Spoken screen-reader output requires a separate check.
 
 ### Additional source checks
 

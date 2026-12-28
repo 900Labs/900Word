@@ -36,7 +36,15 @@ def stop(process):
 
 
 def xdotool(env, *args, allow_no_match=False):
-    result = subprocess.run(["xdotool", *args], env=env, text=True, capture_output=True, timeout=5)
+    # GTK can destroy a transient window during X_QueryTree. Repeat only the
+    # read-only search. A failed tree walk cannot establish dialog dismissal.
+    for attempt in range(3):
+        result = subprocess.run(["xdotool", *args], env=env, text=True, capture_output=True, timeout=5)
+        if (result.returncode and args[0] == "search" and "BadWindow" in result.stderr
+                and "X_QueryTree" in result.stderr and attempt < 2):
+            time.sleep(0.05)
+            continue
+        break
     if result.returncode == 1 and allow_no_match and not result.stderr.strip():
         return ""
     if result.returncode:
