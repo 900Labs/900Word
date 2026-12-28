@@ -2,7 +2,9 @@
 
 900Word targets low-resource environments, but the project will publish measured budgets rather than claiming historical AbiWord-class memory use.
 
-Initial budgets to measure before public release:
+The [v0.2.0 audit](AUDIT-v0.2.0.md#history-memory) measured a standalone Rust history process with 100 edits at 4.1 MiB peak for text and 119.9 MiB with one unchanged 1,180,583-byte image. Repeat that comparison after changes to snapshot ownership. Measure the complete application separately, including the WebView.
+
+## Measurements before binary distribution
 
 - Cold startup time.
 - Idle memory.
