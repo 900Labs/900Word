@@ -6,10 +6,10 @@ use std::fmt::Display;
 use std::io::{Cursor, Read, Write};
 use thiserror::Error;
 use word_core::{
-    normalize_comment_author, sanitize_table_cell_background_color, sanitize_table_column_widths,
-    validate_comment_body, validate_comment_id, validate_note_body, validate_note_id,
-    validate_note_label, validate_note_reference, validate_tracked_change_id, AssetRef, Block,
-    CommentThread, Document, DocumentWarning, Heading, ImageAlignment, ImageBlock,
+    jpeg_dimensions, normalize_comment_author, sanitize_table_cell_background_color,
+    sanitize_table_column_widths, validate_comment_body, validate_comment_id, validate_note_body,
+    validate_note_id, validate_note_label, validate_note_reference, validate_tracked_change_id,
+    AssetRef, Block, CommentThread, Document, DocumentWarning, Heading, ImageAlignment, ImageBlock,
     ImagePresentation, Inline, InlineMark, InlineNoteReference, InlineStyle, ListBlock,
     ListDefinition, ListItem, Note, NoteKind, PageField, PageRegion, PageRegionBlock,
     PageRegionKind, PageRegionParagraph, PageRegions, PageSetup, Paragraph, ParagraphAlignment,
@@ -28,7 +28,7 @@ const UNORDERED_LIST_STYLE: &str = "900w-unordered";
 const IMAGE_PARAGRAPH_STYLE: &str = "900w-image";
 const TOC_PARAGRAPH_STYLE: &str = "900w-toc";
 const PAGE_LAYOUT_STYLE: &str = "900w-page-layout";
-const MASTER_PAGE_STYLE: &str = "900w-master-page";
+const MASTER_PAGE_STYLE: &str = "Standard";
 const MAX_IMAGE_DIMENSION: u32 = 16384;
 const MAX_IMAGE_PIXELS: u64 = 64_000_000;
 
@@ -79,6 +79,8 @@ pub enum OdtError {
     ExpandedSizeTooLarge,
     #[error("unsafe package path: {name}")]
     UnsafePath { name: String },
+    #[error("package directory contains data: {name}")]
+    NonEmptyDirectory { name: String },
     #[error("symlink package entry is not allowed: {name}")]
     SymlinkEntry { name: String },
     #[error("encrypted package entry is not allowed: {name}")]
@@ -111,6 +113,13 @@ struct AssetPayload {
 }
 
 pub fn write_odt_bytes(document: &Document) -> Result<Vec<u8>, OdtError> {
+    write_odt_bytes_with_limits(document, PackageLimits::default())
+}
+
+pub fn write_odt_bytes_with_limits(
+    document: &Document,
+    limits: PackageLimits,
+) -> Result<Vec<u8>, OdtError> {
     if document
         .sections
         .iter()
@@ -119,37 +128,57 @@ pub fn write_odt_bytes(document: &Document) -> Result<Vec<u8>, OdtError> {
         return Err(OdtError::ReadOnlyPageRegion);
     }
 
+    let assets = image_assets_in_document(document)?;
+    validate_entry_count(5 + assets.len(), limits)?;
+    let mut expanded_size = 0;
+    let mut pictures = Vec::with_capacity(assets.len());
+    for asset in assets {
+        let path = asset_package_path(asset)?;
+        account_entry_size(&path, asset.bytes.len() as u64, &mut expanded_size, limits)?;
+        validate_image_asset(asset)?;
+        pictures.push((path, asset));
+    }
+
     let cursor = Cursor::new(Vec::new());
     let mut writer = ZipWriter::new(cursor);
 
+    account_entry_size(
+        "mimetype",
+        ODT_MIME_TYPE.len() as u64,
+        &mut expanded_size,
+        limits,
+    )?;
     writer.start_file(
         "mimetype",
         SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
     )?;
     writer.write_all(ODT_MIME_TYPE.as_bytes())?;
 
-    let compressed = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-    writer.start_file("content.xml", compressed)?;
-    writer.write_all(render_content_xml(document)?.as_bytes())?;
+    let mut write_xml = |name, xml: String| -> Result<(), OdtError> {
+        account_entry_size(name, xml.len() as u64, &mut expanded_size, limits)?;
+        validate_xml_preflight(name, &xml, limits)?;
+        writer.start_file(name, deflated_options())?;
+        writer.write_all(xml.as_bytes())?;
+        Ok(())
+    };
+    write_xml("content.xml", render_content_xml(document)?)?;
+    write_xml("meta.xml", render_meta_xml(document))?;
+    write_xml("styles.xml", render_styles_xml(document))?;
+    write_xml("META-INF/manifest.xml", render_manifest_xml(document)?)?;
 
-    writer.start_file("meta.xml", compressed)?;
-    writer.write_all(render_meta_xml(document).as_bytes())?;
-
-    writer.start_file("styles.xml", compressed)?;
-    writer.write_all(render_styles_xml(document).as_bytes())?;
-
-    writer.start_file("META-INF/manifest.xml", compressed)?;
-    writer.write_all(render_manifest_xml(document)?.as_bytes())?;
-
-    for asset in image_assets_in_document(document)? {
-        validate_image_asset(asset)?;
-        let path = asset_package_path(asset)?;
+    let compressed = deflated_options();
+    for (path, asset) in pictures {
         writer.start_file(path, compressed)?;
         writer.write_all(&asset.bytes)?;
     }
 
-    let cursor = writer.finish()?;
-    Ok(cursor.into_inner())
+    let bytes = writer.finish()?.into_inner();
+    validate_package_size(&bytes, limits)?;
+    Ok(bytes)
+}
+
+fn deflated_options() -> SimpleFileOptions {
+    SimpleFileOptions::default().compression_method(CompressionMethod::Deflated)
 }
 
 pub fn read_odt_bytes(bytes: &[u8]) -> Result<Document, OdtError> {
@@ -267,16 +296,12 @@ fn read_entry_string(
 }
 
 pub fn validate_odt_package(bytes: &[u8], limits: PackageLimits) -> Result<(), OdtError> {
-    if bytes.len() as u64 > limits.max_package_size {
-        return Err(OdtError::PackageTooLarge);
-    }
+    validate_package_size(bytes, limits)?;
 
     let cursor = Cursor::new(bytes);
     let mut archive = ZipArchive::new(cursor)?;
     let entry_count = archive.len();
-    if entry_count > limits.max_entries {
-        return Err(OdtError::TooManyEntries { count: entry_count });
-    }
+    validate_entry_count(entry_count, limits)?;
 
     let mut expanded_size = 0_u64;
     let mut actual_expanded = 0_u64;
@@ -286,30 +311,31 @@ pub fn validate_odt_package(bytes: &[u8], limits: PackageLimits) -> Result<(), O
     for index in 0..entry_count {
         let mut file = archive.by_index(index)?;
         let name = file.name()?.into_owned();
-        validate_entry_path(&name, limits)?;
+        if file.is_dir() {
+            let path = name.strip_suffix('/').unwrap_or(&name);
+            validate_entry_path(path, limits)?;
+            validate_entry_kind(&name)?;
+            validate_entry_kind(path)?;
+            validate_entry_mode(&file, &name)?;
+            if index == 0 {
+                return Err(OdtError::InvalidMimeType);
+            }
+            if file.size() != 0 {
+                return Err(OdtError::NonEmptyDirectory { name });
+            }
+            read_entry_bytes(&mut file, 0, &name)?;
+            continue;
+        }
+        account_entry_size(&name, file.size(), &mut expanded_size, limits)?;
         if index == 0 && name != "mimetype" {
             return Err(OdtError::InvalidMimeType);
         }
         validate_entry_mode(&file, &name)?;
-        validate_entry_kind(&name)?;
-
-        if file.size() > limits.max_entry_size {
-            return Err(OdtError::EntryTooLarge { name });
-        }
         let entry_byte_limit = if name.starts_with("Pictures/") {
             limits.max_image_size
         } else {
             limits.max_entry_size
         };
-        if name.starts_with("Pictures/") && file.size() > limits.max_image_size {
-            return Err(OdtError::ImageTooLarge { name });
-        }
-
-        expanded_size = expanded_size.saturating_add(file.size());
-        if expanded_size > limits.max_total_expanded_size {
-            return Err(OdtError::ExpandedSizeTooLarge);
-        }
-
         let entry_len: u64;
         match name.as_str() {
             "content.xml" => {
@@ -359,6 +385,41 @@ pub fn validate_odt_package(bytes: &[u8], limits: PackageLimits) -> Result<(), O
         return Err(OdtError::InvalidMimeType);
     }
 
+    Ok(())
+}
+
+fn validate_package_size(bytes: &[u8], limits: PackageLimits) -> Result<(), OdtError> {
+    if bytes.len() as u64 > limits.max_package_size {
+        return Err(OdtError::PackageTooLarge);
+    }
+    Ok(())
+}
+
+fn validate_entry_count(count: usize, limits: PackageLimits) -> Result<(), OdtError> {
+    if count > limits.max_entries {
+        return Err(OdtError::TooManyEntries { count });
+    }
+    Ok(())
+}
+
+fn account_entry_size(
+    name: &str,
+    size: u64,
+    expanded_size: &mut u64,
+    limits: PackageLimits,
+) -> Result<(), OdtError> {
+    validate_entry_path(name, limits)?;
+    validate_entry_kind(name)?;
+    if size > limits.max_entry_size {
+        return Err(OdtError::EntryTooLarge { name: name.into() });
+    }
+    if name.starts_with("Pictures/") && size > limits.max_image_size {
+        return Err(OdtError::ImageTooLarge { name: name.into() });
+    }
+    *expanded_size = expanded_size.saturating_add(size);
+    if *expanded_size > limits.max_total_expanded_size {
+        return Err(OdtError::ExpandedSizeTooLarge);
+    }
     Ok(())
 }
 
@@ -529,6 +590,17 @@ fn render_automatic_styles(document: &Document) -> String {
         output.push_str(&render_text_style(&name));
     }
 
+    let mut column_widths = BTreeSet::new();
+    for section in &document.sections {
+        collect_table_width_styles(&section.blocks, &mut column_widths);
+    }
+    for width in column_widths {
+        output.push_str(&format!(
+            "<style:style style:name=\"900w-column-{width}\" style:family=\"table-column\">\
+             <style:table-column-properties style:rel-column-width=\"{width}*\"/>\
+             </style:style>"
+        ));
+    }
     output.push_str("</office:automatic-styles>");
     output
 }
@@ -747,9 +819,29 @@ fn render_list(list: &ListBlock, document: &Document, output: &mut String) -> Re
 }
 
 fn render_table(table: &Table, document: &Document, output: &mut String) -> Result<(), OdtError> {
+    let widths = table.sanitized_column_widths();
     output.push_str("<table:table");
-    output.push_str(&table_column_widths_attr(table));
+    if let Some(widths) = &widths {
+        output.push_str(&table_column_widths_attr(widths));
+    }
     output.push('>');
+    if let Some(widths) = &widths {
+        for width in widths {
+            output.push_str(&format!(
+                "<table:table-column table:style-name=\"900w-column-{width}\"/>"
+            ));
+        }
+    } else if let Some(count) = table
+        .rows
+        .iter()
+        .map(|row| row.cells.len())
+        .max()
+        .filter(|count| *count > 0)
+    {
+        output.push_str(&format!(
+            "<table:table-column table:number-columns-repeated=\"{count}\"/>"
+        ));
+    }
     for row in &table.rows {
         output.push_str("<table:table-row>");
         for cell in &row.cells {
@@ -767,16 +859,34 @@ fn render_table(table: &Table, document: &Document, output: &mut String) -> Resu
     Ok(())
 }
 
-fn table_column_widths_attr(table: &Table) -> String {
-    let Some(widths) = table.sanitized_column_widths() else {
-        return String::new();
-    };
+fn table_column_widths_attr(widths: &[u16]) -> String {
     let value = widths
         .iter()
         .map(u16::to_string)
         .collect::<Vec<_>>()
         .join(",");
     format!(" word900:column-widths=\"{}\"", escape_xml(&value))
+}
+
+fn collect_table_width_styles(blocks: &[Block], widths: &mut BTreeSet<u16>) {
+    for block in blocks {
+        match block {
+            Block::Table(table) => {
+                widths.extend(table.sanitized_column_widths().into_iter().flatten());
+                for row in &table.rows {
+                    for cell in &row.cells {
+                        collect_table_width_styles(&cell.blocks, widths);
+                    }
+                }
+            }
+            Block::List(list) => {
+                for item in &list.items {
+                    collect_table_width_styles(&item.blocks, widths);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn table_cell_presentation_attrs(presentation: &TableCellPresentation) -> String {
@@ -836,18 +946,23 @@ fn render_image(
         })?;
     let href = asset_package_path(asset)?;
     let alt = image.alt_text.as_deref().unwrap_or_default();
-    let caption_attr = image
+    let caption = image
         .presentation
         .caption
         .as_deref()
+        .filter(|caption| !caption.trim().is_empty());
+    let caption_attr = caption
         .map(|caption| format!(" word900:caption=\"{}\"", escape_xml(caption)))
+        .unwrap_or_default();
+    let visible_caption_attr = caption
+        .map(|_| " word900:visible-caption=\"true\"")
         .unwrap_or_default();
     let scale = image.presentation.scale_percent.clamp(25, 200);
     output.push_str(&format!(
-        "<text:p text:style-name=\"{IMAGE_PARAGRAPH_STYLE}\">\
+        "<text:p text:style-name=\"{IMAGE_PARAGRAPH_STYLE}\"{visible_caption_attr}>\
          <draw:frame draw:name=\"{}\" svg:title=\"{}\" word900:alignment=\"{}\" word900:scale-percent=\"{}\"{}>\
          <draw:image xlink:href=\"{}\" xlink:type=\"simple\" xlink:show=\"embed\" xlink:actuate=\"onLoad\"/>\
-         </draw:frame></text:p>",
+         </draw:frame>",
         escape_xml(&image.asset_id),
         escape_xml(alt),
         image_alignment_name(image.presentation.alignment),
@@ -855,6 +970,13 @@ fn render_image(
         caption_attr,
         escape_xml(&href)
     ));
+    if let Some(caption) = caption {
+        for line in caption.split('\n') {
+            output.push_str("<text:line-break/>");
+            output.push_str(&escape_xml(line));
+        }
+    }
+    output.push_str("</text:p>");
     Ok(())
 }
 
@@ -1034,9 +1156,14 @@ fn open_new_comments(
 
 fn render_annotation_start(comment: &CommentThread) -> String {
     let resolved = if comment.resolved { "true" } else { "false" };
+    let body = comment
+        .body
+        .split('\n')
+        .map(|line| format!("<text:p>{}</text:p>", escape_xml(line)))
+        .collect::<String>();
     format!(
         "<office:annotation office:name=\"{}\" word900:comment-id=\"{}\" word900:resolved=\"{}\">\
-         <dc:creator>{}</dc:creator><dc:date>{}</dc:date><text:p>{}</text:p>\
+         <dc:creator>{}</dc:creator><dc:date>{}</dc:date>{body}\
          </office:annotation>",
         escape_xml(&comment.id),
         escape_xml(&comment.id),
@@ -1048,7 +1175,6 @@ fn render_annotation_start(comment: &CommentThread) -> String {
                 .display_with_offset(Offset::UTC)
                 .to_string()
         ),
-        escape_xml(&comment.body)
     )
 }
 
@@ -1109,22 +1235,46 @@ fn render_styles_xml(document: &Document) -> String {
     ));
 
     if let Some(section) = document.sections.first() {
-        render_page_region("style:header", &section.page_regions.header, &mut output);
-        render_page_region("style:footer", &section.page_regions.footer, &mut output);
-        render_page_region(
-            "style:header-first",
-            &section.page_regions.first_header,
+        let regions = &section.page_regions;
+        render_page_region("style:header", &regions.header, &mut output);
+        render_page_region("style:footer", &regions.footer, &mut output);
+        render_first_page_region(
+            "header-first",
+            &regions.first_header,
+            &regions.header,
+            regions.different_first_page,
             &mut output,
         );
-        render_page_region(
-            "style:footer-first",
-            &section.page_regions.first_footer,
+        render_first_page_region(
+            "footer-first",
+            &regions.first_footer,
+            &regions.footer,
+            regions.different_first_page,
             &mut output,
         );
     }
 
     output.push_str("</style:master-page></office:master-styles></office:document-styles>");
     output
+}
+
+fn render_first_page_region(
+    name: &str,
+    first: &PageRegion,
+    regular: &PageRegion,
+    different_first_page: bool,
+    output: &mut String,
+) {
+    if different_first_page {
+        if first.blocks.is_empty() && !regular.blocks.is_empty() {
+            output.push_str(&format!("<style:{name}/>"));
+        } else {
+            render_page_region(&format!("style:{name}"), first, output);
+        }
+    } else {
+        // Keep the editable content for re-enabling the first-page region.
+        render_page_region(&format!("word900:{name}"), first, output);
+    }
 }
 
 fn render_page_region(tag: &str, region: &PageRegion, output: &mut String) {
@@ -1225,7 +1375,7 @@ fn asset_package_path(asset: &AssetRef) -> Result<String, OdtError> {
 
 fn validate_image_asset(asset: &AssetRef) -> Result<&'static str, OdtError> {
     let detected =
-        detect_image_media_type(&asset.bytes).ok_or_else(|| OdtError::UnsupportedImageType {
+        validate_image_payload(&asset.bytes).ok_or_else(|| OdtError::UnsupportedImageType {
             name: asset.id.clone(),
         })?;
     if asset.media_type != detected || asset.byte_len != asset.bytes.len() {
@@ -1339,14 +1489,15 @@ fn parse_content_xml(
     let mut reader = Reader::from_str(content);
     reader.config_mut().trim_text(false);
 
-    let mut state = ParseState::new(asset_payloads);
+    let annotations = scan_annotation_ids(content)?;
+    let mut state = ParseState::new(asset_payloads, annotations);
     loop {
         match reader
             .read_event()
             .map_err(|err| xml_error("content.xml", err))?
         {
-            Event::Start(start) => state.start(&start)?,
-            Event::Empty(start) => state.empty(&start)?,
+            Event::Start(start) => state.start(&start, reader.buffer_position())?,
+            Event::Empty(start) => state.empty(&start, reader.buffer_position())?,
             Event::End(end) => state.end(end.name().as_ref())?,
             Event::Text(text) => {
                 state.text(
@@ -1362,6 +1513,15 @@ fn parse_content_xml(
                         .map_err(|err| xml_error("content.xml", err))?,
                 );
             }
+            Event::GeneralRef(reference) => {
+                if let Some(text) = decode_general_ref(
+                    &reference
+                        .xml10_content()
+                        .map_err(|err| xml_error("content.xml", err))?,
+                ) {
+                    state.text(&text);
+                }
+            }
             Event::DocType(_) => {
                 return Err(OdtError::XmlEntityDeclaration {
                     name: "content.xml".to_string(),
@@ -1375,6 +1535,103 @@ fn parse_content_xml(
     Ok(state.into_document())
 }
 
+#[derive(Debug, Default)]
+struct AnnotationIds {
+    reserved: BTreeSet<String>,
+    range_markers: BTreeSet<u64>,
+}
+
+fn scan_annotation_ids(content: &str) -> Result<AnnotationIds, OdtError> {
+    let mut ids = AnnotationIds::default();
+    let mut pending = BTreeMap::<String, Vec<(u64, bool)>>::new();
+    let mut reader = Reader::from_str(content);
+    let mut hidden_depth = 0_usize;
+    loop {
+        let start = match reader
+            .read_event()
+            .map_err(|err| xml_error("content.xml", err))?
+        {
+            Event::Start(start) => {
+                if hidden_depth > 0 {
+                    hidden_depth += 1;
+                } else if local_name(start.name().as_ref()) == b"section"
+                    && !section_is_visible(&start)?
+                {
+                    hidden_depth = 1;
+                }
+                start
+            }
+            Event::Empty(start) => start,
+            Event::End(_) => {
+                hidden_depth = hidden_depth.saturating_sub(1);
+                continue;
+            }
+            Event::Eof => return Ok(ids),
+            _ => continue,
+        };
+        let visible = hidden_depth == 0;
+        let position = reader.buffer_position();
+        match local_name(start.name().as_ref()) {
+            b"annotation" => {
+                let name = attr_value(&start, b"name")?;
+                if let Some(name) = &name {
+                    pending
+                        .entry(name.clone())
+                        .or_default()
+                        .push((position, visible));
+                }
+                if visible {
+                    for value in [attr_value_exact(&start, b"word900:comment-id")?, name]
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Ok(id) = validate_comment_id(&value) {
+                            ids.reserved.insert(id);
+                        }
+                    }
+                }
+            }
+            b"annotation-end" => {
+                if let Some(name) = attr_value(&start, b"name")? {
+                    if let Some((opening_position, true)) =
+                        pending.get_mut(&name).and_then(Vec::pop)
+                    {
+                        if visible {
+                            ids.range_markers.extend([opening_position, position]);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn section_is_visible(start: &BytesStart<'_>) -> Result<bool, OdtError> {
+    // Conditions can reference state the importer cannot evaluate. Unknown visibility
+    // values also suppress the section so a recipient only sees known-visible content.
+    for attr in start.attributes().with_checks(true) {
+        let attr = attr.map_err(|err| xml_error("content.xml", err))?;
+        let name = local_name(attr.key.as_ref());
+        if name == b"condition" {
+            return Ok(false);
+        }
+        let visible_value = match name {
+            b"display" => "true",
+            b"visibility" => "visible",
+            b"is-hidden" => "false",
+            _ => continue,
+        };
+        let value = attr
+            .decoded_and_normalized_value(XmlVersion::Implicit1_0, start.decoder())
+            .map_err(|err| xml_error("content.xml", err))?;
+        if value.trim() != visible_value {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn prune_unanchored_imported_comments(document: &mut Document) {
     if document.comments.is_empty() {
         return;
@@ -1383,7 +1640,15 @@ fn prune_unanchored_imported_comments(document: &mut Document) {
     for section in &document.sections {
         collect_imported_comment_anchor_ids_from_blocks(&section.blocks, &mut anchored);
     }
+    let before = document.comments.len();
     document.comments.retain(|id, _| anchored.contains(id));
+    if document.comments.len() != before {
+        document.warnings.push(DocumentWarning {
+            code: "odt_unanchored_comment".to_string(),
+            message: "Comments without a supported text range were omitted during import"
+                .to_string(),
+        });
+    }
 }
 
 fn collect_imported_comment_anchor_ids_from_blocks(blocks: &[Block], ids: &mut BTreeSet<String>) {
@@ -1466,6 +1731,19 @@ fn parse_page_regions_xml(styles: &str) -> Result<ParsedPageRegions, OdtError> {
                     }
                 }
             }
+            Event::GeneralRef(reference) => {
+                if state.unsupported_depth == 0 {
+                    if let Some(active) = state.active_text.as_mut() {
+                        if let Some(text) = decode_general_ref(
+                            &reference
+                                .xml10_content()
+                                .map_err(|err| xml_error("styles.xml", err))?,
+                        ) {
+                            active.text.push_str(&text);
+                        }
+                    }
+                }
+            }
             Event::DocType(_) => {
                 return Err(OdtError::XmlEntityDeclaration {
                     name: "styles.xml".to_string(),
@@ -1485,6 +1763,7 @@ fn parse_page_regions_xml(styles: &str) -> Result<ParsedPageRegions, OdtError> {
 #[derive(Debug, Default)]
 struct PageRegionParseState {
     regions: PageRegions,
+    different_first_page_setting: Option<bool>,
     warnings: Vec<DocumentWarning>,
     active_region: Option<PageRegionKind>,
     active_text: Option<ActiveText>,
@@ -1501,14 +1780,23 @@ impl PageRegionParseState {
 
         match local_name(start.name().as_ref()) {
             b"master-page" => {
-                if attr_value(start, b"different-first-page")?.as_deref() == Some("true") {
-                    self.regions.different_first_page = true;
+                self.different_first_page_setting =
+                    attr_value_exact(start, b"word900:different-first-page")?
+                        .and_then(|value| value.parse::<bool>().ok());
+                if let Some(enabled) = self.different_first_page_setting {
+                    self.regions.different_first_page = enabled;
                 }
             }
             b"header" => self.active_region = Some(PageRegionKind::Header),
             b"footer" => self.active_region = Some(PageRegionKind::Footer),
-            b"header-first" => self.active_region = Some(PageRegionKind::FirstHeader),
-            b"footer-first" => self.active_region = Some(PageRegionKind::FirstFooter),
+            b"header-first" => {
+                self.read_first_page_setting(start);
+                self.active_region = Some(PageRegionKind::FirstHeader);
+            }
+            b"footer-first" => {
+                self.read_first_page_setting(start);
+                self.active_region = Some(PageRegionKind::FirstFooter);
+            }
             b"p" if self.active_region.is_some() => {
                 self.active_text = Some(ActiveText::paragraph(
                     StyleId::from("body"),
@@ -1593,7 +1881,8 @@ impl PageRegionParseState {
             b"page-number" => self.push_page_field(PageField::PageNumber),
             b"page-count" => self.push_page_field(PageField::PageCount),
             b"date" => self.push_page_field(PageField::Date),
-            b"header" | b"footer" | b"header-first" | b"footer-first" => {}
+            b"header-first" | b"footer-first" => self.read_first_page_setting(start),
+            b"header" | b"footer" => {}
             b"document-styles"
             | b"automatic-styles"
             | b"master-styles"
@@ -1604,6 +1893,14 @@ impl PageRegionParseState {
             _ => {}
         }
         Ok(())
+    }
+
+    fn read_first_page_setting(&mut self, start: &BytesStart<'_>) {
+        if self.different_first_page_setting.is_none()
+            && !start.name().as_ref().starts_with(b"word900:")
+        {
+            self.regions.different_first_page = true;
+        }
     }
 
     fn end(&mut self, name: &[u8]) {
@@ -1711,12 +2008,18 @@ struct ParseState<'a> {
     list_counter: usize,
     active_annotation: Option<AnnotationParse>,
     annotation_depth: usize,
+    imported_comment_counter: usize,
+    annotation_ids: AnnotationIds,
+    annotation_ranges: Vec<(String, String)>,
     active_note: Option<NoteParse>,
     note_depth: usize,
 }
 
 impl<'a> ParseState<'a> {
-    fn new(asset_payloads: &'a BTreeMap<String, AssetPayload>) -> Self {
+    fn new(
+        asset_payloads: &'a BTreeMap<String, AssetPayload>,
+        annotation_ids: AnnotationIds,
+    ) -> Self {
         Self {
             blocks: Vec::new(),
             contexts: Vec::new(),
@@ -1737,12 +2040,24 @@ impl<'a> ParseState<'a> {
             list_counter: 0,
             active_annotation: None,
             annotation_depth: 0,
+            imported_comment_counter: 0,
+            annotation_ids,
+            annotation_ranges: Vec::new(),
             active_note: None,
             note_depth: 0,
         }
     }
 
-    fn start(&mut self, start: &BytesStart<'_>) -> Result<(), OdtError> {
+    fn start(&mut self, start: &BytesStart<'_>, position: u64) -> Result<(), OdtError> {
+        if self.unsupported_depth > 0 {
+            self.unsupported_depth += 1;
+            return Ok(());
+        }
+        if self.omit_hidden_section(start)? {
+            self.unsupported_depth = 1;
+            return Ok(());
+        }
+
         if self.active_note.is_some() {
             self.note_depth += 1;
             if let Some(note) = self.active_note.as_mut() {
@@ -1754,26 +2069,22 @@ impl<'a> ParseState<'a> {
         if self.active_annotation.is_some() {
             self.annotation_depth += 1;
             if let Some(annotation) = self.active_annotation.as_mut() {
-                annotation.start(local_name(start.name().as_ref()));
+                annotation.start(start)?;
             }
-            return Ok(());
-        }
-
-        if self.unsupported_depth > 0 {
-            self.unsupported_depth += 1;
             return Ok(());
         }
 
         match local_name(start.name().as_ref()) {
             b"text" => self.read_track_changes_state(start)?,
             b"document-content" | b"automatic-styles" | b"body" => {}
+            b"section" => self.flatten_section(),
             b"p" => self.start_paragraph(start)?,
             b"h" => self.start_heading(start)?,
             b"span" => self.start_span(start)?,
             b"a" => self.start_link(start)?,
             b"note" => self.start_note(start)?,
-            b"annotation" => self.start_annotation(start)?,
-            b"annotation-end" => self.end_annotation_anchor(start)?,
+            b"annotation" => self.start_annotation(start, position)?,
+            b"annotation-end" => self.end_annotation_anchor(start, position)?,
             b"page-number" => self.start_page_field(PageField::PageNumber),
             b"page-count" => self.start_page_field(PageField::PageCount),
             b"date" => self.start_page_field(PageField::Date),
@@ -1814,11 +2125,13 @@ impl<'a> ParseState<'a> {
                 presentation: parse_table_cell_presentation(start)?,
                 blocks: Vec::new(),
             }),
+            b"table-column" => self.read_table_column(start)?,
             b"style" => self.start_style(start)?,
             b"page-layout" => {}
             b"page-layout-properties" => self.read_page_layout_properties(start)?,
             b"paragraph-properties" => self.read_paragraph_style_properties(start)?,
             b"text-properties"
+            | b"table-column-properties"
             | b"list-style"
             | b"list-level-style-bullet"
             | b"list-level-style-number" => {}
@@ -1832,7 +2145,11 @@ impl<'a> ParseState<'a> {
         Ok(())
     }
 
-    fn empty(&mut self, start: &BytesStart<'_>) -> Result<(), OdtError> {
+    fn empty(&mut self, start: &BytesStart<'_>, position: u64) -> Result<(), OdtError> {
+        if self.unsupported_depth > 0 || self.omit_hidden_section(start)? {
+            return Ok(());
+        }
+
         if self.active_note.is_some() {
             if let Some(note) = self.active_note.as_mut() {
                 note.empty(local_name(start.name().as_ref()));
@@ -1840,11 +2157,8 @@ impl<'a> ParseState<'a> {
             return Ok(());
         }
 
-        if self.active_annotation.is_some() {
-            return Ok(());
-        }
-
-        if self.unsupported_depth > 0 {
+        if let Some(annotation) = self.active_annotation.as_mut() {
+            annotation.empty(start)?;
             return Ok(());
         }
 
@@ -1864,9 +2178,18 @@ impl<'a> ParseState<'a> {
             }
             b"bookmark" | b"bookmark-start" => self.read_inline_bookmark_id(start)?,
             b"bookmark-end" => {}
+            b"p" if self.active_text.is_none() => {
+                self.start_paragraph(start)?;
+                self.finish_text_block();
+            }
+            b"h" if self.active_text.is_none() => {
+                self.start_heading(start)?;
+                self.finish_text_block();
+            }
+            b"section" => self.flatten_section(),
             b"note" => self.start_and_finish_empty_note(start)?,
-            b"annotation" => self.start_and_finish_empty_annotation(start)?,
-            b"annotation-end" => self.end_annotation_anchor(start)?,
+            b"annotation" => self.start_and_finish_empty_annotation(start, position)?,
+            b"annotation-end" => self.end_annotation_anchor(start, position)?,
             b"soft-page-break" => {
                 if self.active_text.is_none() {
                     self.push_block(Block::PageBreak);
@@ -1899,6 +2222,8 @@ impl<'a> ParseState<'a> {
             | b"list-level-style-bullet"
             | b"list-level-style-number" => {}
             b"paragraph-properties" => self.read_paragraph_style_properties(start)?,
+            b"table-column-properties" => {}
+            b"table-column" => self.read_table_column(start)?,
             b"text" => self.read_track_changes_state(start)?,
             unknown => self.warn_unsupported_element(unknown),
         }
@@ -1906,6 +2231,11 @@ impl<'a> ParseState<'a> {
     }
 
     fn end(&mut self, name: &[u8]) -> Result<(), OdtError> {
+        if self.unsupported_depth > 0 {
+            self.unsupported_depth -= 1;
+            return Ok(());
+        }
+
         if self.active_note.is_some() {
             let local = local_name(name);
             if let Some(note) = self.active_note.as_mut() {
@@ -1929,11 +2259,6 @@ impl<'a> ParseState<'a> {
             } else {
                 self.annotation_depth = self.annotation_depth.saturating_sub(1);
             }
-            return Ok(());
-        }
-
-        if self.unsupported_depth > 0 {
-            self.unsupported_depth -= 1;
             return Ok(());
         }
 
@@ -2001,6 +2326,18 @@ impl<'a> ParseState<'a> {
                 properties: Default::default(),
             },
         );
+        Ok(())
+    }
+
+    fn read_table_column(&mut self, start: &BytesStart<'_>) -> Result<(), OdtError> {
+        if attr_value(start, b"style-name")?.is_some()
+            && !matches!(self.contexts.last(), Some(ParseContext::Table { column_widths, .. }) if !column_widths.is_empty())
+        {
+            self.warn_once(
+                "odt_table_column_formatting_flattened",
+                "External table column formatting was omitted during import",
+            );
+        }
         Ok(())
     }
 
@@ -2128,7 +2465,7 @@ impl<'a> ParseState<'a> {
                 .and_then(parse_toc_entries_metadata)
             {
                 Some(entries) => {
-                    self.active_text = Some(ActiveText::table_of_contents(title, entries));
+                    self.set_active_text(ActiveText::table_of_contents(title, entries));
                     return Ok(());
                 }
                 None => self.warn(
@@ -2140,11 +2477,10 @@ impl<'a> ParseState<'a> {
         let style = attr_value(start, b"style-name")?.unwrap_or_else(|| "body".to_string());
         let (style, format) = paragraph_style_from_name(&style);
         let bookmark_id = self.read_bookmark_id(start)?;
-        self.active_text = Some(ActiveText::paragraph(
-            StyleId::from(style.as_str()),
-            format,
-            bookmark_id,
-        ));
+        let mut active = ActiveText::paragraph(StyleId::from(style.as_str()), format, bookmark_id);
+        active.visible_image_caption = style == IMAGE_PARAGRAPH_STYLE
+            && attr_value_exact(start, b"word900:visible-caption")?.as_deref() == Some("true");
+        self.set_active_text(active);
         Ok(())
     }
 
@@ -2158,8 +2494,15 @@ impl<'a> ParseState<'a> {
             .unwrap_or(1)
             .clamp(1, 6);
         let bookmark_id = self.read_bookmark_id(start)?;
-        self.active_text = Some(ActiveText::heading(level, bookmark_id));
+        self.set_active_text(ActiveText::heading(level, bookmark_id));
         Ok(())
+    }
+
+    fn set_active_text(&mut self, mut text: ActiveText) {
+        for (_, id) in &self.annotation_ranges {
+            text.push_comment_id(id.clone());
+        }
+        self.active_text = Some(text);
     }
 
     fn read_bookmark_id(&mut self, start: &BytesStart<'_>) -> Result<Option<String>, OdtError> {
@@ -2275,20 +2618,25 @@ impl<'a> ParseState<'a> {
         Ok(())
     }
 
-    fn start_annotation(&mut self, start: &BytesStart<'_>) -> Result<(), OdtError> {
-        let id = attr_value(start, b"comment-id")?.or(attr_value(start, b"name")?);
-        let resolved = attr_value(start, b"resolved")?.as_deref() == Some("true");
-        let Some(id) = id.and_then(|value| validate_comment_id(&value).ok()) else {
-            self.warn(
-                "odt_unsafe_comment",
-                "Unsafe comment annotation was ignored during import",
-            );
-            self.unsupported_depth = 1;
-            return Ok(());
-        };
-        self.active_annotation = Some(AnnotationParse::new(id, resolved));
+    fn start_annotation(&mut self, start: &BytesStart<'_>, position: u64) -> Result<(), OdtError> {
+        let name = attr_value(start, b"name")?
+            .filter(|_| self.annotation_ids.range_markers.contains(&position));
+        let native_id = attr_value_exact(start, b"word900:comment-id")?
+            .and_then(|value| validate_comment_id(&value).ok());
+        let resolved = attr_value_exact(start, b"word900:resolved")?.as_deref() == Some("true");
+        self.active_annotation = Some(AnnotationParse::new(name, native_id, resolved));
         self.annotation_depth = 1;
         Ok(())
+    }
+
+    fn next_imported_comment_id(&mut self) -> String {
+        loop {
+            self.imported_comment_counter += 1;
+            let candidate = format!("cmt-import-{}", self.imported_comment_counter);
+            if !self.annotation_ids.reserved.contains(&candidate) {
+                return candidate;
+            }
+        }
     }
 
     fn start_note(&mut self, start: &BytesStart<'_>) -> Result<(), OdtError> {
@@ -2430,8 +2778,9 @@ impl<'a> ParseState<'a> {
     fn start_and_finish_empty_annotation(
         &mut self,
         start: &BytesStart<'_>,
+        position: u64,
     ) -> Result<(), OdtError> {
-        self.start_annotation(start)?;
+        self.start_annotation(start, position)?;
         if self.active_annotation.is_some() {
             self.finish_annotation_anchor();
         }
@@ -2443,59 +2792,110 @@ impl<'a> ParseState<'a> {
             return;
         };
         self.annotation_depth = 0;
-        let now = Timestamp::now();
-        let author = normalize_comment_author(Some(&annotation.author)).unwrap_or_else(|_| {
-            normalize_comment_author(None).expect("default comment author should be valid")
-        });
-        let body = match validate_comment_body(&annotation.body) {
-            Ok(body) => body,
-            Err(_) => {
-                self.warn(
-                    "odt_invalid_comment",
-                    "Invalid comment body was ignored during import",
-                );
-                return;
-            }
+        let Some(name) = annotation.name else {
+            self.warn_once(
+                "odt_unanchored_comment",
+                "Comments without a supported text range were omitted during import",
+            );
+            return;
         };
         if self.active_text.is_none() {
-            self.warn(
+            self.warn_once(
                 "odt_unanchored_comment",
                 "Comment annotation outside editable text was ignored during import",
             );
             return;
         }
+        if annotation.formatting_flattened {
+            self.warn_once(
+                "odt_comment_formatting_flattened",
+                "Formatted comment content was imported as plain text",
+            );
+        }
+        let now = Timestamp::now();
+        let author = normalize_comment_author(Some(&annotation.author)).unwrap_or_else(|_| {
+            normalize_comment_author(None).expect("default comment author should be valid")
+        });
+        let Some(body) = validate_comment_body(&annotation.body)
+            .ok()
+            .filter(|_| !annotation.body_overflowed)
+        else {
+            self.warn_once(
+                "odt_invalid_comment",
+                "Invalid comment body was ignored during import",
+            );
+            return;
+        };
         let created_at = annotation
             .created_at
-            .and_then(|value| value.parse::<Timestamp>().ok())
-            .unwrap_or(now);
-        self.comments
-            .entry(annotation.id.clone())
-            .or_insert(CommentThread {
-                id: annotation.id.clone(),
-                author,
-                body,
-                created_at,
-                updated_at: created_at,
-                resolved: annotation.resolved,
-            });
+            .and_then(|value| value.parse::<Timestamp>().ok());
+        let preferred_id = annotation
+            .native_id
+            .clone()
+            .or_else(|| validate_comment_id(&name).ok());
+        let id = preferred_id
+            .filter(|id| {
+                self.comments.get(id).is_none_or(|existing| {
+                    annotation.native_id.is_some()
+                        && existing.author == author
+                        && existing.body == body
+                        && existing.resolved == annotation.resolved
+                        && created_at.is_none_or(|date| existing.created_at == date)
+                })
+            })
+            .unwrap_or_else(|| self.next_imported_comment_id());
+        let created_at = created_at.unwrap_or(now);
+        self.comments.entry(id.clone()).or_insert(CommentThread {
+            id: id.clone(),
+            author,
+            body,
+            created_at,
+            updated_at: created_at,
+            resolved: annotation.resolved,
+        });
         if let Some(active) = self.active_text.as_mut() {
-            active.push_comment_id(annotation.id);
+            active.push_comment_id(id.clone());
         }
+        self.annotation_ranges.push((name, id));
     }
 
-    fn end_annotation_anchor(&mut self, start: &BytesStart<'_>) -> Result<(), OdtError> {
-        let Some(id) =
-            attr_value(start, b"name")?.and_then(|value| validate_comment_id(&value).ok())
-        else {
+    fn end_annotation_anchor(
+        &mut self,
+        start: &BytesStart<'_>,
+        position: u64,
+    ) -> Result<(), OdtError> {
+        let Some(name) = attr_value(start, b"name")? else {
             return Ok(());
         };
-        if let Some(active) = self.active_text.as_mut() {
-            active.pop_comment_id(&id);
+        let Some(index) = self
+            .annotation_ranges
+            .iter()
+            .rposition(|(active, _)| active == &name)
+            .filter(|_| self.annotation_ids.range_markers.contains(&position))
+        else {
+            self.warn_once(
+                "odt_unsupported_comment",
+                "An unmatched comment range end was ignored during import",
+            );
+            return Ok(());
+        };
+        let (_, id) = self.annotation_ranges.remove(index);
+        if !self
+            .annotation_ranges
+            .iter()
+            .any(|(_, active_id)| active_id == &id)
+        {
+            if let Some(active) = self.active_text.as_mut() {
+                active.pop_comment_id(&id);
+            }
         }
         Ok(())
     }
 
     fn text(&mut self, value: &str) {
+        if self.unsupported_depth > 0 {
+            return;
+        }
         if let Some(note) = self.active_note.as_mut() {
             note.text(value);
             return;
@@ -2504,10 +2904,8 @@ impl<'a> ParseState<'a> {
             annotation.text(value);
             return;
         }
-        if self.unsupported_depth == 0 {
-            if let Some(active) = self.active_text.as_mut() {
-                active.text.push_str(value);
-            }
+        if let Some(active) = self.active_text.as_mut() {
+            active.text.push_str(value);
         }
     }
 
@@ -2592,6 +2990,20 @@ impl<'a> ParseState<'a> {
             &active.kind,
             ActiveTextKind::Paragraph { style, .. } if style.as_str() == IMAGE_PARAGRAPH_STYLE
         );
+        if active.visible_image_caption {
+            if let ([Block::Image(image)], [inline]) =
+                (embedded.as_slice(), active.inlines.as_slice())
+            {
+                if image
+                    .presentation
+                    .caption
+                    .as_deref()
+                    .is_some_and(|caption| *inline == Inline::text(format!("\n{caption}")))
+                {
+                    active.inlines.clear();
+                }
+            }
+        }
         if is_image_paragraph {
             active
                 .inlines
@@ -2822,6 +3234,30 @@ impl<'a> ParseState<'a> {
         });
     }
 
+    fn warn_once(&mut self, code: &str, message: &str) {
+        if !self.warnings.iter().any(|warning| warning.code == code) {
+            self.warn(code, message);
+        }
+    }
+
+    fn flatten_section(&mut self) {
+        self.warn_once(
+            "odt_section_flattened",
+            "Supported section contents were imported without their section settings",
+        );
+    }
+
+    fn omit_hidden_section(&mut self, start: &BytesStart<'_>) -> Result<bool, OdtError> {
+        if local_name(start.name().as_ref()) != b"section" || section_is_visible(start)? {
+            return Ok(false);
+        }
+        self.warn_once(
+            "odt_hidden_section_omitted",
+            "Hidden or conditional sections were omitted from the imported document",
+        );
+        Ok(true)
+    }
+
     fn warn_unsupported_element(&mut self, name: &[u8]) {
         let local = String::from_utf8_lossy(name).into_owned();
         if self.unsupported_elements.insert(local.clone()) {
@@ -2832,7 +3268,13 @@ impl<'a> ParseState<'a> {
         }
     }
 
-    fn into_document(self) -> Document {
+    fn into_document(mut self) -> Document {
+        if !self.annotation_ranges.is_empty() {
+            self.warn_once(
+                "odt_unsupported_comment",
+                "An imported comment range did not close",
+            );
+        }
         let mut document = Document::new_untitled();
         document.sections = vec![Section {
             blocks: self.blocks,
@@ -2885,33 +3327,65 @@ struct ImageFrame {
 
 #[derive(Debug)]
 struct AnnotationParse {
-    id: String,
+    name: Option<String>,
+    native_id: Option<String>,
     author: String,
     body: String,
     created_at: Option<String>,
     resolved: bool,
     field: AnnotationField,
+    started_paragraph: bool,
+    formatting_flattened: bool,
+    body_overflowed: bool,
 }
 
 impl AnnotationParse {
-    fn new(id: String, resolved: bool) -> Self {
+    fn new(name: Option<String>, native_id: Option<String>, resolved: bool) -> Self {
         Self {
-            id,
+            name,
+            native_id,
             author: String::new(),
             body: String::new(),
             created_at: None,
             resolved,
             field: AnnotationField::None,
+            started_paragraph: false,
+            formatting_flattened: false,
+            body_overflowed: false,
         }
     }
 
-    fn start(&mut self, name: &[u8]) {
-        self.field = match name {
-            b"creator" => AnnotationField::Author,
-            b"date" => AnnotationField::Date,
-            b"p" => AnnotationField::Body,
-            _ => AnnotationField::None,
-        };
+    fn start(&mut self, start: &BytesStart<'_>) -> Result<(), OdtError> {
+        match local_name(start.name().as_ref()) {
+            b"creator" => self.field = AnnotationField::Author,
+            b"date" => self.field = AnnotationField::Date,
+            b"p" => {
+                self.field = AnnotationField::Body;
+                if self.started_paragraph {
+                    self.text("\n");
+                }
+                self.started_paragraph = true;
+                self.formatting_flattened |= attr_value(start, b"style-name")?.is_some();
+            }
+            b"s" => {
+                let count = attr_value(start, b"c")?
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .min(word_core::MAX_COMMENT_BODY_CHARS + 1);
+                self.text(&" ".repeat(count));
+            }
+            b"line-break" => self.text("\n"),
+            b"tab" => self.text("\t"),
+            b"span" => self.formatting_flattened |= attr_value(start, b"style-name")?.is_some(),
+            _ => self.formatting_flattened = true,
+        }
+        Ok(())
+    }
+
+    fn empty(&mut self, start: &BytesStart<'_>) -> Result<(), OdtError> {
+        self.start(start)?;
+        self.end(local_name(start.name().as_ref()));
+        Ok(())
     }
 
     fn end(&mut self, name: &[u8]) {
@@ -2927,7 +3401,15 @@ impl AnnotationParse {
                 let current = self.created_at.get_or_insert_with(String::new);
                 current.push_str(value);
             }
-            AnnotationField::Body => self.body.push_str(value),
+            AnnotationField::Body => {
+                if self.body.len().saturating_add(value.len())
+                    > 4 * word_core::MAX_COMMENT_BODY_CHARS
+                {
+                    self.body_overflowed = true;
+                } else if !self.body_overflowed {
+                    self.body.push_str(value);
+                }
+            }
             AnnotationField::None => {}
         }
     }
@@ -3055,6 +3537,7 @@ struct ActiveText {
     comment_stack: Vec<String>,
     tracked_change_stack: Vec<Option<TrackedChange>>,
     embedded_blocks: Vec<Block>,
+    visible_image_caption: bool,
 }
 
 impl ActiveText {
@@ -3073,6 +3556,7 @@ impl ActiveText {
             comment_stack: Vec::new(),
             tracked_change_stack: Vec::new(),
             embedded_blocks: Vec::new(),
+            visible_image_caption: false,
         }
     }
 
@@ -3087,6 +3571,7 @@ impl ActiveText {
             comment_stack: Vec::new(),
             tracked_change_stack: Vec::new(),
             embedded_blocks: Vec::new(),
+            visible_image_caption: false,
         }
     }
 
@@ -3101,6 +3586,7 @@ impl ActiveText {
             comment_stack: Vec::new(),
             tracked_change_stack: Vec::new(),
             embedded_blocks: Vec::new(),
+            visible_image_caption: false,
         }
     }
 
@@ -3249,6 +3735,15 @@ fn extract_meta_title(meta: &str) -> Result<Option<String>, OdtError> {
                         .xml10_content()
                         .map_err(|err| xml_error("meta.xml", err))?,
                 );
+            }
+            Event::GeneralRef(reference) if in_title => {
+                if let Some(text) = decode_general_ref(
+                    &reference
+                        .xml10_content()
+                        .map_err(|err| xml_error("meta.xml", err))?,
+                ) {
+                    title.push_str(&text);
+                }
             }
             Event::Eof => break,
             _ => {}
@@ -3779,28 +4274,50 @@ fn detect_image_media_type(bytes: &[u8]) -> Option<&'static str> {
 
 fn validate_image_payload(bytes: &[u8]) -> Option<&'static str> {
     let media_type = detect_image_media_type(bytes)?;
-    if let Some((width, height)) = image_pixel_dimensions(bytes) {
-        if width > MAX_IMAGE_DIMENSION
-            || height > MAX_IMAGE_DIMENSION
-            || width as u64 * height as u64 > MAX_IMAGE_PIXELS
-        {
-            return None;
+    match image_pixel_dimensions(bytes) {
+        ImageDimensions::Known(width, height) => {
+            if width > MAX_IMAGE_DIMENSION
+                || height > MAX_IMAGE_DIMENSION
+                || width as u64 * height as u64 > MAX_IMAGE_PIXELS
+            {
+                return None;
+            }
         }
+        ImageDimensions::Unknown => {}
+        ImageDimensions::Malformed => return None,
     }
     Some(media_type)
 }
 
-fn image_pixel_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+enum ImageDimensions {
+    Known(u32, u32),
+    Unknown,
+    Malformed,
+}
+
+fn image_pixel_dimensions(bytes: &[u8]) -> ImageDimensions {
     if bytes.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
-        return png_pixel_dimensions(bytes);
+        return png_pixel_dimensions(bytes).map_or(ImageDimensions::Unknown, |(width, height)| {
+            ImageDimensions::Known(width, height)
+        });
     }
     if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        return jpeg_pixel_dimensions(bytes);
+        return jpeg_dimensions(bytes).map_or(ImageDimensions::Malformed, |(width, height)| {
+            ImageDimensions::Known(width, height)
+        });
     }
     if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return gif_pixel_dimensions(bytes);
+        return gif_pixel_dimensions(bytes).map_or(ImageDimensions::Unknown, |(width, height)| {
+            ImageDimensions::Known(width, height)
+        });
     }
-    None
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return webp_pixel_dimensions(bytes)
+            .map_or(ImageDimensions::Malformed, |(width, height)| {
+                ImageDimensions::Known(width, height)
+            });
+    }
+    ImageDimensions::Unknown
 }
 
 fn png_pixel_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -3812,39 +4329,6 @@ fn png_pixel_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((width, height))
 }
 
-fn jpeg_pixel_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    let mut index = 2;
-    while index + 1 < bytes.len() {
-        if bytes[index] != 0xFF {
-            return None;
-        }
-        let marker = bytes[index + 1];
-        index += 2;
-        if marker == 0xD8 || marker == 0xD9 || (0xD0..=0xD7).contains(&marker) {
-            continue;
-        }
-        if index + 1 >= bytes.len() {
-            return None;
-        }
-        let length = u16::from_be_bytes([bytes[index], bytes[index + 1]]) as usize;
-        if length < 2 {
-            return None;
-        }
-        let is_start_of_frame =
-            (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC);
-        if is_start_of_frame {
-            if bytes.len() < index + 7 {
-                return None;
-            }
-            let height = u16::from_be_bytes([bytes[index + 3], bytes[index + 4]]) as u32;
-            let width = u16::from_be_bytes([bytes[index + 5], bytes[index + 6]]) as u32;
-            return Some((width, height));
-        }
-        index += length;
-    }
-    None
-}
-
 fn gif_pixel_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.len() < 10 {
         return None;
@@ -3852,6 +4336,69 @@ fn gif_pixel_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let width = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
     let height = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
     Some((width, height))
+}
+
+fn webp_pixel_dimensions(bytes: &[u8]) -> Result<(u32, u32), ()> {
+    if bytes.len() < 12 || !bytes.starts_with(b"RIFF") || &bytes[8..12] != b"WEBP" {
+        return Err(());
+    }
+    let mut index = 12;
+    let mut fallback = Err(());
+    while index + 8 <= bytes.len() {
+        let tag = &bytes[index..index + 4];
+        let size = u32::from_le_bytes([
+            bytes[index + 4],
+            bytes[index + 5],
+            bytes[index + 6],
+            bytes[index + 7],
+        ]) as usize;
+        index += 8;
+        let Some(end) = index.checked_add(size) else {
+            return Err(());
+        };
+        if end > bytes.len() {
+            return Err(());
+        }
+        let payload = &bytes[index..end];
+        match tag {
+            b"VP8X" => return webp_vp8x_canvas(payload),
+            b"VP8 " if fallback.is_err() => fallback = webp_vp8_keyframe(payload),
+            b"VP8L" if fallback.is_err() => fallback = webp_vp8l_header(payload),
+            _ => {}
+        }
+        index = end + (size & 1);
+    }
+    fallback
+}
+
+fn webp_vp8x_canvas(payload: &[u8]) -> Result<(u32, u32), ()> {
+    if payload.len() < 10 {
+        return Err(());
+    }
+    let width =
+        u32::from(payload[4]) | (u32::from(payload[5]) << 8) | (u32::from(payload[6]) << 16);
+    let height =
+        u32::from(payload[7]) | (u32::from(payload[8]) << 8) | (u32::from(payload[9]) << 16);
+    Ok((width + 1, height + 1))
+}
+
+fn webp_vp8_keyframe(payload: &[u8]) -> Result<(u32, u32), ()> {
+    if payload.len() < 10 || payload[3..6] != [0x9d, 0x01, 0x2a] {
+        return Err(());
+    }
+    let width = u16::from_le_bytes([payload[6], payload[7]]) & 0x3fff;
+    let height = u16::from_le_bytes([payload[8], payload[9]]) & 0x3fff;
+    Ok((u32::from(width), u32::from(height)))
+}
+
+fn webp_vp8l_header(payload: &[u8]) -> Result<(u32, u32), ()> {
+    if payload.len() < 5 || payload[0] != 0x2f {
+        return Err(());
+    }
+    let bits = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
+    let width = (bits & 0x3fff) + 1;
+    let height = ((bits >> 14) & 0x3fff) + 1;
+    Ok((width, height))
 }
 
 fn generic_imported_image_id(index: usize, media_type: &str) -> String {
@@ -3866,12 +4413,65 @@ fn generic_imported_image_id(index: usize, media_type: &str) -> String {
 }
 
 fn escape_xml(input: &str) -> String {
-    input
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    let mut output = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => output.push_str("&amp;"),
+            '<' => output.push_str("&lt;"),
+            '>' => output.push_str("&gt;"),
+            '"' => output.push_str("&quot;"),
+            '\'' => output.push_str("&apos;"),
+            ch if is_legal_xml_char(ch) => output.push(ch),
+            _ => {}
+        }
+    }
+    output
+}
+
+fn decode_general_ref(content: &str) -> Option<String> {
+    if let Some(code) = numeric_char_ref_code(content) {
+        return char::from_u32(code)
+            .filter(|ch| is_legal_xml_char(*ch))
+            .map(|ch| ch.to_string());
+    }
+    match content {
+        "amp" => Some("&".to_string()),
+        "lt" => Some("<".to_string()),
+        "gt" => Some(">".to_string()),
+        "apos" => Some("'".to_string()),
+        "quot" => Some("\"".to_string()),
+        _ => None,
+    }
+}
+
+fn numeric_char_ref_code(content: &str) -> Option<u32> {
+    if let Some(hex) = content
+        .strip_prefix("#x")
+        .or_else(|| content.strip_prefix("#X"))
+    {
+        if hex.is_empty() || hex.len() > 8 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        return u32::from_str_radix(hex, 16).ok();
+    }
+    let decimal = content.strip_prefix('#')?;
+    if decimal.is_empty()
+        || decimal.len() > 10
+        || !decimal.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    decimal.parse::<u32>().ok()
+}
+
+fn is_legal_xml_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\t' | '\n' | '\r'
+            | '\u{20}'..='\u{D7FF}'
+            | '\u{E000}'..='\u{FFFD}'
+            | '\u{10000}'..='\u{10FFFF}'
+    )
 }
 
 fn xml_error(name: &str, err: impl Display) -> OdtError {
@@ -3902,10 +4502,86 @@ mod tests {
     }
 
     #[test]
+    fn writer_enforces_default_expanded_limit_for_five_and_six_large_images() {
+        // A valid 1×1 PNG with a large, compressible ancillary text chunk.
+        let mut png = SAMPLE_PNG[..SAMPLE_PNG.len() - 12].to_vec();
+        let chunk_len = 6 * 1024 * 1024;
+        png.extend_from_slice(&(chunk_len as u32).to_be_bytes());
+        let type_offset = png.len();
+        png.extend_from_slice(b"tEXtPadding\0");
+        png.resize(type_offset + 4 + chunk_len, b'x');
+        let mut crc = !0_u32;
+        for &byte in &png[type_offset..] {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb8_8320 & (0_u32.wrapping_sub(crc & 1)));
+            }
+        }
+        png.extend_from_slice(&(!crc).to_be_bytes());
+        png.extend_from_slice(&SAMPLE_PNG[SAMPLE_PNG.len() - 12..]);
+
+        let mut document = Document::new_untitled();
+        let add_image = |document: &mut Document, index| {
+            let id = format!("large-{index}.png");
+            document.assets.insert(
+                id.clone(),
+                AssetRef {
+                    id: id.clone(),
+                    media_type: "image/png".to_string(),
+                    byte_len: png.len(),
+                    bytes: png.clone(),
+                    original_name: None,
+                },
+            );
+            document.sections[0].blocks.push(Block::Image(ImageBlock {
+                asset_id: id,
+                presentation: Default::default(),
+                alt_text: None,
+            }));
+        };
+        for index in 0..5 {
+            add_image(&mut document, index);
+        }
+        let bytes = write_odt_bytes(&document).expect("five large images fit");
+        let reopened =
+            read_odt_bytes(&bytes).expect("writer output reopens under the default limits");
+        assert_eq!(reopened.assets.len(), 5);
+        add_image(&mut document, 5);
+        assert!(matches!(
+            write_odt_bytes(&document),
+            Err(OdtError::ExpandedSizeTooLarge)
+        ));
+    }
+
+    #[test]
+    fn writer_refuses_oversized_escaped_content_xml() {
+        let mut document = Document::new_untitled();
+        document.sections[0].blocks = vec![paragraph_block(&"&".repeat(2 * 1024 * 1024))];
+        assert!(
+            matches!(write_odt_bytes(&document), Err(OdtError::EntryTooLarge { name }) if name == "content.xml")
+        );
+    }
+
+    #[test]
+    fn writer_uses_the_caller_package_limit() {
+        let limits = PackageLimits {
+            max_package_size: 100,
+            ..Default::default()
+        };
+        assert!(matches!(
+            write_odt_bytes_with_limits(&Document::new_untitled(), limits),
+            Err(OdtError::PackageTooLarge)
+        ));
+    }
+
+    #[test]
     fn generated_odt_round_trips_mvp_blocks_and_multilingual_text() {
         let document = sample_document();
 
         let bytes = write_odt_bytes(&document).expect("write should succeed");
+        let content = content_xml_from_package(&bytes);
+        assert!(content.contains("<table:table-column table:number-columns-repeated=\"2\"/>"));
+        assert!(content.contains("<text:line-break/>Synthetic caption</text:p>"));
         let parsed = read_odt_bytes(&bytes).expect("read should succeed");
 
         assert_eq!(parsed.meta.title, "ODT MVP Sample");
@@ -4014,6 +4690,50 @@ mod tests {
     }
 
     #[test]
+    fn empty_safe_directory_entries_are_accepted() {
+        let package = test_package_with_text_body("<text:p>Text</text:p>");
+        let mut writer = ZipWriter::new_append(Cursor::new(package)).unwrap();
+        for directory in ["Configurations2/", "Configurations2/menubar/", "Pictures/"] {
+            writer
+                .add_directory(directory, SimpleFileOptions::default())
+                .unwrap();
+        }
+        let bytes = writer.finish().unwrap().into_inner();
+        let document = read_odt_bytes(&bytes).expect("ordinary empty directories are permitted");
+        assert_eq!(document.sections[0].blocks, vec![paragraph_block("Text")]);
+    }
+
+    #[test]
+    fn invalid_directory_entries_are_rejected() {
+        for (directory, data) in [
+            ("../", b"".as_slice()),
+            ("folder//", b"".as_slice()),
+            ("folder/", b"Unexpected content".as_slice()),
+        ] {
+            let package = test_package_with_text_body("<text:p>Text</text:p>");
+            let mut writer = ZipWriter::new_append(Cursor::new(package)).unwrap();
+            if data.is_empty() {
+                writer
+                    .add_directory(directory, SimpleFileOptions::default())
+                    .unwrap();
+            } else {
+                writer
+                    .start_file(directory, SimpleFileOptions::default())
+                    .unwrap();
+                writer.write_all(data).unwrap();
+            }
+            let bytes = writer.finish().unwrap().into_inner();
+            let err = validate_odt_package(&bytes, PackageLimits::default())
+                .expect_err("invalid directory entries are rejected");
+            if data.is_empty() {
+                assert!(matches!(err, OdtError::UnsafePath { .. }), "{err:?}");
+            } else {
+                assert!(matches!(err, OdtError::NonEmptyDirectory { .. }), "{err:?}");
+            }
+        }
+    }
+
+    #[test]
     fn xml_entity_declaration_is_rejected() {
         let bytes = test_package_with_content(
             r#"<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><office:document-content/>"#,
@@ -4119,6 +4839,163 @@ mod tests {
         assert!(matches!(err, OdtError::UnsupportedImageType { .. }));
     }
 
+    #[test]
+    fn escape_xml_drops_xml_illegal_control_characters() {
+        let escaped = escape_xml("a\u{c}b\u{7f}c\u{fffe}d&#e\t\n\r<f>\"'");
+
+        assert_eq!(escaped, "ab\u{7f}cd&amp;#e\t\n\r&lt;f&gt;&quot;&apos;");
+        assert!(escaped.chars().all(is_legal_xml_char));
+        assert!(!escaped.contains('\u{c}'));
+    }
+
+    #[test]
+    fn valid_jpeg_dimensions_pass_dimension_cap() {
+        let mut jpeg = vec![0xff, 0xd8];
+        jpeg.extend_from_slice(&[0xff, 0xe0, 0x00, 0x10]);
+        jpeg.extend_from_slice(b"JFIF\x00");
+        jpeg.extend_from_slice(&[0x01, 0x02, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00]);
+        jpeg.extend_from_slice(&[0xff, 0xc0, 0x00, 0x0b, 0x08]);
+        jpeg.extend_from_slice(&16u16.to_be_bytes());
+        jpeg.extend_from_slice(&32u16.to_be_bytes());
+        jpeg.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
+        jpeg.extend_from_slice(&[0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00]);
+        jpeg.extend_from_slice(&[0x12, 0x34]);
+
+        let mut padded = jpeg.clone();
+        padded.insert(2, 0xff);
+        padded.insert(21, 0xff);
+        for bytes in [jpeg, padded] {
+            assert!(matches!(
+                image_pixel_dimensions(&bytes),
+                ImageDimensions::Known(32, 16)
+            ));
+            let mut document = Document::new_untitled();
+            let id = "dimensions.jpg".to_string();
+            document.assets.insert(
+                id.clone(),
+                AssetRef {
+                    id: id.clone(),
+                    media_type: "image/jpeg".to_string(),
+                    byte_len: bytes.len(),
+                    bytes: bytes.clone(),
+                    original_name: None,
+                },
+            );
+            document.sections[0].blocks.push(Block::Image(ImageBlock {
+                asset_id: id,
+                presentation: Default::default(),
+                alt_text: None,
+            }));
+            let package = write_odt_bytes(&document).expect("JPEG can be written");
+            let reopened = read_odt_bytes(&package).expect("JPEG can be reopened");
+            let asset = reopened
+                .assets
+                .values()
+                .next()
+                .expect("JPEG asset is retained");
+            assert_eq!(asset.media_type, "image/jpeg");
+            assert_eq!(asset.bytes, bytes);
+        }
+    }
+
+    #[test]
+    fn oversized_jpeg_dimensions_are_rejected() {
+        let mut jpeg = vec![0xff, 0xd8];
+        jpeg.extend_from_slice(&[0xff, 0xc0, 0x00, 0x0b, 0x08]);
+        jpeg.extend_from_slice(&20000u16.to_be_bytes());
+        jpeg.extend_from_slice(&20000u16.to_be_bytes());
+        jpeg.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
+        jpeg.extend_from_slice(&[0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00]);
+
+        let bytes = test_package_with_image(jpeg);
+
+        let err = validate_odt_package(&bytes, PackageLimits::default())
+            .expect_err("oversized jpeg dimensions should fail");
+
+        assert!(matches!(err, OdtError::UnsupportedImageType { .. }));
+    }
+
+    #[test]
+    fn jpeg_with_lying_appn_length_is_rejected() {
+        let mut jpeg = vec![0xff, 0xd8];
+        jpeg.extend_from_slice(&[0xff, 0xe0, 0x00, 0x40]);
+        jpeg.extend_from_slice(b"JFIF\x00");
+        jpeg.extend_from_slice(&[0xff, 0xc0, 0x00, 0x0b, 0x08]);
+        jpeg.extend_from_slice(&16u16.to_be_bytes());
+        jpeg.extend_from_slice(&16u16.to_be_bytes());
+        jpeg.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
+
+        assert!(matches!(
+            image_pixel_dimensions(&jpeg),
+            ImageDimensions::Malformed
+        ));
+
+        let bytes = test_package_with_image(jpeg);
+
+        let err = validate_odt_package(&bytes, PackageLimits::default())
+            .expect_err("lying APPn length should fail");
+
+        assert!(matches!(err, OdtError::UnsupportedImageType { .. }));
+    }
+
+    #[test]
+    fn huge_vp8x_webp_canvas_is_rejected() {
+        let payload = [0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0x0f, 0x00, 0x00];
+        let mut webp = b"RIFF".to_vec();
+        webp.extend_from_slice(&(4 + 8 + payload.len() as u32).to_le_bytes());
+        webp.extend_from_slice(b"WEBP");
+        webp.extend_from_slice(b"VP8X");
+        webp.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        webp.extend_from_slice(&payload);
+
+        assert!(matches!(
+            image_pixel_dimensions(&webp),
+            ImageDimensions::Known(16_777_216, 16)
+        ));
+
+        let bytes = test_package_with_image(webp);
+
+        let err = validate_odt_package(&bytes, PackageLimits::default())
+            .expect_err("huge webp canvas should fail");
+
+        assert!(matches!(err, OdtError::UnsupportedImageType { .. }));
+    }
+
+    #[test]
+    fn normal_vp8l_webp_passes_dimension_cap() {
+        let payload = [0x2f, 0x1f, 0xc0, 0x07, 0x00];
+        let mut webp = b"RIFF".to_vec();
+        webp.extend_from_slice(&(4 + 8 + payload.len() as u32 + 1).to_le_bytes());
+        webp.extend_from_slice(b"WEBP");
+        webp.extend_from_slice(b"VP8L");
+        webp.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        webp.extend_from_slice(&payload);
+        webp.push(0x00);
+
+        assert!(matches!(
+            image_pixel_dimensions(&webp),
+            ImageDimensions::Known(32, 32)
+        ));
+
+        let bytes = test_package_with_image(webp);
+        validate_odt_package(&bytes, PackageLimits::default()).expect("small webp should pass");
+    }
+
+    #[test]
+    fn unparseable_webp_is_rejected() {
+        let mut webp = b"RIFF".to_vec();
+        webp.extend_from_slice(&(4 + 8 + 4u32).to_le_bytes());
+        webp.extend_from_slice(b"WEBP");
+        webp.extend_from_slice(b"XXXX");
+        webp.extend_from_slice(&4u32.to_le_bytes());
+        webp.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+
+        assert!(matches!(
+            image_pixel_dimensions(&webp),
+            ImageDimensions::Malformed
+        ));
+    }
+
     fn window_search_from(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         haystack.windows(needle.len()).position(|w| w == needle)
     }
@@ -4202,6 +5079,90 @@ mod tests {
     }
 
     #[test]
+    fn numeric_character_references_import_into_text() {
+        let content = r#"<?xml version="1.0" encoding="UTF-8"?>
+            <office:document-content
+              xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+              xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+              office:version="1.3">
+              <office:body><office:text>
+                <text:p>caf&#233; &#x4e2d; &#8212; &amp; &unknown;</text:p>
+              </office:text></office:body>
+            </office:document-content>"#;
+
+        let parsed = read_odt_bytes(&test_package_with_content(content)).expect("package parses");
+
+        let Block::Paragraph(paragraph) = &parsed.sections[0].blocks[0] else {
+            panic!("first block should be a paragraph");
+        };
+        assert_eq!(
+            paragraph
+                .inlines
+                .iter()
+                .map(|inline| inline.text.as_str())
+                .collect::<String>(),
+            "café 中 — & "
+        );
+    }
+
+    #[test]
+    fn numeric_character_references_import_into_header_text() {
+        let content = r#"<?xml version="1.0" encoding="UTF-8"?>
+            <office:document-content
+              xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+              xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+              office:version="1.3">
+              <office:body><office:text><text:p>Body</text:p></office:text></office:body>
+            </office:document-content>"#;
+        let styles = r#"<?xml version="1.0" encoding="UTF-8"?>
+            <office:document-styles
+              xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+              xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+              xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+              office:version="1.3">
+              <office:master-styles>
+                <style:master-page>
+                  <style:header>
+                    <text:p>caf&#233; &#x4e2d; &#8212;</text:p>
+                  </style:header>
+                </style:master-page>
+              </office:master-styles>
+            </office:document-styles>"#;
+
+        let parsed =
+            read_odt_bytes(&test_package_with_content_and_styles(content, styles)).unwrap();
+
+        let header = &parsed.sections[0].page_regions.header;
+        assert!(!header.read_only);
+        let PageRegionBlock::Paragraph(paragraph) = &header.blocks[0];
+        assert_eq!(
+            paragraph
+                .inlines
+                .iter()
+                .map(|inline| inline.text.as_str())
+                .collect::<String>(),
+            "café 中 —"
+        );
+    }
+
+    #[test]
+    fn generated_odt_round_trips_numeric_character_references_and_ampersand() {
+        let mut document = Document::new_untitled();
+        document.sections[0].blocks = vec![paragraph_block("caf\u{e9} \u{4e2d} \u{2014} & <tag>")];
+
+        let bytes = write_odt_bytes(&document).expect("write should succeed");
+        let parsed = read_odt_bytes(&bytes).expect("read should succeed");
+
+        let Block::Paragraph(paragraph) = &parsed.sections[0].blocks[0] else {
+            panic!("first block should be a paragraph");
+        };
+        assert_eq!(
+            paragraph.inlines[0].text,
+            "caf\u{e9} \u{4e2d} \u{2014} & <tag>"
+        );
+    }
+
+    #[test]
     fn unsupported_odt_element_imports_with_warning() {
         let content = r#"<?xml version="1.0" encoding="UTF-8"?>
             <office:document-content
@@ -4227,6 +5188,134 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| warning.code == "odt_unsupported_element"));
+    }
+
+    #[test]
+    fn foreign_section_keeps_supported_blocks_in_order_and_reports_flattening() {
+        let package = test_package_with_text_body(
+            r#"<text:p>Before</text:p><text:section text:name="foreign">
+                <text:p>Section text</text:p><text:section text:name="nested">
+                  <text:p/><text:p>Nested text</text:p>
+                </text:section></text:section><text:p>After</text:p>"#,
+        );
+        let parsed = read_odt_bytes(&package).expect("foreign section parses");
+        assert_eq!(parsed.warnings.len(), 1);
+        assert_eq!(parsed.warnings[0].code, "odt_section_flattened");
+        let blocks = &parsed.sections[0].blocks;
+        assert_eq!(blocks.len(), 5);
+        for (block, expected) in
+            blocks
+                .iter()
+                .zip(["Before", "Section text", "", "Nested text", "After"])
+        {
+            let Block::Paragraph(paragraph) = block else {
+                panic!("expected a paragraph")
+            };
+            assert_eq!(
+                paragraph
+                    .inlines
+                    .iter()
+                    .map(|inline| inline.text.as_str())
+                    .collect::<String>(),
+                expected
+            );
+        }
+        let rewritten = write_odt_bytes(&parsed).expect("supported content can be saved as a copy");
+        let reopened = read_odt_bytes(&rewritten).expect("copy reopens");
+        assert_eq!(reopened.sections[0].blocks, *blocks);
+    }
+
+    #[test]
+    fn hidden_or_conditional_sections_omit_their_entire_subtree() {
+        let package = test_package_with_text_body(
+            r#"<text:p>Public before</text:p>
+               <text:section text:display="true" text:visibility="visible" text:is-hidden="false">
+                 <text:p>Public section</text:p>
+                 <text:section text:display="none">
+                   <text:p>Private explicitly hidden</text:p>
+                   <text:section text:display="true"><text:p>Private nested</text:p></text:section>
+                 </text:section>
+                 <text:section text:display="condition"><text:p>Private display condition</text:p></text:section>
+                 <text:section text:condition="ooow:condition"><text:p>Private condition expression</text:p></text:section>
+                 <text:section text:visibility="hidden"><text:p>Private visibility</text:p></text:section>
+                 <text:section text:is-hidden="true"><text:p>Private cached visibility</text:p></text:section>
+                 <alias:section xmlns:alias="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+                   xmlns:other="urn:example" other:display="true" alias:display="none">
+                   <text:p>Private alias</text:p>
+                 </alias:section>
+                 <text:section text:visibility="unknown"/>
+                 <text:section><text:p>Public nested</text:p></text:section>
+               </text:section>
+               <text:p>Public after</text:p>"#,
+        );
+        let parsed = read_odt_bytes(&package).expect("section controls are supported");
+        assert!(parsed
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "odt_section_flattened"));
+        assert!(parsed
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "odt_hidden_section_omitted"));
+        assert_eq!(
+            parsed.sections[0].blocks,
+            vec![
+                paragraph_block("Public before"),
+                paragraph_block("Public section"),
+                paragraph_block("Public nested"),
+                paragraph_block("Public after"),
+            ]
+        );
+        let rewritten = write_odt_bytes(&parsed).expect("visible copy can be saved");
+        assert!(!content_xml_from_package(&rewritten).contains("Private"));
+    }
+
+    #[test]
+    fn omitted_sections_keep_private_review_bodies_and_anchors_out_of_the_model() {
+        let package = test_package_with_text_body(
+            r#"<text:p><office:annotation office:name="public-range"><text:p>Public review</text:p>
+                 <text:section text:display="none"><text:p>Private embedded review text</text:p></text:section>
+               </office:annotation>Public first anchor</text:p>
+               <text:p><office:annotation office:name="reused"><text:p>Standalone point</text:p></office:annotation>Public middle</text:p>
+               <text:section text:display="none">
+                 <text:p><office:annotation office:name="private-range" word900:comment-id="cmt-import-1">
+                 <text:p>Private comment</text:p></office:annotation>Private anchor<office:annotation-end office:name="private-range"/></text:p>
+                 <text:p><office:annotation office:name="reused"><text:p>Private crossing comment</text:p></office:annotation>Private crossing anchor</text:p>
+               </text:section>
+               <text:p>Public final anchor<office:annotation-end office:name="public-range"/>Public suffix<office:annotation-end office:name="reused"/></text:p>
+               <text:p><office:annotation office:name="closes-hidden"><text:p>Review without a supported end</text:p></office:annotation>Public before hidden end</text:p>
+               <text:section text:condition="ooow:condition"><text:p>Private end<office:annotation-end office:name="closes-hidden"/></text:p></text:section>
+               <text:p>Public after hidden end</text:p>"#,
+        );
+        let parsed = read_odt_bytes(&package).expect("section controls are supported");
+        assert!(parsed
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "odt_hidden_section_omitted"));
+        assert!(parsed
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "odt_unanchored_comment"));
+        assert_eq!(parsed.comments.len(), 1);
+        assert_eq!(parsed.comments["cmt-import-1"].body, "Public review");
+        let mut anchored_text = String::new();
+        for block in &parsed.sections[0].blocks {
+            let Block::Paragraph(paragraph) = block else {
+                panic!("expected a paragraph")
+            };
+            for inline in &paragraph.inlines {
+                assert!(!inline.text.contains("Private"));
+                if !inline.comment_ids.is_empty() {
+                    assert_eq!(inline.comment_ids, ["cmt-import-1"]);
+                    anchored_text.push_str(&inline.text);
+                    anchored_text.push('|');
+                }
+            }
+        }
+        assert_eq!(
+            anchored_text,
+            "Public first anchor|Public middle|Public final anchor|"
+        );
     }
 
     #[test]
@@ -4290,6 +5379,11 @@ mod tests {
                 inlines: vec![Inline::text("Updated "), Inline::field(PageField::Date)],
             })];
 
+        let styles = render_styles_xml(&document);
+        assert!(styles.contains("<style:master-page style:name=\"Standard\""));
+        assert!(styles.contains("<style:header-first/>"));
+        assert!(styles.contains("<style:footer-first/>"));
+
         let parsed =
             read_odt_bytes(&write_odt_bytes(&document).expect("write should succeed")).unwrap();
 
@@ -4300,6 +5394,44 @@ mod tests {
         let PageRegionBlock::Paragraph(footer) = &parsed.sections[0].page_regions.footer.blocks[0];
         assert_eq!(footer.inlines[1].field, Some(PageField::Date));
         assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+    }
+
+    #[test]
+    fn disabled_first_page_regions_persist_without_external_rendering() {
+        let mut document = Document::new_untitled();
+        document.sections[0].page_regions.first_header.blocks =
+            vec![PageRegionBlock::Paragraph(PageRegionParagraph {
+                inlines: vec![Inline::text("Saved inactive header")],
+            })];
+        let styles = render_styles_xml(&document);
+        assert!(styles.contains("<word900:header-first><text:p>Saved inactive header</text:p>"));
+        assert!(!styles.contains("<style:header-first"));
+
+        let bytes = write_odt_bytes(&document).expect("inactive region can be stored");
+        let parsed = read_odt_bytes(&bytes).expect("inactive region can be reopened");
+        assert_eq!(
+            parsed.sections[0].page_regions,
+            document.sections[0].page_regions
+        );
+        assert!(parsed.warnings.is_empty());
+    }
+
+    #[test]
+    fn external_first_page_regions_enable_the_first_page_setting() {
+        let styles = r#"<office:document-styles
+            xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+            <office:master-styles><style:master-page style:name="Standard">
+              <style:header><text:p>Regular header</text:p></style:header>
+              <style:header-first><text:p>First header</text:p></style:header-first>
+              <style:footer-first/>
+            </style:master-page></office:master-styles></office:document-styles>"#;
+        let parsed = parse_page_regions_xml(styles).expect("external regions are supported");
+        assert!(parsed.regions.different_first_page);
+        let PageRegionBlock::Paragraph(first) = &parsed.regions.first_header.blocks[0];
+        assert_eq!(first.inlines, vec![Inline::text("First header")]);
+        assert!(parsed.regions.first_footer.blocks.is_empty());
     }
 
     #[test]
@@ -4548,6 +5680,7 @@ mod tests {
         assert!(content_xml.contains("word900:comment-id=\"cmt-review\""));
         assert!(content_xml.contains("word900:resolved=\"true\""));
         assert!(content_xml.contains("<dc:creator>Local User</dc:creator>"));
+        assert!(content_xml.contains("<dc:date>2026-06-25T12:00:00.123456789+00:00</dc:date>"));
         assert!(content_xml.contains("<text:p>Check this wording.</text:p>"));
         assert!(content_xml.contains("<office:annotation-end office:name=\"cmt-review\"/>"));
 
@@ -4979,6 +6112,10 @@ mod tests {
         let parsed = read_odt_bytes(&test_package_with_content(content)).expect("package parses");
 
         assert!(parsed.comments.is_empty());
+        assert!(parsed
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "odt_unanchored_comment"));
         let Block::Paragraph(paragraph) = &parsed.sections[0].blocks[0] else {
             panic!("first block should be a paragraph");
         };
@@ -4994,6 +6131,119 @@ mod tests {
             .inlines
             .iter()
             .all(|inline| inline.comment_ids.is_empty()));
+    }
+
+    #[test]
+    fn foreign_annotation_id_imports_comment_text() {
+        let content = r#"<?xml version="1.0" encoding="UTF-8"?>
+            <office:document-content
+              xmlns:dc="http://purl.org/dc/elements/1.1/"
+              xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+              xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+              office:version="1.3">
+              <office:body><office:text><text:p>Before<office:annotation office:name="annotation-1"><dc:creator>External User</dc:creator><dc:date>2026-06-25T12:00:00Z</dc:date><text:p>Foreign comment body</text:p></office:annotation>anchored<office:annotation-end office:name="annotation-1"/>After</text:p></office:text></office:body>
+            </office:document-content>"#;
+
+        let parsed = read_odt_bytes(&test_package_with_content(content)).expect("package parses");
+
+        assert_eq!(parsed.comments.len(), 1);
+        let comment = parsed
+            .comments
+            .values()
+            .next()
+            .expect("foreign comment should import");
+        assert_eq!(comment.author, "External User");
+        assert_eq!(comment.body, "Foreign comment body");
+        assert!(!comment.resolved);
+        assert!(validate_comment_id(&comment.id).is_ok());
+        let Block::Paragraph(paragraph) = &parsed.sections[0].blocks[0] else {
+            panic!("first block should be a paragraph");
+        };
+        let anchored = paragraph
+            .inlines
+            .iter()
+            .find(|inline| inline.text == "anchored")
+            .expect("anchored inline should parse");
+        assert_eq!(anchored.comment_ids, vec![comment.id.clone()]);
+    }
+
+    #[test]
+    fn foreign_comment_range_preserves_formatted_paragraphs_and_reserves_later_ids() {
+        let package = test_package_with_text_body(
+            r#"<text:p>Before<office:annotation office:name="foreign">
+                <text:p><text:span text:style-name="Bold">Important</text:span><text:s text:c="2"/>review</text:p>
+                <text:p>Second paragraph</text:p></office:annotation>first part</text:p>
+                <text:p>second part<office:annotation-end office:name="foreign"/>after</text:p>
+                <text:p><office:annotation office:name="native-range" word900:comment-id="cmt-import-1" word900:resolved="true">
+                <text:p>Native comment</text:p></office:annotation>native target<office:annotation-end office:name="native-range"/></text:p>"#,
+        );
+        let parsed = read_odt_bytes(&package).expect("foreign comments parse");
+        assert_eq!(parsed.comments.len(), 2);
+        assert_eq!(parsed.comments["cmt-import-1"].body, "Native comment");
+        assert!(parsed.comments["cmt-import-1"].resolved);
+        assert_eq!(
+            parsed.comments["cmt-import-2"].body,
+            "Important  review\nSecond paragraph"
+        );
+        assert!(parsed
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "odt_comment_formatting_flattened"));
+        let assert_anchors = |document: &Document| {
+            let expected = vec![
+                ("Before", vec![]),
+                ("first part", vec!["cmt-import-2"]),
+                ("second part", vec!["cmt-import-2"]),
+                ("after", vec![]),
+                ("native target", vec!["cmt-import-1"]),
+            ];
+            let actual: Vec<_> = document.sections[0]
+                .blocks
+                .iter()
+                .flat_map(|block| {
+                    let Block::Paragraph(paragraph) = block else {
+                        panic!("expected a paragraph")
+                    };
+                    paragraph.inlines.iter().map(|inline| {
+                        (
+                            inline.text.as_str(),
+                            inline
+                                .comment_ids
+                                .iter()
+                                .map(String::as_str)
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                })
+                .collect();
+            assert_eq!(actual, expected);
+        };
+        assert_anchors(&parsed);
+        let rewritten =
+            write_odt_bytes(&parsed).expect("supported comments can be saved as a copy");
+        let reopened = read_odt_bytes(&rewritten).expect("copy reopens");
+        assert_eq!(reopened.comments, parsed.comments);
+        assert_anchors(&reopened);
+    }
+
+    #[test]
+    fn foreign_point_comment_is_reported_without_attaching_to_following_text() {
+        let package = test_package_with_text_body(
+            r#"<text:p>Before<office:annotation office:name="repeat"><text:p>Range</text:p></office:annotation>
+            target<office:annotation-end office:name="repeat"/>after<office:annotation office:name="repeat">
+            <text:p>Point at the paragraph end</text:p></office:annotation></text:p><text:p>Next</text:p>"#,
+        );
+        let parsed = read_odt_bytes(&package).expect("foreign point comment parses with warnings");
+        assert_eq!(parsed.comments.len(), 1);
+        assert_eq!(parsed.comments.values().next().unwrap().body, "Range");
+        assert!(parsed
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "odt_unanchored_comment"));
+        let Block::Paragraph(next) = &parsed.sections[0].blocks[1] else {
+            panic!("expected a paragraph")
+        };
+        assert_eq!(next.inlines, vec![Inline::text("Next")]);
     }
 
     #[test]
@@ -5164,6 +6414,9 @@ mod tests {
         let bytes = write_odt_bytes(&document).expect("odt should write");
         let content_xml = content_xml_from_package(&bytes);
         assert!(content_xml.contains("word900:column-widths=\"250,750\""));
+        assert!(content_xml.contains("<table:table-column table:style-name=\"900w-column-250\"/><table:table-column table:style-name=\"900w-column-750\"/><table:table-row>"));
+        assert!(content_xml.contains("style:rel-column-width=\"250*\""));
+        assert!(content_xml.contains("style:rel-column-width=\"750*\""));
 
         let parsed = read_odt_bytes(&bytes).expect("odt should read");
         let Block::Table(table) = &parsed.sections[0].blocks[0] else {
@@ -5589,6 +6842,15 @@ mod tests {
             .unwrap();
         writer.write_all(content.as_bytes()).unwrap();
         writer.finish().unwrap().into_inner()
+    }
+
+    fn test_package_with_text_body(body: &str) -> Vec<u8> {
+        test_package_with_content(&format!(
+            "<office:document-content xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" \
+             xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" \
+             xmlns:word900=\"urn:900labs:900word:metadata\">\
+             <office:body><office:text>{body}</office:text></office:body></office:document-content>"
+        ))
     }
 
     fn content_xml_from_package(bytes: &[u8]) -> String {
