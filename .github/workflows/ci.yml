@@ -16,6 +16,22 @@ permissions:
   contents: read
 
 jobs:
+  native-workflow:
+    name: Native editing workflow / macOS
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - run: npm ci
+      - run: npm run build
+      - name: Edit, protect, save and reopen generated documents
+        run: cargo run --locked -p nine-hundred-word --features tauri/custom-protocol --example native_workflow
+
   quality-gate:
     name: Quality Gate
     runs-on: ubuntu-22.04
