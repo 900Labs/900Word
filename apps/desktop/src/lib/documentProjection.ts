@@ -205,7 +205,7 @@ export interface PageRegionParagraphBlock {
 export type PageRegionBlock = PageRegionParagraphBlock;
 
 export interface PageRegion {
-  blocks: PageRegionBlock[];
+  blocks?: PageRegionBlock[];
   read_only?: boolean;
 }
 
@@ -214,10 +214,20 @@ export interface PageRegions {
   footer?: PageRegion;
   first_header?: PageRegion;
   first_footer?: PageRegion;
+  even_header?: PageRegion;
+  even_footer?: PageRegion;
   different_first_page?: boolean;
+  different_even_pages?: boolean;
 }
 
-export type PageRegionKind = 'header' | 'footer' | 'first_header' | 'first_footer';
+export const pageRegionKinds = ['header', 'footer', 'first_header', 'first_footer', 'even_header', 'even_footer'] as const;
+export type PageRegionKind = (typeof pageRegionKinds)[number];
+
+export interface PageRegionDraft {
+  text: Record<PageRegionKind, string>;
+  differentFirstPage: boolean;
+  differentEvenPages: boolean;
+}
 
 export interface PageSetup {
   width_mm: number;
@@ -434,6 +444,11 @@ export type DocumentCommand =
     }
   | {
       type: 'set_different_first_page';
+      section_index: number;
+      enabled: boolean;
+    }
+  | {
+      type: 'set_different_even_pages';
       section_index: number;
       enabled: boolean;
     }
@@ -1416,8 +1431,46 @@ export function pageRegionTextToBlocks(text: string): PageRegionBlock[] {
   }));
 }
 
-export function pageRegionIsReadOnly(region: PageRegion | undefined): boolean {
-  return Boolean(region?.read_only);
+export function pageRegionsHaveReadOnlyContent(regions: PageRegions | undefined): boolean {
+  return pageRegionKinds.some((region) => regions?.[region]?.read_only);
+}
+
+export function createPageRegionDraft(regions: PageRegions = {}): PageRegionDraft {
+  return {
+    text: {
+      header: pageRegionToText(regions.header),
+      footer: pageRegionToText(regions.footer),
+      first_header: pageRegionToText(regions.first_header),
+      first_footer: pageRegionToText(regions.first_footer),
+      even_header: pageRegionToText(regions.even_header),
+      even_footer: pageRegionToText(regions.even_footer)
+    },
+    differentFirstPage: Boolean(regions.different_first_page),
+    differentEvenPages: Boolean(regions.different_even_pages)
+  };
+}
+
+export function buildPageRegionUpdateCommands(
+  draft: PageRegionDraft,
+  sectionIndex: number,
+  current: PageRegions = {}
+): DocumentCommand[] {
+  const commands: DocumentCommand[] = pageRegionKinds.map((region) => {
+    const saved = current[region];
+    return {
+      type: 'update_page_region',
+      section_index: sectionIndex,
+      region,
+      blocks: saved && draft.text[region] === pageRegionToText(saved)
+        ? saved.blocks ?? []
+        : pageRegionTextToBlocks(draft.text[region])
+    };
+  });
+  commands.push(
+    { type: 'set_different_first_page', section_index: sectionIndex, enabled: draft.differentFirstPage },
+    { type: 'set_different_even_pages', section_index: sectionIndex, enabled: draft.differentEvenPages }
+  );
+  return commands;
 }
 
 function inlineToPlainText(inline: Inline): string {

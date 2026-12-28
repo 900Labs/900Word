@@ -100,7 +100,14 @@
     const inlines = section.page_regions?.footer?.blocks[0]?.value.inlines;
     return inlines?.length === 2 && inlines[0].text === 'Issued ' && inlines[1].field === 'date_dmy';
   }
-  async function insertFormattedFooter() {
+  async function hasEvenRegions() {
+    const regions = (await invoke('get_document_state')).sections[0].page_regions;
+    const header = regions?.even_header?.blocks[0]?.value.inlines;
+    const footer = regions?.even_footer?.blocks[0]?.value.inlines;
+    return regions?.different_even_pages && header?.length === 1 && header[0].text === 'Even header'
+      && footer?.length === 2 && footer[0].text === 'Even page ' && footer[1].field === 'page_number';
+  }
+  async function insertPageRegions() {
     $('#settings-tab').click();
     await until('missing date format selector', () => $('#page-region-date-format')?.offsetWidth);
     const selector = $('#page-region-date-format');
@@ -111,8 +118,23 @@
     footer.dispatchEvent(new Event('input', { bubbles: true }));
     document.querySelectorAll('.page-regions-grid .field-button-row')[1].querySelector('button:last-child').click();
     await until('formatted date token missing', () => footer.value === 'Issued {{date_dmy}}');
+    const toggle = $('#different-even-pages');
+    if (toggle.checked || $('#even-header') || $('#even-footer')) throw new Error('even pages initially enabled');
+    toggle.click();
+    await until('even page controls missing', () => $('#even-footer')?.offsetWidth);
+    for (const [id, value] of [['#even-header', 'Even header'], ['#even-footer', 'Even page ']]) {
+      $(id).value = value;
+      $(id).dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    $('#even-footer').closest('.page-region-editor').querySelector('.field-button-row button').click();
+    await until('even page number token missing', () => $('#even-footer').value === 'Even page {{page_number}}');
+    toggle.click();
+    await until('even page controls still visible', () => !$('#even-footer'));
+    toggle.click();
+    await until('even page draft lost', () => $('#even-footer')?.value === 'Even page {{page_number}}');
     $('.page-regions-grid + button').click();
     await until('formatted date did not reach Rust', hasFormattedFooter);
+    await until('even page fields did not reach Rust', hasEvenRegions);
     $('#editor-tab').click();
     await until('return to editor', () => editor()?.offsetWidth && idle());
   }
@@ -189,7 +211,14 @@
       shortcut('n');
       await choose(choice); // Cancel decision, cancel Save As, then reject a missing parent.
     }
-    await insertFormattedFooter();
+    await insertPageRegions();
+    shortcut('z');
+    await until('page region edit was not one undo step', async () => {
+      const region = (await invoke('get_document_state')).sections[0].page_regions;
+      return !region && editor()?.querySelector('strong,b')?.textContent === text;
+    });
+    shortcut('z', true);
+    await until('page region redo lost fields', async () => await hasEvenRegions() && await hasFormattedFooter());
     start = performance.now();
     shortcut('s', true);
     await until('Save As', async () => idle() && (await state()).has_current_path && !(await state()).dirty);
@@ -202,6 +231,10 @@
     times.reopenMs = Math.round(performance.now() - start);
     if (!await hasFormattedFooter() || document.querySelectorAll('.page-regions-grid textarea')[1].value !== 'Issued {{date_dmy}}') {
       throw new Error('formatted footer changed after ODT reopen');
+    }
+    if (!await hasEvenRegions() || !$('#different-even-pages')?.checked ||
+        $('#even-header')?.value !== 'Even header' || $('#even-footer')?.value !== 'Even page {{page_number}}') {
+      throw new Error('even page regions changed after ODT reopen');
     }
     start = performance.now();
     shortcut('e', true);
@@ -229,7 +262,7 @@
       await until('native print request', () => idle() && $('.document-status')?.textContent === 'Print requested');
       await new Promise(resolve => setTimeout(resolve, 750));
     }
-    await emit('probe-result', { ok: true, times, formattedFooterRestored: true, previewRequested: Boolean(window.probePrintPreview) });
+    await emit('probe-result', { ok: true, times, formattedFooterRestored: true, evenRegionsRestored: true, previewRequested: Boolean(window.probePrintPreview) });
   } catch (error) {
     await emit('probe-result', { ok: false, error: String(error), status: $('.document-status')?.textContent });
   }

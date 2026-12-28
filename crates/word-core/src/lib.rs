@@ -317,6 +317,18 @@ impl Document {
                 self.touch();
                 Ok(())
             }
+            DocumentCommand::SetDifferentEvenPages {
+                section_index,
+                enabled,
+            } => {
+                let section = self
+                    .sections
+                    .get_mut(section_index)
+                    .ok_or(DocumentError::SectionOutOfBounds { section_index })?;
+                section.page_regions.different_even_pages = enabled;
+                self.touch();
+                Ok(())
+            }
             DocumentCommand::UpdateStyle { style } => self.register_style(style),
             DocumentCommand::SetTrackChangesRecording { enabled } => {
                 self.track_changes.recording = enabled;
@@ -776,6 +788,12 @@ pub struct PageRegions {
     pub first_footer: PageRegion,
     #[serde(default, skip_serializing_if = "is_false")]
     pub different_first_page: bool,
+    #[serde(default, skip_serializing_if = "PageRegion::is_default")]
+    pub even_header: PageRegion,
+    #[serde(default, skip_serializing_if = "PageRegion::is_default")]
+    pub even_footer: PageRegion,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub different_even_pages: bool,
 }
 
 impl PageRegions {
@@ -789,6 +807,8 @@ impl PageRegions {
             PageRegionKind::Footer => &self.footer,
             PageRegionKind::FirstHeader => &self.first_header,
             PageRegionKind::FirstFooter => &self.first_footer,
+            PageRegionKind::EvenHeader => &self.even_header,
+            PageRegionKind::EvenFooter => &self.even_footer,
         }
     }
 
@@ -798,29 +818,28 @@ impl PageRegions {
             PageRegionKind::Footer => &mut self.footer,
             PageRegionKind::FirstHeader => &mut self.first_header,
             PageRegionKind::FirstFooter => &mut self.first_footer,
+            PageRegionKind::EvenHeader => &mut self.even_header,
+            PageRegionKind::EvenFooter => &mut self.even_footer,
         }
     }
 
-    pub fn has_content(&self) -> bool {
+    fn all(&self) -> [&PageRegion; 6] {
         [
             self.header(),
             self.footer(),
             self.first_header(),
             self.first_footer(),
+            self.even_header(),
+            self.even_footer(),
         ]
-        .iter()
-        .any(|region| region.has_content())
+    }
+
+    pub fn has_content(&self) -> bool {
+        self.all().into_iter().any(PageRegion::has_content)
     }
 
     pub fn has_read_only_content(&self) -> bool {
-        [
-            self.header(),
-            self.footer(),
-            self.first_header(),
-            self.first_footer(),
-        ]
-        .iter()
-        .any(|region| region.read_only)
+        self.all().into_iter().any(|region| region.read_only)
     }
 
     pub fn header(&self) -> &PageRegion {
@@ -837,6 +856,30 @@ impl PageRegions {
 
     pub fn first_footer(&self) -> &PageRegion {
         &self.first_footer
+    }
+
+    pub fn even_header(&self) -> &PageRegion {
+        &self.even_header
+    }
+
+    pub fn even_footer(&self) -> &PageRegion {
+        &self.even_footer
+    }
+
+    /// Select regions by the one-based page in the original document. An
+    /// enabled but empty override intentionally suppresses the default.
+    pub fn for_page_in_section(
+        &self,
+        page_number: usize,
+        first_in_section: bool,
+    ) -> (&PageRegion, &PageRegion) {
+        if self.different_first_page && first_in_section {
+            (self.first_header(), self.first_footer())
+        } else if self.different_even_pages && page_number > 0 && page_number.is_multiple_of(2) {
+            (self.even_header(), self.even_footer())
+        } else {
+            (self.header(), self.footer())
+        }
     }
 }
 
@@ -865,6 +908,8 @@ pub enum PageRegionKind {
     Footer,
     FirstHeader,
     FirstFooter,
+    EvenHeader,
+    EvenFooter,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1516,6 +1561,10 @@ pub enum DocumentCommand {
         blocks: Vec<PageRegionBlock>,
     },
     SetDifferentFirstPage {
+        section_index: usize,
+        enabled: bool,
+    },
+    SetDifferentEvenPages {
         section_index: usize,
         enabled: bool,
     },
@@ -3253,6 +3302,105 @@ mod tests {
 
         assert_eq!(document.sections[0].page_regions.header.blocks, blocks);
         assert!(document.sections[0].page_regions.different_first_page);
+    }
+
+    #[test]
+    fn region_selection_uses_physical_parity_and_respects_blank_overrides() {
+        let region = |label| PageRegion {
+            blocks: vec![PageRegionBlock::Paragraph(PageRegionParagraph {
+                inlines: vec![Inline::text(label)],
+            })],
+            read_only: false,
+        };
+        let mut r = PageRegions {
+            header: region("Odd header"),
+            footer: region("Odd footer"),
+            first_header: region("First header"),
+            even_footer: region("Even footer"),
+            different_first_page: true,
+            different_even_pages: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            r.for_page_in_section(1, true),
+            (&r.first_header, &r.first_footer)
+        );
+        assert_eq!(
+            r.for_page_in_section(2, false),
+            (&r.even_header, &r.even_footer)
+        );
+        assert_eq!(r.for_page_in_section(3, false), (&r.header, &r.footer));
+        assert_eq!(
+            r.for_page_in_section(4, true),
+            (&r.first_header, &r.first_footer)
+        );
+        r.different_first_page = false;
+        assert_eq!(
+            r.for_page_in_section(4, true),
+            (&r.even_header, &r.even_footer)
+        );
+        r.different_even_pages = false;
+        assert_eq!(r.for_page_in_section(4, false), (&r.header, &r.footer));
+    }
+
+    #[test]
+    fn even_page_commands_are_atomic_and_compatible_with_older_documents() {
+        let mut doc = Document::new_untitled();
+        let mut undo = UndoStack::default();
+        let legacy: PageRegions = serde_json::from_str(r#"{"different_first_page":true}"#).unwrap();
+        assert_eq!(
+            serde_json::to_string(&legacy).unwrap(),
+            r#"{"different_first_page":true}"#
+        );
+        assert!(!legacy.different_even_pages);
+        let toggle: DocumentCommand = serde_json::from_str(
+            r#"{"type":"set_different_even_pages","section_index":0,"enabled":true}"#,
+        )
+        .unwrap();
+        let mut commands = vec![toggle];
+        for region in [PageRegionKind::EvenHeader, PageRegionKind::EvenFooter] {
+            commands.push(DocumentCommand::UpdatePageRegion {
+                section_index: 0,
+                region,
+                blocks: vec![PageRegionBlock::Paragraph(PageRegionParagraph {
+                    inlines: vec![
+                        Inline::text("Even\u{0001} "),
+                        Inline::field(PageField::PageNumber),
+                    ],
+                })],
+            });
+        }
+        let mut protected = doc.clone();
+        protected.sections[0].page_regions.even_footer.read_only = true;
+        assert!(protected.sections[0].page_regions.has_read_only_content());
+        let before = protected.clone();
+        assert_eq!(
+            protected.apply_commands(commands.clone()),
+            Err(DocumentError::ReadOnlyPageRegion {
+                region: PageRegionKind::EvenFooter
+            })
+        );
+        assert_eq!(protected, before);
+        assert!(undo.apply_commands(&mut doc, commands).unwrap());
+        let edited = doc.sections[0].page_regions.clone();
+        assert!(edited.different_even_pages && edited.has_content());
+        for region in [PageRegionKind::EvenHeader, PageRegionKind::EvenFooter] {
+            let PageRegionBlock::Paragraph(p) = &edited.region(region).blocks[0];
+            assert_eq!(p.inlines[0].text, "Even ");
+            assert_eq!(p.inlines[1].field, Some(PageField::PageNumber));
+        }
+        undo.undo(&mut doc).unwrap();
+        assert!(doc.sections[0].page_regions.is_default());
+        undo.redo(&mut doc).unwrap();
+        assert_eq!(doc.sections[0].page_regions, edited);
+        doc.apply_command(DocumentCommand::SetDifferentEvenPages {
+            section_index: 0,
+            enabled: false,
+        })
+        .unwrap();
+        let r = &doc.sections[0].page_regions;
+        assert_eq!(r.even_footer, edited.even_footer);
+        assert_eq!(r.for_page_in_section(2, false), (&r.header, &r.footer));
     }
 
     #[test]

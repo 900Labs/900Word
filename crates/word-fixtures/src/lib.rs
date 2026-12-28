@@ -4,10 +4,10 @@ use uuid::Uuid;
 use word_core::{
     AssetRef, Block, CommentThread, Document, Heading, ImageAlignment, ImageBlock,
     ImagePresentation, Inline, InlineMark, InlineNoteReference, ListBlock, ListItem, Note,
-    NoteKind, PageField, PageRegionBlock, PageRegionParagraph, Paragraph, ParagraphAlignment,
-    ParagraphFormat, StyleId, Table, TableCell, TableCellBorder, TableCellPresentation,
-    TableOfContents, TableOfContentsEntry, TableRow, TrackChangesState, TrackedChange,
-    TrackedChangeKind,
+    NoteKind, PageField, PageRegionBlock, PageRegionParagraph, PageSetup, Paragraph,
+    ParagraphAlignment, ParagraphFormat, StyleId, Table, TableCell, TableCellBorder,
+    TableCellPresentation, TableOfContents, TableOfContentsEntry, TableRow, TrackChangesState,
+    TrackedChange, TrackedChangeKind,
 };
 
 mod visual;
@@ -226,6 +226,70 @@ pub fn compatibility_sample() -> Document {
         ]),
     ];
     document
+}
+
+pub fn multipage_sample() -> Document {
+    let mut document = Document::new_untitled();
+    let timestamp = "2026-02-06T09:30:00Z"
+        .parse::<Timestamp>()
+        .expect("generated field report timestamp");
+    document.id = fixture_id(30);
+    document.meta.title = "Estuary Monitoring Field Report".to_string();
+    document.meta.created_at = timestamp;
+    document.meta.modified_at = timestamp;
+
+    let section = &mut document.sections[0];
+    section.id = fixture_id(31);
+    section.page = PageSetup {
+        width_mm: 180,
+        height_mm: 240,
+        margin_top_mm: 20,
+        margin_right_mm: 16,
+        margin_bottom_mm: 20,
+        margin_left_mm: 18,
+    };
+    let reports = [
+        "TIDELINE: At dawn, the survey team checked the tide gauge and recorded a clear channel.",
+        "REEDBANK: Midmorning observations showed new reed growth along the sheltered bank.",
+        "GRAVELBAR: An afternoon pass confirmed the gravel bar remained above the waterline.",
+        "WATCHPOST: At dusk, the team logged the final reading and secured the monitoring station.",
+    ];
+    section.blocks.clear();
+    for (index, text) in reports.into_iter().enumerate() {
+        if index > 0 {
+            section.blocks.push(Block::PageBreak);
+        }
+        section
+            .blocks
+            .push(paragraph_block_with_inlines(vec![Inline::text(text)]));
+    }
+
+    let regions = &mut section.page_regions;
+    regions.different_first_page = true;
+    regions.different_even_pages = true;
+    regions.first_header.blocks = vec![page_region_paragraph(vec![
+        Inline::text("First header | Estuary monitoring | Survey date "),
+        Inline::field(PageField::DateDmy),
+    ])];
+    regions.even_header.blocks = vec![page_region_paragraph(vec![Inline::text(
+        "Even header | Estuary monitoring",
+    )])];
+    regions.header.blocks = vec![page_region_paragraph(vec![Inline::text(
+        "Odd header | Estuary monitoring",
+    )])];
+    regions.first_footer.blocks = vec![field_report_footer("First footer | Page ")];
+    regions.even_footer.blocks = vec![field_report_footer("Even footer | Page ")];
+    regions.footer.blocks = vec![field_report_footer("Odd footer | Page ")];
+    document
+}
+
+fn field_report_footer(label: &str) -> PageRegionBlock {
+    page_region_paragraph(vec![
+        Inline::text(label),
+        Inline::field(PageField::PageNumber),
+        Inline::text(" of "),
+        Inline::field(PageField::PageCount),
+    ])
 }
 
 pub fn multilingual_sample_json() -> String {

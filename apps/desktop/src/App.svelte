@@ -59,7 +59,9 @@
   } from './lib/editor';
   import {
     buildEditorSyncCommands,
+    buildPageRegionUpdateCommands,
     canEditProjectedDocument,
+    createPageRegionDraft,
     documentLinkTargets,
     documentLinkTargetsFromEditableBlocks,
     documentOutline,
@@ -70,9 +72,8 @@
     nextNoteLabelInDocument,
     noteSummariesInDocument,
     pageFieldTokens,
-    pageRegionIsReadOnly,
-    pageRegionTextToBlocks,
-    pageRegionToText,
+    pageRegionKinds,
+    pageRegionsHaveReadOnlyContent,
     trackedChangesInDocument,
     type Block,
     type DatePageField,
@@ -386,12 +387,16 @@
   let ignoredSpellWords = new Set<string>();
   let ignoredSpellInstances = new Set<string>();
   let pageSetup = $state<PageSetup>(defaultPageSetup());
-  let headerText = $state('');
-  let footerText = $state('');
-  let firstHeaderText = $state('');
-  let firstFooterText = $state('');
-  let differentFirstPage = $state(false);
+  let pageRegionDraft = $state(createPageRegionDraft());
   let datePageField = $state<DatePageField>('date');
+  const pageRegionLabels: Record<PageRegionKind, { text: UiStringKey; fields: UiStringKey; id?: string }> = {
+    header: { text: 'header', fields: 'headerFields' },
+    footer: { text: 'footer', fields: 'footerFields' },
+    first_header: { text: 'firstHeader', fields: 'firstHeaderFields' },
+    first_footer: { text: 'firstFooter', fields: 'firstFooterFields' },
+    even_header: { text: 'evenHeader', fields: 'evenHeaderFields', id: 'even-header' },
+    even_footer: { text: 'evenFooter', fields: 'evenFooterFields', id: 'even-footer' }
+  };
   let findQuery = $state('');
   let replaceText = $state('');
   let findCaseSensitive = $state(false);
@@ -792,12 +797,7 @@
     editorIsEmpty = plainText.trim().length === 0;
     editorHasStarted = !editorIsEmpty;
     pageSetup = document.sections[0]?.page ?? defaultPageSetup();
-    const pageRegions = document.sections[0]?.page_regions ?? {};
-    headerText = pageRegionToText(pageRegions.header);
-    footerText = pageRegionToText(pageRegions.footer);
-    firstHeaderText = pageRegionToText(pageRegions.first_header);
-    firstFooterText = pageRegionToText(pageRegions.first_footer);
-    differentFirstPage = Boolean(pageRegions.different_first_page);
+    pageRegionDraft = createPageRegionDraft(document.sections[0]?.page_regions);
     projectionWarnings = collectDocumentWarnings(document);
     spellIssues = [];
     spellIssueRanges = [];
@@ -2592,37 +2592,7 @@
 
     try {
       await waitForEditorSync();
-      const commands: DocumentCommand[] = [
-        {
-          type: 'update_page_region',
-          section_index: 0,
-          region: 'header',
-          blocks: pageRegionTextToBlocks(headerText)
-        },
-        {
-          type: 'update_page_region',
-          section_index: 0,
-          region: 'footer',
-          blocks: pageRegionTextToBlocks(footerText)
-        },
-        {
-          type: 'update_page_region',
-          section_index: 0,
-          region: 'first_header',
-          blocks: pageRegionTextToBlocks(firstHeaderText)
-        },
-        {
-          type: 'update_page_region',
-          section_index: 0,
-          region: 'first_footer',
-          blocks: pageRegionTextToBlocks(firstFooterText)
-        },
-        {
-          type: 'set_different_first_page',
-          section_index: 0,
-          enabled: differentFirstPage
-        }
-      ];
+      const commands = buildPageRegionUpdateCommands(pageRegionDraft, 0, documentState?.sections[0]?.page_regions);
       const document = await invoke<DocumentState>('apply_document_commands', { commands });
       await loadDocumentIntoEditor(document, tr('pageRegionsUpdated'));
       await refreshFileState();
@@ -2632,26 +2602,11 @@
   });
 
   function insertPageFieldToken(region: PageRegionKind, field: PageField) {
-    const token = pageFieldTokens[field];
-    if (region === 'header') {
-      headerText += token;
-    } else if (region === 'footer') {
-      footerText += token;
-    } else if (region === 'first_header') {
-      firstHeaderText += token;
-    } else {
-      firstFooterText += token;
-    }
+    pageRegionDraft.text[region] += pageFieldTokens[field];
   }
 
   function pageRegionsReadOnly() {
-    const regions = documentState?.sections[0]?.page_regions;
-    return (
-      pageRegionIsReadOnly(regions?.header) ||
-      pageRegionIsReadOnly(regions?.footer) ||
-      pageRegionIsReadOnly(regions?.first_header) ||
-      pageRegionIsReadOnly(regions?.first_footer)
-    );
+    return pageRegionsHaveReadOnlyContent(documentState?.sections[0]?.page_regions);
   }
 
   function updatePageSetupField(field: keyof PageSetup, value: number) {
@@ -3063,6 +3018,7 @@
 <main
   class:high-contrast={settings.high_contrast}
   class="app-shell"
+  data-active-view={activeView}
   data-large-toolbar={settings.large_toolbar ? 'true' : 'false'}
   data-low-resource={settings.low_resource ? 'true' : 'false'}
   data-reduced-motion={settings.reduced_motion ? 'true' : 'false'}
@@ -6482,8 +6438,12 @@
           <h3 id="page-regions-heading">{tr('headersFooters')}</h3>
           <div class="page-region-options">
             <label class="check-row">
-              <input bind:checked={differentFirstPage} disabled={!editorEditable || pageRegionsReadOnly()} type="checkbox" />
+              <input bind:checked={pageRegionDraft.differentFirstPage} disabled={!editorEditable || pageRegionsReadOnly()} type="checkbox" />
               {tr('differentFirstPage')}
+            </label>
+            <label class="check-row">
+              <input id="different-even-pages" bind:checked={pageRegionDraft.differentEvenPages} disabled={!editorEditable || pageRegionsReadOnly()} type="checkbox" />
+              {tr('differentEvenPages')}
             </label>
             <label class="page-region-date-format">
               {tr('dateFieldFormat')}
@@ -6495,64 +6455,29 @@
               </select>
             </label>
           </div>
-          <div class="page-regions-grid">
-            <label>
-              {tr('header')}
-              <textarea
-                bind:value={headerText}
-                disabled={!editorEditable || pageRegionsReadOnly()}
-                rows="2"
-              ></textarea>
-            </label>
-            <div class="field-button-row" role="group" aria-label={tr('headerFields')}>
-              <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('header', 'page_number')}>{tr('pageNumber')}</button>
-              <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('header', 'page_count')}>{tr('pageCount')}</button>
-              <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('header', datePageField)}>{tr('dateField')}</button>
-            </div>
-
-            <label>
-              {tr('footer')}
-              <textarea
-                bind:value={footerText}
-                disabled={!editorEditable || pageRegionsReadOnly()}
-                rows="2"
-              ></textarea>
-            </label>
-            <div class="field-button-row" role="group" aria-label={tr('footerFields')}>
-              <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('footer', 'page_number')}>{tr('pageNumber')}</button>
-              <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('footer', 'page_count')}>{tr('pageCount')}</button>
-              <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('footer', datePageField)}>{tr('dateField')}</button>
-            </div>
-
-            {#if differentFirstPage}
-              <label>
-                {tr('firstHeader')}
-                <textarea
-                  bind:value={firstHeaderText}
-                  disabled={!editorEditable || pageRegionsReadOnly()}
-                  rows="2"
-                ></textarea>
-              </label>
-              <div class="field-button-row" role="group" aria-label={tr('firstHeaderFields')}>
-                <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('first_header', 'page_number')}>{tr('pageNumber')}</button>
-                <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('first_header', 'page_count')}>{tr('pageCount')}</button>
-                <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('first_header', datePageField)}>{tr('dateField')}</button>
-              </div>
-
-              <label>
-                {tr('firstFooter')}
-                <textarea
-                  bind:value={firstFooterText}
-                  disabled={!editorEditable || pageRegionsReadOnly()}
-                  rows="2"
-                ></textarea>
-              </label>
-              <div class="field-button-row" role="group" aria-label={tr('firstFooterFields')}>
-                <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('first_footer', 'page_number')}>{tr('pageNumber')}</button>
-                <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('first_footer', 'page_count')}>{tr('pageCount')}</button>
-                <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('first_footer', datePageField)}>{tr('dateField')}</button>
-              </div>
-            {/if}
+          <div class="page-regions-grid page-region-editor-grid">
+            {#each pageRegionKinds as region (region)}
+              {#if (!region.startsWith('first_') || pageRegionDraft.differentFirstPage) &&
+                (!region.startsWith('even_') || pageRegionDraft.differentEvenPages)}
+                {@const labels = pageRegionLabels[region]}
+                <div class="page-region-editor">
+                  <label>
+                    {tr(labels.text)}
+                    <textarea
+                      id={labels.id}
+                      bind:value={pageRegionDraft.text[region]}
+                      disabled={!editorEditable || pageRegionsReadOnly()}
+                      rows="2"
+                    ></textarea>
+                  </label>
+                  <div class="field-button-row" role="group" aria-label={tr(labels.fields)}>
+                    <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken(region, 'page_number')}>{tr('pageNumber')}</button>
+                    <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken(region, 'page_count')}>{tr('pageCount')}</button>
+                    <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken(region, datePageField)}>{tr('dateField')}</button>
+                  </div>
+                </div>
+              {/if}
+            {/each}
           </div>
           <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={applyPageRegions}>{tr('applyHeadersFooters')}</button>
         </section>

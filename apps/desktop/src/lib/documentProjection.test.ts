@@ -4,7 +4,9 @@ import { supportedSchema } from './editorSchema';
 import rustUntitled from './fixtures/untitled-rust.json';
 import {
   buildEditorSyncCommands,
+  buildPageRegionUpdateCommands,
   canEditProjectedDocument,
+  createPageRegionDraft,
   documentLinkTargets,
   documentLinkTargetsFromEditableBlocks,
   documentOutline,
@@ -19,9 +21,11 @@ import {
   pageFieldTokens,
   pageRegionTextToBlocks,
   pageRegionToText,
+  pageRegionsHaveReadOnlyContent,
   trackedChangesInDocument,
   type DocumentState,
-  type PageRegion
+  type PageRegion,
+  type PageRegions
 } from './documentProjection';
 
 it('round-trips edits to a Rust-serialized untitled document with omitted style properties', () => {
@@ -282,6 +286,52 @@ describe('documentToText', () => {
       { text: '1970-01-01', field: 'date', marks: [], link: null }
     ]);
     expect(pageRegionToText({ blocks })).toBe(text);
+  });
+
+  it('keeps dormant even regions in the same update batch and restores their draft on reopen', () => {
+    const saved: PageRegions = {
+      different_first_page: true,
+      even_header: {
+        blocks: [{
+          type: 'Paragraph',
+          value: { inlines: [{ text: '23/08/2026', field: 'date_dmy', marks: ['Bold'] }] }
+        }]
+      }
+    };
+    const draft = createPageRegionDraft(saved);
+    expect(draft.differentEvenPages).toBe(false);
+    expect(draft.text.even_header).toBe('{{date_dmy}}');
+
+    draft.differentEvenPages = true;
+    draft.text.even_footer = 'Even {{page_number}}/{{page_count}} at {{date_mdy_short}}';
+    draft.differentEvenPages = false;
+    const commands = buildPageRegionUpdateCommands(draft, 0, saved);
+    const updates = commands.filter((command) => command.type === 'update_page_region');
+    expect(updates.map(({ region }) => region)).toEqual([
+      'header', 'footer', 'first_header', 'first_footer', 'even_header', 'even_footer'
+    ]);
+    expect(updates.find(({ region }) => region === 'even_header')?.blocks).toEqual(saved.even_header?.blocks);
+    const evenFooter = updates.find(({ region }) => region === 'even_footer');
+    expect(evenFooter?.blocks[0].value.inlines.map(({ field }) => field).filter(Boolean)).toEqual([
+      'page_number', 'page_count', 'date_mdy_short'
+    ]);
+    expect(commands.slice(-2)).toEqual([
+      { type: 'set_different_first_page', section_index: 0, enabled: true },
+      { type: 'set_different_even_pages', section_index: 0, enabled: false }
+    ]);
+
+    const reopened = createPageRegionDraft({
+      ...saved,
+      different_even_pages: false,
+      even_footer: { blocks: evenFooter!.blocks }
+    });
+    expect(reopened).toEqual(draft);
+  });
+
+  it.each(['even_header', 'even_footer'] as const)('protects read-only %s content while even pages are disabled', (region) => {
+    const saved = { different_even_pages: false, [region]: { read_only: true } };
+    expect(pageRegionsHaveReadOnlyContent(saved)).toBe(true);
+    expect(pageRegionsHaveReadOnlyContent({})).toBe(false);
   });
 
   it('warns when imported page regions are read-only', () => {

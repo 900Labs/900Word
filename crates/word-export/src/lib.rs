@@ -556,7 +556,6 @@ struct PdfDestinationCollectionContext<'a> {
 struct PdfPage {
     page_number: usize,
     section_index: usize,
-    section_page_number: usize,
     page_setup: PageSetup,
     body_top: f32,
     body_bottom: f32,
@@ -645,16 +644,15 @@ impl PdfPaginator<'_> {
     fn start_page(&mut self, section_index: usize) -> Result<&mut PdfPage, ExportError> {
         if self.current.is_none() {
             let page_number = self.pages.len() + 1;
-            let section_page_number = self
+            let first_in_section = self
                 .pages
                 .last()
-                .filter(|page| page.section_index == section_index)
-                .map_or(1, |page| page.section_page_number + 1);
+                .is_none_or(|page| page.section_index != section_index);
             let page = layout_pdf_page(
                 self.document,
                 section_index,
                 page_number,
-                section_page_number,
+                first_in_section,
                 self.page_field_digits,
             )?;
             return Ok(self.current.insert(page));
@@ -730,7 +728,7 @@ fn layout_pdf_page(
     document: &Document,
     section_index: usize,
     page_number: usize,
-    section_page_number: usize,
+    first_in_section: bool,
     page_field_digits: usize,
 ) -> Result<PdfPage, ExportError> {
     let section = &document.sections[section_index];
@@ -739,12 +737,9 @@ fn layout_pdf_page(
     if content_width <= 0.0 {
         return Err(pdf_layout_error(section_index, "page width"));
     }
-    let regions = &section.page_regions;
-    let (header, footer) = if regions.different_first_page && section_page_number == 1 {
-        (&regions.first_header, &regions.first_footer)
-    } else {
-        (&regions.header, &regions.footer)
-    };
+    let (header, footer) = section
+        .page_regions
+        .for_page_in_section(page_number, first_in_section);
     let width = PdfTextWidth::new(content_width, PDF_REGION_FONT_SIZE, page_field_digits);
     let header_lines = pdf_region_lines(header, document, width)
         .ok_or_else(|| pdf_layout_error(section_index, "header text"))?;
@@ -764,7 +759,6 @@ fn layout_pdf_page(
     Ok(PdfPage {
         page_number,
         section_index,
-        section_page_number,
         page_setup: setup.clone(),
         body_top,
         body_bottom,
@@ -1273,25 +1267,22 @@ fn push_section_regions_text(
     before_body: bool,
     output: &mut String,
 ) {
+    let regions = &section.page_regions;
     if before_body {
-        if section.page_regions.different_first_page {
-            push_region_text(
-                "First page header",
-                &section.page_regions.first_header,
-                document,
-                output,
-            );
+        if regions.different_first_page {
+            push_region_text("First page header", &regions.first_header, document, output);
         }
-        push_region_text("Header", &section.page_regions.header, document, output);
+        push_region_text("Header", &regions.header, document, output);
+        if regions.different_even_pages {
+            push_region_text("Even page header", &regions.even_header, document, output);
+        }
     } else {
-        push_region_text("Footer", &section.page_regions.footer, document, output);
-        if section.page_regions.different_first_page {
-            push_region_text(
-                "First page footer",
-                &section.page_regions.first_footer,
-                document,
-                output,
-            );
+        if regions.different_even_pages {
+            push_region_text("Even page footer", &regions.even_footer, document, output);
+        }
+        push_region_text("Footer", &regions.footer, document, output);
+        if regions.different_first_page {
+            push_region_text("First page footer", &regions.first_footer, document, output);
         }
     }
 }
@@ -1745,25 +1736,22 @@ fn push_section_regions_html(
     before_body: bool,
     output: &mut String,
 ) {
+    let regions = &section.page_regions;
     if before_body {
-        if section.page_regions.different_first_page {
-            push_region_html(
-                "first-header",
-                &section.page_regions.first_header,
-                document,
-                output,
-            );
+        if regions.different_first_page {
+            push_region_html("first-header", &regions.first_header, document, output);
         }
-        push_region_html("header", &section.page_regions.header, document, output);
+        push_region_html("header", &regions.header, document, output);
+        if regions.different_even_pages {
+            push_region_html("even-header", &regions.even_header, document, output);
+        }
     } else {
-        push_region_html("footer", &section.page_regions.footer, document, output);
-        if section.page_regions.different_first_page {
-            push_region_html(
-                "first-footer",
-                &section.page_regions.first_footer,
-                document,
-                output,
-            );
+        if regions.different_even_pages {
+            push_region_html("even-footer", &regions.even_footer, document, output);
+        }
+        push_region_html("footer", &regions.footer, document, output);
+        if regions.different_first_page {
+            push_region_html("first-footer", &regions.first_footer, document, output);
         }
     }
 }
@@ -4061,6 +4049,84 @@ mod tests {
     }
 
     #[test]
+    fn non_paginated_exports_include_only_enabled_alternate_page_regions() {
+        let mut document = Document::new_untitled();
+        let regions = &mut document.sections[0].page_regions;
+        regions.first_header = page_region(vec![Inline::text("First heading")]);
+        regions.first_footer = page_region(vec![Inline::text("First signature")]);
+        regions.even_header = page_region(vec![
+            Inline::text("Even heading "),
+            Inline::field(PageField::PageNumber),
+        ]);
+        regions.even_footer = page_region(vec![
+            Inline::text("Even signature "),
+            Inline::field(PageField::PageCount),
+        ]);
+
+        for (different_first_page, different_even_pages) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let regions = &mut document.sections[0].page_regions;
+            regions.different_first_page = different_first_page;
+            regions.different_even_pages = different_even_pages;
+
+            let text = export_txt(&document).unwrap();
+            let html_exports = [
+                export_html(&document).unwrap(),
+                export_print_html(&document).unwrap(),
+            ];
+            for (label, kind, content, enabled) in [
+                (
+                    "First page header",
+                    "first-header",
+                    "First heading",
+                    different_first_page,
+                ),
+                (
+                    "First page footer",
+                    "first-footer",
+                    "First signature",
+                    different_first_page,
+                ),
+                (
+                    "Even page header",
+                    "even-header",
+                    "Even heading",
+                    different_even_pages,
+                ),
+                (
+                    "Even page footer",
+                    "even-footer",
+                    "Even signature",
+                    different_even_pages,
+                ),
+            ] {
+                assert_eq!(text.contains(&format!("[{label}]\n{content}")), enabled);
+                assert_eq!(text.contains(content), enabled);
+                for html in &html_exports {
+                    assert_eq!(
+                        html.contains(&format!("data-page-region=\"{kind}\"")),
+                        enabled
+                    );
+                    assert_eq!(html.contains(content), enabled, "{content}");
+                }
+            }
+            assert_eq!(text.contains("Even heading 1"), different_even_pages);
+            assert_eq!(text.contains("Even signature 1"), different_even_pages);
+            for html in html_exports {
+                assert_eq!(
+                    html.contains("Even heading <span data-page-field=\"page-number\">1</span>"),
+                    different_even_pages
+                );
+                assert_eq!(
+                    html.contains("Even signature <span data-page-field=\"page-count\">1</span>"),
+                    different_even_pages
+                );
+            }
+        }
+    }
+
+    #[test]
     fn exports_render_date_formats_from_the_utc_modified_date() {
         let mut document = Document::new_untitled();
         document.meta.modified_at = "2005-06-02T23:15:00-03:00".parse().unwrap();
@@ -6044,6 +6110,167 @@ mod tests {
     }
 
     #[test]
+    fn pdf_page_ranges_preserve_original_region_parity_and_fields() {
+        let mut document = Document::new_untitled();
+        document.meta.modified_at = "2024-06-03T19:00:00Z".parse().unwrap();
+        let section = &mut document.sections[0];
+        section.blocks = vec![
+            paragraph_block("Sheet A"),
+            Block::PageBreak,
+            paragraph_block("Sheet B"),
+            Block::PageBreak,
+            paragraph_block("Sheet C"),
+            Block::PageBreak,
+            paragraph_block("Sheet D"),
+        ];
+        let numbered_header = |label| {
+            page_region(vec![
+                Inline::text(label),
+                Inline::field(PageField::PageNumber),
+                Inline::text("/"),
+                Inline::field(PageField::PageCount),
+            ])
+        };
+        let regions = &mut section.page_regions;
+        regions.different_first_page = true;
+        regions.different_even_pages = true;
+        regions.first_header = numbered_header("First heading ");
+        regions.header = numbered_header("Odd heading ");
+        regions.even_header = numbered_header("Even heading ");
+        regions.first_footer = page_region(vec![Inline::text("First signature")]);
+        regions.footer = page_region(vec![Inline::text("Odd signature")]);
+        regions.even_footer = page_region(vec![
+            Inline::text("Even signature "),
+            Inline::field(PageField::DateDmy),
+        ]);
+
+        assert_eq!(paginate_pdf(&document).unwrap().len(), 4);
+        for (page, heading, signature, body) in [
+            (1, "First heading", "First signature", "Sheet A"),
+            (2, "Even heading", "Even signature 03/06/2024", "Sheet B"),
+            (3, "Odd heading", "Odd signature", "Sheet C"),
+            (4, "Even heading", "Even signature 03/06/2024", "Sheet D"),
+        ] {
+            let result = export_pdf_with_options(
+                &document,
+                PdfExportOptions {
+                    page_range: Some(PdfPageRange {
+                        start: page,
+                        end: page,
+                    }),
+                },
+            )
+            .unwrap();
+            let bytes = result.bytes;
+            assert_eq!(pdf_page_object_count(&String::from_utf8_lossy(&bytes)), 1);
+            assert!(pdf_contains(&bytes, &format!("({heading} {page}/4)")));
+            assert!(pdf_contains(&bytes, &format!("({signature})")));
+            assert!(pdf_contains(&bytes, &format!("({body})")));
+            for other in ["First heading", "Odd heading", "Even heading"] {
+                assert_eq!(pdf_contains(&bytes, other), other == heading);
+            }
+            for other in ["First signature", "Odd signature", "Even signature"] {
+                assert_eq!(pdf_contains(&bytes, other), signature.starts_with(other));
+            }
+        }
+    }
+
+    #[test]
+    fn pdf_auto_break_rechecks_the_alternate_region_height() {
+        let mut document = Document::new_untitled();
+        let section = &mut document.sections[0];
+        section.page = compact_test_page();
+        // Each paragraph projects a body line and its blank separator.
+        section.blocks = (1..=11)
+            .map(|index| paragraph_block(format!("Body line {index}")))
+            .collect();
+        let regions = &mut section.page_regions;
+        regions.different_even_pages = true;
+        let heading = PageRegionBlock::Paragraph(PageRegionParagraph {
+            inlines: vec![Inline::text("Even heading")],
+        });
+        regions.even_header.blocks = vec![heading; 3];
+        regions.even_footer = page_region(vec![Inline::text("Even signature")]);
+
+        let pages = paginate_pdf(&document).unwrap();
+        let body_counts: Vec<_> = pages.iter().map(|page| page.body_items.len()).collect();
+        assert_eq!(body_counts, [12, 7, 3]);
+        for page in [&pages[0], &pages[2]] {
+            assert!(page.header_lines.is_empty());
+            assert!(page.footer_lines.is_empty());
+        }
+        assert_eq!(pages[1].header_lines.len(), 3);
+        assert_eq!(pages[1].footer_lines.len(), 1);
+    }
+
+    #[test]
+    fn pdf_first_override_is_section_local_and_odd_even_parity_is_physical() {
+        let mut document = Document::new_untitled();
+        document.sections[0].blocks = vec![paragraph_block("Prior section")];
+        let mut second_section = document.sections[0].clone();
+        second_section.blocks = vec![
+            paragraph_block("New section"),
+            Block::PageBreak,
+            paragraph_block("Next page"),
+            Block::PageBreak,
+            paragraph_block("Last page"),
+        ];
+        let regions = &mut second_section.page_regions;
+        regions.different_first_page = true;
+        regions.different_even_pages = true;
+        regions.first_header = page_region(vec![Inline::text("Section first heading")]);
+        regions.header = page_region(vec![Inline::text("Section odd heading")]);
+        regions.even_header = page_region(vec![Inline::text("Section even heading")]);
+        document.sections.push(second_section);
+
+        let pages = paginate_pdf(&document).unwrap();
+        assert_eq!(pages.len(), 4);
+        assert_eq!(pages[1].header_lines[0].text, "Section first heading");
+        assert_eq!(pages[2].header_lines[0].text, "Section odd heading");
+        assert_eq!(pages[3].header_lines[0].text, "Section even heading");
+
+        document.sections[1].page_regions.different_first_page = false;
+        let pages = paginate_pdf(&document).unwrap();
+        assert_eq!(pages[1].header_lines[0].text, "Section even heading");
+    }
+
+    #[test]
+    fn pdf_empty_overrides_suppress_defaults_and_disabled_regions_are_omitted() {
+        let mut document = Document::new_untitled();
+        let section = &mut document.sections[0];
+        section.blocks = vec![
+            paragraph_block("First body"),
+            Block::PageBreak,
+            paragraph_block("Second body"),
+        ];
+        let regions = &mut section.page_regions;
+        regions.header = page_region(vec![Inline::text("Default heading")]);
+        regions.footer = page_region(vec![Inline::text("Default signature")]);
+        regions.different_first_page = true;
+        regions.different_even_pages = true;
+
+        let pdf = export_basic_pdf(&document).unwrap();
+        assert!(!pdf_contains(&pdf, "Default heading"));
+        assert!(!pdf_contains(&pdf, "Default signature"));
+        assert!(pdf_contains(&pdf, "First body"));
+        assert!(pdf_contains(&pdf, "Second body"));
+
+        let regions = &mut document.sections[0].page_regions;
+        regions.different_first_page = false;
+        regions.different_even_pages = false;
+        regions.first_header = page_region(vec![Inline::text("Disabled first heading 漢")]);
+        regions.first_footer = page_region(vec![Inline::text("Disabled first signature 漢")]);
+        regions.even_header = page_region(vec![Inline::text("Disabled even heading 漢")]);
+        regions.even_footer = page_region(vec![Inline::text("Disabled even signature 漢")]);
+        let result = export_pdf_with_options(&document, PdfExportOptions::default()).unwrap();
+        assert!(pdf_contains(&result.bytes, "Default heading"));
+        assert!(pdf_contains(&result.bytes, "Default signature"));
+        assert!(!pdf_contains(&result.bytes, "Disabled"));
+        assert!(result.encoding_warnings.is_empty());
+        assert_eq!(result.encoding_replacement_count, 0);
+    }
+
+    #[test]
     fn pdf_export_validates_page_ranges() {
         let mut document = Document::new_untitled();
         document.sections[0].blocks = vec![
@@ -6849,6 +7076,13 @@ mod tests {
             format: Default::default(),
             inlines: vec![Inline::text(text)],
         })
+    }
+
+    fn page_region(inlines: Vec<Inline>) -> PageRegion {
+        PageRegion {
+            blocks: vec![PageRegionBlock::Paragraph(PageRegionParagraph { inlines })],
+            ..PageRegion::default()
+        }
     }
 
     fn linked_inline(text: impl Into<String>, href: impl Into<String>) -> Inline {

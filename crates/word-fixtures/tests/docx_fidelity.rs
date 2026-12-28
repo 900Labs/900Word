@@ -8,6 +8,8 @@ use word_fixtures::{compatibility_sample, visual_sample, SAMPLE_PNG};
 use word_odf::{read_odt_bytes, write_odt_bytes};
 use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
+mod support;
+
 const GENERATED_STYLE_RENAMES: [(&str, &str); 5] = [
     ("Word900TocTitle", "900WordTOCtitle"),
     ("Word900TocEntry1", "900WordTOCentry1"),
@@ -21,7 +23,7 @@ fn word_like_save_as_preserves_structural_fidelity() {
     let source = write_docx_bytes(&compatibility_sample()).expect("generated DOCX");
     let rewritten = rewrite_like_word_save_as(&source);
     // The old table was already remeasured by Word. Import the dimensions actually present.
-    assert_roundtrip(&rewritten, &[129, 237, 634], PageField::Date, &[]);
+    assert_roundtrip(&rewritten, &[129, 237, 634], PageField::Date);
 }
 
 #[test]
@@ -58,19 +60,14 @@ fn long_linked_contents_survive_word_and_native_saves() {
 #[ignore = "requires WORD_GENERATED_DOCX_COPY pointing to a fresh generated sample saved by Word"]
 fn generated_word_save_as_preserves_structural_fidelity() {
     let bytes = generated_copy("WORD_GENERATED_DOCX_COPY");
-    assert_roundtrip(&bytes, &[250, 250, 500], PageField::Date, &[]);
+    assert_roundtrip(&bytes, &[250, 250, 500], PageField::Date);
 }
 
 #[test]
 #[ignore = "requires WRITER_GENERATED_DOCX_COPY pointing to a fresh generated sample saved by Writer"]
 fn generated_writer_save_as_preserves_structural_fidelity() {
     let bytes = generated_copy("WRITER_GENERATED_DOCX_COPY");
-    assert_roundtrip(
-        &bytes,
-        &[250, 250, 500],
-        PageField::DateMdyShort,
-        &["docx_even_page_regions_ignored"],
-    );
+    assert_roundtrip(&bytes, &[250, 250, 500], PageField::DateMdyShort);
 }
 
 #[test]
@@ -134,43 +131,18 @@ fn generated_visual_save_as_preserves_structural_fidelity() {
 }
 
 fn generated_copy(variable: &str) -> Vec<u8> {
-    let path = std::env::var_os(variable)
-        .unwrap_or_else(|| panic!("set {variable} to the generated Save As output"));
-    let limits = PackageLimits::default();
-    let metadata = std::fs::metadata(&path).expect("read document metadata");
-    assert!(metadata.is_file(), "the generated copy must be a file");
-    assert!(
-        metadata.len() <= limits.max_package_size,
-        "DOCX exceeds package limit"
-    );
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .expect("open the generated copy")
-        .take(limits.max_package_size + 1)
-        .read_to_end(&mut bytes)
-        .expect("read the generated copy");
-    assert!(
-        bytes.len() as u64 <= limits.max_package_size,
-        "DOCX exceeds package limit"
-    );
-    bytes
+    support::generated_copy(variable, PackageLimits::default().max_package_size)
 }
 
-fn assert_roundtrip(
-    bytes: &[u8],
-    expected_widths: &[u16],
-    date: PageField,
-    expected_import_warnings: &[&str],
-) {
+fn assert_roundtrip(bytes: &[u8], expected_widths: &[u16], date: PageField) {
     let original = compatibility_sample();
     let imported =
         read_docx_bytes_with_limits(bytes, PackageLimits::default()).expect("import DOCX");
     assert_fidelity("DOCX import", &original, &imported, expected_widths, date);
-    let mut codes: Vec<_> = imported.warnings.iter().map(|w| w.code.as_str()).collect();
-    codes.sort_unstable();
-    assert_eq!(
-        codes, expected_import_warnings,
-        "unexpected DOCX diagnostics"
+    assert!(
+        imported.warnings.is_empty(),
+        "unexpected DOCX diagnostics: {:?}",
+        imported.warnings
     );
 
     let odt = write_odt_bytes(&imported).expect("write ODT");
@@ -349,10 +321,7 @@ fn assert_fidelity(
 fn assert_visual_roundtrip(expected: &Document, bytes: &[u8], external: bool) {
     let imported = read_docx_bytes(bytes).expect("import visual sample DOCX");
     assert!(
-        imported
-            .warnings
-            .iter()
-            .all(|warning| { external && warning.code == "docx_even_page_regions_ignored" }),
+        imported.warnings.is_empty(),
         "visual DOCX import diagnostics: {:?}",
         imported.warnings
     );

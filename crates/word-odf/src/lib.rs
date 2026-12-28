@@ -22,6 +22,8 @@ use word_core::{
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
+mod page_layout;
+
 const ODT_MIME_TYPE: &str = "application/vnd.oasis.opendocument.text";
 const TEXT_STYLE_PREFIX: &str = "900w";
 const PARAGRAPH_STYLE_PREFIX: &str = "900wp";
@@ -100,8 +102,57 @@ enum DateStyleMatch {
     Conflict,
 }
 
-type DateStyleMatches = [DateStyleMatch; DATE_STYLES.len()];
+enum NumericStyleName {
+    Native(usize),
+    Writer(u32),
+}
+
+const MAX_WRITER_DATE_STYLE_NAMES: usize = 256;
+
+#[derive(Debug, Default)]
+struct DateStyleMatches {
+    native: [DateStyleMatch; DATE_STYLES.len()],
+    writer: BTreeMap<u32, Option<PageField>>,
+    writer_definition_ends: BTreeSet<u64>,
+    writer_overflow: bool,
+}
+
+impl DateStyleMatches {
+    fn insert_writer(&mut self, id: u32, field: Option<PageField>) {
+        if let Some(previous) = self.writer.get_mut(&id) {
+            *previous = None;
+        } else if self.writer.len() < MAX_WRITER_DATE_STYLE_NAMES {
+            self.writer.insert(id, field);
+        } else {
+            self.writer_overflow = true;
+        }
+    }
+
+    fn inherit_writer(&mut self, other: &Self) {
+        self.writer_overflow |= other.writer_overflow;
+        for (&id, &field) in &other.writer {
+            self.insert_writer(id, field);
+        }
+    }
+
+    fn field(&self, name: &str) -> Option<PageField> {
+        if let Some(slot) = DATE_STYLES.iter().position(|style| style.name == name) {
+            return (self.native[slot] == DateStyleMatch::Native)
+                .then_some(DATE_STYLES[slot].field);
+        }
+        if self.writer_overflow {
+            return None;
+        }
+        self.writer
+            .get(&writer_date_style_id(name)?)
+            .copied()
+            .flatten()
+    }
+}
 const TOC_PARAGRAPH_STYLE: &str = "900w-toc";
+const PAGE_BREAK_PARAGRAPH_STYLE: &str = "Word900PageBreak";
+const BLANK_START_STYLE: &str = "Word900BlankStart";
+const MAX_PAGE_BREAK_STYLE_CHAIN: usize = 16;
 const PAGE_LAYOUT_STYLE: &str = "900w-page-layout";
 const MASTER_PAGE_STYLE: &str = "Standard";
 const MAX_IMAGE_DIMENSION: u32 = 16384;
@@ -341,14 +392,26 @@ pub fn read_odt_bytes_with_limits(
         return Err(OdtError::MissingContent);
     }
 
-    let mut document = parse_content_xml(&content, &asset_payloads)?;
-    if !meta.is_empty() {
-        if let Some(title) = extract_meta_title(&meta)? {
-            document.meta.title = title;
-        }
+    let (title, legacy_soft_page_breaks) = extract_odt_metadata(&meta)?;
+    let mut page_break_styles = BTreeMap::new();
+    collect_page_break_styles(&styles, "styles.xml", &mut page_break_styles)?;
+    collect_page_break_styles(&content, "content.xml", &mut page_break_styles)?;
+    let shared_date_styles = scan_date_styles(&styles, "styles.xml")?;
+    let mut document = parse_content_xml(
+        &content,
+        &asset_payloads,
+        page_break_styles,
+        legacy_soft_page_breaks,
+        &shared_date_styles,
+    )?;
+    if let Some(title) = title {
+        document.meta.title = title;
     }
     if !styles.is_empty() {
-        let parsed_regions = parse_page_regions_xml(&styles)?;
+        let parsed_regions = parse_page_regions_xml(&styles, shared_date_styles)?;
+        if let Some(name) = parsed_regions.layout_name.as_deref() {
+            page_layout::restore_master_layout(&styles, name, &mut document)?;
+        }
         if let Some(section) = document.sections.first_mut() {
             section.page_regions = parsed_regions.regions;
         }
@@ -611,11 +674,28 @@ fn validate_xml_preflight(
     Ok(())
 }
 
+fn starts_with_page_break(document: &Document) -> bool {
+    matches!(
+        document
+            .sections
+            .iter()
+            .find_map(|section| section.blocks.first()),
+        Some(Block::PageBreak)
+    )
+}
+
 fn render_content_xml(
     document: &Document,
     image_dimensions: &ImagePixelDimensions<'_>,
 ) -> Result<String, OdtError> {
     let mut body = String::new();
+    // Writer ignores break-before on the document's first paragraph. Give
+    // the initial blank page a paragraph of its own to keep page parity.
+    if starts_with_page_break(document) {
+        body.push_str(&format!(
+            "<text:p text:style-name=\"{BLANK_START_STYLE}\"/>"
+        ));
+    }
     for section in &document.sections {
         for block in &section.blocks {
             render_block(block, document, image_dimensions, &mut body)?;
@@ -672,6 +752,10 @@ fn render_automatic_styles(document: &Document) -> String {
         if style.kind == StyleKind::Paragraph
             && safe_style_name(style.id.as_str())
             && !is_image_paragraph_style(style.id.as_str())
+            && !matches!(
+                style.id.as_str(),
+                PAGE_BREAK_PARAGRAPH_STYLE | BLANK_START_STYLE
+            )
         {
             output.push_str(&render_paragraph_style(
                 style.id.as_str(),
@@ -702,6 +786,14 @@ fn render_automatic_styles(document: &Document) -> String {
     }
     output.push_str("</office:automatic-styles>");
     output
+}
+
+fn render_page_break_style() -> String {
+    format!(
+        "<style:style style:name=\"{PAGE_BREAK_PARAGRAPH_STYLE}\" style:family=\"paragraph\">\
+         <style:paragraph-properties fo:break-before=\"page\" fo:line-height=\"1pt\" \
+         fo:margin-top=\"0cm\" fo:margin-bottom=\"0cm\"/></style:style>"
+    )
 }
 
 fn render_paragraph_style(
@@ -827,7 +919,10 @@ fn render_block(
     match block {
         Block::Paragraph(paragraph) => {
             let style_name = if paragraph.format.is_default() {
-                paragraph.style.as_str().to_string()
+                match paragraph.style.as_str() {
+                    PAGE_BREAK_PARAGRAPH_STYLE | BLANK_START_STYLE => "body".to_string(),
+                    style => style.to_string(),
+                }
             } else {
                 paragraph_style_name(paragraph.style.as_str(), &paragraph.format)
             };
@@ -870,7 +965,9 @@ fn render_block(
             output,
         )?,
         Block::PageBreak => {
-            output.push_str("<text:soft-page-break/>");
+            output.push_str(&format!(
+                "<text:p text:style-name=\"{PAGE_BREAK_PARAGRAPH_STYLE}\"/>"
+            ));
         }
     }
     Ok(())
@@ -1414,9 +1511,9 @@ fn render_date_style(style: &DateStyle, output: &mut String) {
     output.push_str("</number:date-style>");
 }
 
-fn scan_native_date_styles(xml: &str, part: &str) -> Result<DateStyleMatches, OdtError> {
+fn scan_date_styles(xml: &str, part: &str) -> Result<DateStyleMatches, OdtError> {
     let mut matches = DateStyleMatches::default();
-    if !DATE_STYLES.iter().any(|style| xml.contains(style.name)) {
+    if xml.is_empty() {
         return Ok(matches);
     }
 
@@ -1454,41 +1551,57 @@ fn scan_native_date_styles(xml: &str, part: &str) -> Result<DateStyleMatches, Od
             continue;
         }
 
-        let is_date = ns == ResolveResult::Bound(NUMBER_NAMESPACE)
-            && local.as_ref() == b"date-style"
-            && reader.resolver().resolve_attribute(QName(b"style:name")).0
-                == ResolveResult::Bound(STYLE_NAMESPACE);
-        let slot = if depth == 2 && ns == ResolveResult::Bound(NUMBER_NAMESPACE) {
-            date_style_definition_slot(&start, reader.resolver(), part)?
+        let is_date = local.as_ref() == b"date-style";
+        let name = if depth == 2 && ns == ResolveResult::Bound(NUMBER_NAMESPACE) {
+            numeric_style_name(&start, reader.resolver(), part)?
         } else {
             None
         };
+        let start_end = reader.buffer_position();
+        if let Some(NumericStyleName::Writer(id)) = name {
+            if !matches.writer_overflow && !matches.writer.contains_key(&id) && is_date && !empty {
+                if let Some(candidates) =
+                    writer_date_style_candidates(&start, reader.resolver(), part)?
+                {
+                    let field = read_writer_date_style(&mut reader, &start, candidates, part)?;
+                    if field.is_some() && matches.writer.len() < MAX_WRITER_DATE_STYLE_NAMES {
+                        matches.writer_definition_ends.insert(start_end);
+                    }
+                    matches.insert_writer(id, field);
+                    continue;
+                }
+            }
+            matches.insert_writer(id, None);
+        }
+        let canonical_date = is_date
+            && reader.resolver().resolve_attribute(QName(b"style:name")).0
+                == ResolveResult::Bound(STYLE_NAMESPACE);
         if !empty {
             reader
                 .read_to_end(start.name())
                 .map_err(|err| xml_error(part, err))?;
         }
-        if let Some(slot) = slot {
+        if let Some(NumericStyleName::Native(slot)) = name {
             // Trust the exact native definition and reject duplicate uses of its name.
-            if is_date && matches[slot] == DateStyleMatch::Missing {
+            if canonical_date && matches.native[slot] == DateStyleMatch::Missing {
                 let mut expected = String::new();
                 render_date_style(&DATE_STYLES[slot], &mut expected);
                 let definition = &xml.as_bytes()[offset..reader.buffer_position() as usize];
                 if definition == expected.as_bytes() {
-                    matches[slot] = DateStyleMatch::Native;
+                    matches.native[slot] = DateStyleMatch::Native;
                     continue;
                 }
             }
-            matches[slot] = DateStyleMatch::Conflict;
+            matches.native[slot] = DateStyleMatch::Conflict;
         }
     }
 }
 
-fn date_style_definition_slot(
+fn numeric_style_name(
     start: &BytesStart<'_>,
     resolver: &quick_xml::name::NamespaceResolver,
     part: &str,
-) -> Result<Option<usize>, OdtError> {
+) -> Result<Option<NumericStyleName>, OdtError> {
     for attribute in start.attributes().with_checks(true) {
         let attribute = attribute.map_err(|err| xml_error(part, err))?;
         let (ns, local) = resolver.resolve_attribute(attribute.key);
@@ -1496,10 +1609,160 @@ fn date_style_definition_slot(
             let name = attribute
                 .decoded_and_normalized_value(XmlVersion::Implicit1_0, start.decoder())
                 .map_err(|err| xml_error(part, err))?;
-            return Ok(DATE_STYLES.iter().position(|style| style.name == name));
+            if let Some(slot) = DATE_STYLES.iter().position(|style| style.name == name) {
+                return Ok(Some(NumericStyleName::Native(slot)));
+            }
+            return Ok(writer_date_style_id(&name).map(NumericStyleName::Writer));
         }
     }
     Ok(None)
+}
+
+fn writer_date_style_id(name: &str) -> Option<u32> {
+    let digits = name.strip_prefix('N')?;
+    if digits.len() > 10
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || !digits.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+fn writer_date_style_candidates(
+    start: &BytesStart<'_>,
+    resolver: &quick_xml::name::NamespaceResolver,
+    part: &str,
+) -> Result<Option<[bool; DATE_STYLES.len()]>, OdtError> {
+    let mut automatic_order = None;
+    let mut language_source = None;
+    let mut name_seen = false;
+    for attribute in start.attributes().with_checks(true) {
+        let attribute = attribute.map_err(|err| xml_error(part, err))?;
+        if attribute.key.as_namespace_binding().is_some() {
+            continue;
+        }
+        let (ns, local) = resolver.resolve_attribute(attribute.key);
+        if ns == ResolveResult::Bound(STYLE_NAMESPACE) && local.as_ref() == b"name" {
+            if name_seen {
+                return Ok(None);
+            }
+            name_seen = true;
+            continue;
+        }
+        if ns != ResolveResult::Bound(NUMBER_NAMESPACE) {
+            return Ok(None);
+        }
+        match (local.as_ref(), attribute.value.as_ref()) {
+            (b"automatic-order", b"true" | b"false") if automatic_order.is_none() => {
+                automatic_order = Some(attribute.value.as_ref() == b"true");
+            }
+            (b"format-source", b"language" | b"fixed") if language_source.is_none() => {
+                language_source = Some(attribute.value.as_ref() == b"language");
+            }
+            _ => return Ok(None),
+        }
+    }
+    // Writer marks its two locale-derived MDY styles as automatic. The actual
+    // component order and widths still have to match those two formats.
+    Ok(match (automatic_order, language_source) {
+        (Some(true), Some(true)) => Some([true, false, false, false]),
+        (Some(true), None) => Some([false, true, false, false]),
+        (None | Some(false), None | Some(false)) => Some([true; DATE_STYLES.len()]),
+        _ => None,
+    })
+}
+
+fn read_writer_date_style(
+    reader: &mut NsReader<&[u8]>,
+    root: &BytesStart<'_>,
+    mut candidates: [bool; DATE_STYLES.len()],
+    part: &str,
+) -> Result<Option<PageField>, OdtError> {
+    let mut index = 0;
+    loop {
+        let (child, empty) = match reader.read_event().map_err(|err| xml_error(part, err))? {
+            Event::Start(child) => (child, false),
+            Event::Empty(child) => (child, true),
+            Event::Text(text) if text.iter().all(u8::is_ascii_whitespace) => continue,
+            Event::End(_) => {
+                return Ok((index == 5)
+                    .then(|| candidates.iter().position(|&candidate| candidate))
+                    .flatten()
+                    .map(|slot| DATE_STYLES[slot].field));
+            }
+            Event::Eof => return Ok(None),
+            _ => break,
+        };
+        let (namespace, local) = reader.resolver().resolve_element(child.name());
+        let width = if namespace == ResolveResult::Bound(NUMBER_NAMESPACE) {
+            writer_date_component_width(&child, reader.resolver(), part)?
+        } else {
+            None
+        };
+        let value = if empty {
+            None
+        } else {
+            Some(
+                reader
+                    .read_text(child.name())
+                    .map_err(|err| xml_error(part, err))?,
+            )
+        };
+        if index >= 5 || width.is_none() {
+            break;
+        }
+        for (candidate, style) in candidates.iter_mut().zip(&DATE_STYLES) {
+            *candidate &= if index % 2 == 0 {
+                local.as_ref() == style.components[index / 2].as_bytes()
+                    && width == Some(style.width)
+                    && value.as_ref().is_none_or(|value| value.is_empty())
+            } else {
+                local.as_ref() == b"text"
+                    && width == Some("")
+                    && value
+                        .as_ref()
+                        .is_some_and(|value| value[..] == [style.separator as u8])
+            };
+        }
+        if !candidates.iter().any(|&candidate| candidate) {
+            break;
+        }
+        index += 1;
+    }
+    reader
+        .read_to_end(root.name())
+        .map_err(|err| xml_error(part, err))?;
+    Ok(None)
+}
+
+fn writer_date_component_width(
+    start: &BytesStart<'_>,
+    resolver: &quick_xml::name::NamespaceResolver,
+    part: &str,
+) -> Result<Option<&'static str>, OdtError> {
+    let separator = local_name(start.name().as_ref()) == b"text";
+    let mut width = None;
+    for attribute in start.attributes().with_checks(true) {
+        let attribute = attribute.map_err(|err| xml_error(part, err))?;
+        if attribute.key.as_namespace_binding().is_some() {
+            continue;
+        }
+        let (ns, local) = resolver.resolve_attribute(attribute.key);
+        if separator
+            || width.is_some()
+            || ns != ResolveResult::Bound(NUMBER_NAMESPACE)
+            || local.as_ref() != b"style"
+        {
+            return Ok(None);
+        }
+        width = match attribute.value.as_ref() {
+            b"long" => Some("long"),
+            b"short" => Some("short"),
+            _ => return Ok(None),
+        };
+    }
+    Ok(Some(width.unwrap_or(if separator { "" } else { "short" })))
 }
 
 fn parse_date_field(
@@ -1517,13 +1780,8 @@ fn parse_date_field(
     let Some(style_name) = attr_value(start, b"data-style-name")? else {
         return Ok(Some(PageField::Date));
     };
-    if let Some(slot) = DATE_STYLES
-        .iter()
-        .position(|style| style.name == style_name)
-    {
-        if styles[slot] == DateStyleMatch::Native {
-            return Ok(Some(DATE_STYLES[slot].field));
-        }
+    if let Some(field) = styles.field(&style_name) {
+        return Ok(Some(field));
     }
 
     let code = "odt_unsupported_date_style";
@@ -1603,7 +1861,14 @@ fn render_styles_xml(document: &Document) -> String {
          xmlns:xlink=\"http://www.w3.org/1999/xlink\" \
          xmlns:word900=\"urn:900labs:900word:metadata\" \
          office:version=\"1.3\">\
+         <office:styles>{}{}</office:styles>\
          <office:automatic-styles>{}",
+        render_page_break_style(),
+        if starts_with_page_break(document) {
+            format!("<style:style style:name=\"{BLANK_START_STYLE}\" style:family=\"paragraph\"/>")
+        } else {
+            String::new()
+        },
         render_page_layout_style(page)
     );
     render_date_styles(&mut output);
@@ -1615,6 +1880,8 @@ fn render_styles_xml(document: &Document) -> String {
             &regions.footer,
             &regions.first_header,
             &regions.first_footer,
+            &regions.even_header,
+            &regions.even_footer,
         ] {
             for block in &region.blocks {
                 let PageRegionBlock::Paragraph(paragraph) = block;
@@ -1627,64 +1894,74 @@ fn render_styles_xml(document: &Document) -> String {
     }
     output.push_str("</office:automatic-styles>");
 
+    let default_regions = PageRegions::default();
+    let regions = document
+        .sections
+        .first()
+        .map_or(&default_regions, |section| &section.page_regions);
     output.push_str(&format!(
-        "<office:master-styles><style:master-page style:name=\"{MASTER_PAGE_STYLE}\" style:page-layout-name=\"{PAGE_LAYOUT_STYLE}\" word900:different-first-page=\"{}\">",
-        document
-            .sections
-            .first()
-            .map(|section| section.page_regions.different_first_page)
-            .unwrap_or(false)
+        "<office:master-styles><style:master-page style:name=\"{MASTER_PAGE_STYLE}\" style:page-layout-name=\"{PAGE_LAYOUT_STYLE}\" word900:different-first-page=\"{}\" word900:different-even-pages=\"{}\">",
+        regions.different_first_page, regions.different_even_pages
     ));
-
-    if let Some(section) = document.sections.first() {
-        let regions = &section.page_regions;
-        let modified_date = document.meta.modified_date();
-        render_page_region("style:header", &regions.header, modified_date, &mut output);
-        render_page_region("style:footer", &regions.footer, modified_date, &mut output);
-        render_first_page_region(
-            "header-first",
-            &regions.first_header,
+    let modified_date = document.meta.modified_date();
+    for (name, regular, first, even) in [
+        (
+            "header",
             &regions.header,
-            regions.different_first_page,
-            modified_date,
-            &mut output,
-        );
-        render_first_page_region(
-            "footer-first",
-            &regions.first_footer,
+            &regions.first_header,
+            &regions.even_header,
+        ),
+        (
+            "footer",
             &regions.footer,
-            regions.different_first_page,
+            &regions.first_footer,
+            &regions.even_footer,
+        ),
+    ] {
+        let needs_regular = (regions.different_first_page && first.has_content())
+            || (regions.different_even_pages && even.has_content());
+        render_page_region(
+            &format!("style:{name}"),
+            regular,
+            needs_regular,
             modified_date,
             &mut output,
         );
+        for (suffix, region, enabled) in [
+            ("left", even, regions.different_even_pages),
+            ("first", first, regions.different_first_page),
+        ] {
+            // An enabled empty slot suppresses regular content. A disabled slot keeps
+            // its editable content in the private namespace, outside ODF page layout.
+            let prefix = if enabled { "style" } else { "word900" };
+            render_page_region(
+                &format!("{prefix}:{name}-{suffix}"),
+                region,
+                enabled && (regular.has_content() || needs_regular),
+                modified_date,
+                &mut output,
+            );
+        }
     }
-
     output.push_str("</style:master-page></office:master-styles></office:document-styles>");
     output
 }
 
-fn render_first_page_region(
-    name: &str,
-    first: &PageRegion,
-    regular: &PageRegion,
-    different_first_page: bool,
+fn render_page_region(
+    tag: &str,
+    region: &PageRegion,
+    emit_empty: bool,
     modified_date: Date,
     output: &mut String,
 ) {
-    if different_first_page {
-        if first.blocks.is_empty() && !regular.blocks.is_empty() {
-            output.push_str(&format!("<style:{name}/>"));
-        } else {
-            render_page_region(&format!("style:{name}"), first, modified_date, output);
-        }
-    } else {
-        // Keep the editable content for re-enabling the first-page region.
-        render_page_region(&format!("word900:{name}"), first, modified_date, output);
-    }
-}
-
-fn render_page_region(tag: &str, region: &PageRegion, modified_date: Date, output: &mut String) {
     if region.blocks.is_empty() {
+        if emit_empty {
+            // Writer shares or drops a self-closing region. An empty paragraph
+            // establishes an active region even when its visible content is blank.
+            output.push_str(&format!(
+                "<{tag} word900:blank-region=\"true\"><text:p/></{tag}>"
+            ));
+        }
         return;
     }
     output.push('<');
@@ -1881,16 +2158,115 @@ fn collect_text_styles_from_inlines(inlines: &[Inline], styles: &mut BTreeSet<St
     }
 }
 
+#[derive(Debug, Default)]
+struct PageBreakStyle {
+    parent: Option<String>,
+    before: Option<bool>,
+    after: Option<bool>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct TextPageBreaks {
+    before: bool,
+    after: bool,
+    carrier: bool,
+}
+
+fn collect_page_break_styles(
+    xml: &str,
+    part_name: &str,
+    styles: &mut BTreeMap<String, PageBreakStyle>,
+) -> Result<(), OdtError> {
+    let mut reader = Reader::from_str(xml);
+    let mut depth = 0_usize;
+    let mut in_style_collection = false;
+    let mut active_name = None;
+    loop {
+        let event = reader
+            .read_event()
+            .map_err(|err| xml_error(part_name, err))?;
+        let empty = matches!(event, Event::Empty(_));
+        match event {
+            Event::Start(start) | Event::Empty(start) => {
+                match (depth, start.name().as_ref()) {
+                    (1, b"office:body" | b"office:master-styles") => break,
+                    (1, b"office:styles" | b"office:automatic-styles") => {
+                        in_style_collection = !empty;
+                    }
+                    (2, b"style:style") if in_style_collection => {
+                        if attr_value_exact(&start, b"style:family")?.as_deref()
+                            == Some("paragraph")
+                        {
+                            if let Some(name) = attr_value_exact(&start, b"style:name")?
+                                .filter(|value| safe_style_name(value))
+                            {
+                                let parent = attr_value_exact(&start, b"style:parent-style-name")?
+                                    .filter(|value| safe_style_name(value));
+                                styles.insert(
+                                    name.clone(),
+                                    PageBreakStyle {
+                                        parent,
+                                        ..Default::default()
+                                    },
+                                );
+                                active_name = (!empty).then_some(name);
+                            }
+                        }
+                    }
+                    (3, b"style:paragraph-properties") => {
+                        if let Some(style) =
+                            active_name.as_ref().and_then(|name| styles.get_mut(name))
+                        {
+                            style.before = attr_value_exact(&start, b"fo:break-before")?
+                                .map(|value| value == "page");
+                            style.after = attr_value_exact(&start, b"fo:break-after")?
+                                .map(|value| value == "page");
+                        }
+                    }
+                    _ => {}
+                }
+                if !empty {
+                    depth += 1;
+                }
+            }
+            Event::End(_) => {
+                depth = depth.saturating_sub(1);
+                if depth == 2 {
+                    active_name = None;
+                }
+                if depth == 1 {
+                    in_style_collection = false;
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn parse_content_xml(
     content: &str,
     asset_payloads: &BTreeMap<String, AssetPayload>,
+    page_break_styles: BTreeMap<String, PageBreakStyle>,
+    legacy_soft_page_breaks: bool,
+    shared_date_styles: &DateStyleMatches,
 ) -> Result<Document, OdtError> {
     let mut reader = Reader::from_str(content);
     reader.config_mut().trim_text(false);
 
     let annotations = scan_annotation_ids(content)?;
-    let date_styles = scan_native_date_styles(content, "content.xml")?;
-    let mut state = ParseState::new(asset_payloads, annotations, date_styles);
+    let mut date_styles = scan_date_styles(content, "content.xml")?;
+    // Writer may reference date styles in styles.xml from the body, even if
+    // those definitions live in that part's automatic style container.
+    date_styles.inherit_writer(shared_date_styles);
+    let mut state = ParseState::new(
+        asset_payloads,
+        annotations,
+        date_styles,
+        page_break_styles,
+        legacy_soft_page_breaks,
+    );
     loop {
         match reader
             .read_event()
@@ -2092,26 +2468,37 @@ fn collect_imported_comment_anchor_ids_from_inlines(
 
 #[derive(Debug, Default)]
 struct ParsedPageRegions {
+    layout_name: Option<String>,
     regions: PageRegions,
     warnings: Vec<DocumentWarning>,
 }
 
-fn parse_page_regions_xml(styles: &str) -> Result<ParsedPageRegions, OdtError> {
-    let mut reader = Reader::from_str(styles);
+fn parse_page_regions_xml(
+    styles: &str,
+    date_styles: DateStyleMatches,
+) -> Result<ParsedPageRegions, OdtError> {
+    let mut reader = NsReader::from_str(styles);
     reader.config_mut().trim_text(false);
 
     let mut state = PageRegionParseState {
-        date_styles: scan_native_date_styles(styles, "styles.xml")?,
+        date_styles,
         ..PageRegionParseState::default()
     };
+    let mut depth = 0_usize;
     loop {
         match reader
             .read_event()
             .map_err(|err| xml_error("styles.xml", err))?
         {
-            Event::Start(start) => state.start(&start)?,
-            Event::Empty(start) => state.empty(&start)?,
-            Event::End(end) => state.end(end.name().as_ref()),
+            Event::Start(start) => {
+                state.begin_element(&start, reader.resolver(), depth, false)?;
+                depth += 1;
+            }
+            Event::Empty(start) => state.begin_element(&start, reader.resolver(), depth, true)?,
+            Event::End(end) => {
+                depth = depth.saturating_sub(1);
+                state.end_element(end.name().as_ref(), depth);
+            }
             Event::Text(text) => {
                 if state.unsupported_depth == 0 {
                     if let Some(active) = state.active_text.as_mut() {
@@ -2157,25 +2544,294 @@ fn parse_page_regions_xml(styles: &str) -> Result<ParsedPageRegions, OdtError> {
         }
     }
 
-    Ok(ParsedPageRegions {
-        regions: state.regions,
-        warnings: state.warnings,
-    })
+    Ok(state.finish())
+}
+
+const PRIVATE_REGION_NAMESPACE: Namespace<'static> = Namespace(b"urn:900labs:900word:metadata");
+const WRITER_EXTENSION_NAMESPACE: Namespace<'static> =
+    Namespace(b"urn:org:documentfoundation:names:experimental:office:xmlns:loext:1.0");
+
+fn parse_odf_boolean(value: &str) -> Option<bool> {
+    match value.trim() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn style_xml_attribute(
+    start: &BytesStart<'_>,
+    resolver: &quick_xml::name::NamespaceResolver,
+    namespace: Namespace<'_>,
+    name: &[u8],
+) -> Result<Option<String>, OdtError> {
+    let mut value = None;
+    for attribute in start.attributes().with_checks(true) {
+        let attribute = attribute.map_err(|err| xml_error("styles.xml", err))?;
+        let (actual, local) = resolver.resolve_attribute(attribute.key);
+        if actual == ResolveResult::Bound(namespace) && local.as_ref() == name {
+            if value.is_some() {
+                return Err(xml_error("styles.xml", "duplicate styles.xml attribute"));
+            }
+            value = Some(
+                attribute
+                    .decoded_and_normalized_value(XmlVersion::Implicit1_0, start.decoder())
+                    .map_err(|err| xml_error("styles.xml", err))?
+                    .into_owned(),
+            );
+        }
+    }
+    Ok(value)
 }
 
 #[derive(Debug, Default)]
 struct PageRegionParseState {
+    layout_name: Option<String>,
     regions: PageRegions,
     different_first_page_setting: Option<bool>,
+    different_even_pages_setting: Option<bool>,
     warnings: Vec<DocumentWarning>,
     date_styles: DateStyleMatches,
+    in_master_styles: bool,
+    in_master_page: bool,
+    seen_master_page: bool,
+    unsupported_master_pages: bool,
+    seen_regions: BTreeSet<&'static str>,
+    visible_overrides: BTreeSet<&'static str>,
+    hidden_first_regions: BTreeSet<&'static str>,
     active_region: Option<PageRegionKind>,
+    active_blank_region: bool,
     active_text: Option<ActiveText>,
     unsupported_depth: usize,
     warned_regions: BTreeSet<&'static str>,
 }
 
 impl PageRegionParseState {
+    fn begin_element(
+        &mut self,
+        start: &BytesStart<'_>,
+        resolver: &quick_xml::name::NamespaceResolver,
+        depth: usize,
+        empty: bool,
+    ) -> Result<(), OdtError> {
+        let (namespace, name) = resolver.resolve_element(start.name());
+        match depth {
+            1 if namespace == ResolveResult::Bound(OFFICE_NAMESPACE)
+                && name.as_ref() == b"master-styles" =>
+            {
+                self.in_master_styles = !empty;
+            }
+            2 if self.in_master_styles
+                && namespace == ResolveResult::Bound(STYLE_NAMESPACE)
+                && name.as_ref() == b"master-page" =>
+            {
+                if self.seen_master_page {
+                    self.unsupported_master_pages = true;
+                } else {
+                    self.seen_master_page = true;
+                    self.layout_name =
+                        style_xml_attribute(start, resolver, STYLE_NAMESPACE, b"page-layout-name")?;
+                    self.in_master_page = !empty;
+                    self.different_first_page_setting = style_xml_attribute(
+                        start,
+                        resolver,
+                        PRIVATE_REGION_NAMESPACE,
+                        b"different-first-page",
+                    )?
+                    .and_then(|value| parse_odf_boolean(&value));
+                    self.different_even_pages_setting = style_xml_attribute(
+                        start,
+                        resolver,
+                        PRIVATE_REGION_NAMESPACE,
+                        b"different-even-pages",
+                    )?
+                    .and_then(|value| parse_odf_boolean(&value));
+                    if let Some(next) =
+                        style_xml_attribute(start, resolver, STYLE_NAMESPACE, b"next-style-name")?
+                    {
+                        let name = style_xml_attribute(start, resolver, STYLE_NAMESPACE, b"name")?;
+                        self.unsupported_master_pages =
+                            !next.is_empty() && Some(next.as_str()) != name.as_deref();
+                    }
+                }
+            }
+            3 if self.in_master_page => self.open_region(start, resolver, namespace, empty)?,
+            4.. if self.active_region.is_some() => {
+                if empty {
+                    self.empty(start)?;
+                } else {
+                    self.start(start)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn end_element(&mut self, name: &[u8], depth: usize) {
+        match depth {
+            1 => self.in_master_styles = false,
+            2 => self.in_master_page = false,
+            3 => self.finish_region(),
+            _ if self.active_region.is_some() => self.end(name),
+            _ => {}
+        }
+    }
+
+    fn open_region(
+        &mut self,
+        start: &BytesStart<'_>,
+        resolver: &quick_xml::name::NamespaceResolver,
+        namespace: ResolveResult<'_>,
+        empty: bool,
+    ) -> Result<(), OdtError> {
+        let private = namespace == ResolveResult::Bound(PRIVATE_REGION_NAMESPACE);
+        let style = namespace == ResolveResult::Bound(STYLE_NAMESPACE);
+        let writer = namespace == ResolveResult::Bound(WRITER_EXTENSION_NAMESPACE);
+        let kind = match start.local_name().as_ref() {
+            b"header" if style => PageRegionKind::Header,
+            b"footer" if style => PageRegionKind::Footer,
+            b"header-left" if style || private => PageRegionKind::EvenHeader,
+            b"footer-left" if style || private => PageRegionKind::EvenFooter,
+            b"header-first" if style || private || writer => PageRegionKind::FirstHeader,
+            b"footer-first" if style || private || writer => PageRegionKind::FirstFooter,
+            _ => return Ok(()),
+        };
+        let label = page_region_label(kind);
+        if !self.seen_regions.insert(label) {
+            self.mark_region_read_only(kind);
+            return Ok(());
+        }
+
+        let displayed = if private {
+            false
+        } else if let Some(value) =
+            style_xml_attribute(start, resolver, STYLE_NAMESPACE, b"display")?
+        {
+            let Some(display) = parse_odf_boolean(&value) else {
+                self.mark_region_read_only(kind);
+                return Ok(());
+            };
+            display
+        } else {
+            true
+        };
+        if displayed {
+            self.visible_overrides.insert(label);
+        } else if !private
+            && matches!(
+                kind,
+                PageRegionKind::FirstHeader | PageRegionKind::FirstFooter
+            )
+        {
+            self.hidden_first_regions.insert(label);
+        }
+        let alternate = !matches!(kind, PageRegionKind::Header | PageRegionKind::Footer);
+        if !empty && (displayed || alternate) {
+            self.active_region = Some(kind);
+            self.active_blank_region =
+                style_xml_attribute(start, resolver, PRIVATE_REGION_NAMESPACE, b"blank-region")?
+                    .as_deref()
+                    .and_then(parse_odf_boolean)
+                    .unwrap_or(false);
+        }
+        Ok(())
+    }
+
+    fn finish_region(&mut self) {
+        let blank_carrier = std::mem::take(&mut self.active_blank_region);
+        let Some(kind) = self.active_region.take() else {
+            return;
+        };
+        let external = self.different_first_page_setting.is_none()
+            && self.different_even_pages_setting.is_none();
+        let region = self.regions.region_mut(kind);
+        if (blank_carrier || external)
+            && !region.read_only
+            && matches!(
+                region.blocks.as_slice(),
+                [PageRegionBlock::Paragraph(paragraph)] if paragraph.inlines.is_empty()
+            )
+        {
+            region.blocks.clear();
+        }
+    }
+
+    fn resolve_overrides(
+        &mut self,
+        setting: Option<bool>,
+        slots: [(PageRegionKind, PageRegionKind); 2],
+    ) -> bool {
+        let enabled = setting.unwrap_or_else(|| {
+            slots
+                .iter()
+                .any(|(slot, _)| self.visible_overrides.contains(page_region_label(*slot)))
+        });
+        if enabled {
+            for (slot, regular) in slots {
+                if !self.visible_overrides.contains(page_region_label(slot)) {
+                    let mut fallback = self.regions.region(regular).clone();
+                    let hidden = self.regions.region(slot);
+                    if hidden.has_content() || hidden.read_only {
+                        self.mark_region_read_only(slot);
+                        fallback.read_only = true;
+                    }
+                    *self.regions.region_mut(slot) = fallback;
+                }
+            }
+        }
+        enabled
+    }
+
+    fn finish(mut self) -> ParsedPageRegions {
+        use PageRegionKind::*;
+
+        self.regions.different_first_page = self.resolve_overrides(
+            self.different_first_page_setting,
+            [(FirstHeader, Header), (FirstFooter, Footer)],
+        );
+        self.regions.different_even_pages = self.resolve_overrides(
+            self.different_even_pages_setting,
+            [(EvenHeader, Header), (EvenFooter, Footer)],
+        );
+        for (first, regular, even) in [
+            (FirstHeader, Header, EvenHeader),
+            (FirstFooter, Footer, EvenFooter),
+        ] {
+            // Writer can suppress the entire family on a display=false first slot.
+            if self.hidden_first_regions.contains(page_region_label(first))
+                && (self.regions.region(regular).has_content()
+                    || (self.regions.different_even_pages
+                        && self.regions.region(even).has_content()))
+            {
+                self.mark_region_read_only(first);
+                self.regions.region_mut(regular).read_only = true;
+                self.regions.region_mut(even).read_only = true;
+            }
+        }
+        if self.unsupported_master_pages {
+            self.warn(
+                "odt_unsupported_master_pages",
+                "Only the first ODT master page was imported. Page regions are read-only.",
+            );
+            for kind in [
+                Header,
+                Footer,
+                FirstHeader,
+                FirstFooter,
+                EvenHeader,
+                EvenFooter,
+            ] {
+                self.regions.region_mut(kind).read_only = true;
+            }
+        }
+        ParsedPageRegions {
+            layout_name: self.layout_name,
+            regions: self.regions,
+            warnings: self.warnings,
+        }
+    }
+
     fn start(&mut self, start: &BytesStart<'_>) -> Result<(), OdtError> {
         if self.unsupported_depth > 0 {
             self.unsupported_depth += 1;
@@ -2183,25 +2839,7 @@ impl PageRegionParseState {
         }
 
         match local_name(start.name().as_ref()) {
-            b"master-page" => {
-                self.different_first_page_setting =
-                    attr_value_exact(start, b"word900:different-first-page")?
-                        .and_then(|value| value.parse::<bool>().ok());
-                if let Some(enabled) = self.different_first_page_setting {
-                    self.regions.different_first_page = enabled;
-                }
-            }
-            b"header" => self.active_region = Some(PageRegionKind::Header),
-            b"footer" => self.active_region = Some(PageRegionKind::Footer),
-            b"header-first" => {
-                self.read_first_page_setting(start);
-                self.active_region = Some(PageRegionKind::FirstHeader);
-            }
-            b"footer-first" => {
-                self.read_first_page_setting(start);
-                self.active_region = Some(PageRegionKind::FirstFooter);
-            }
-            b"p" if self.active_region.is_some() => {
+            b"p" if self.active_text.is_none() => {
                 self.active_text = Some(ActiveText::paragraph(
                     StyleId::from("body"),
                     ParagraphFormat::default(),
@@ -2253,12 +2891,6 @@ impl PageRegionParseState {
                     self.start_page_field(field);
                 }
             }
-            b"document-styles"
-            | b"automatic-styles"
-            | b"master-styles"
-            | b"style"
-            | b"page-layout"
-            | b"page-layout-properties" => {}
             _ if self.active_region.is_some() => {
                 self.mark_active_region_read_only();
                 self.unsupported_depth = 1;
@@ -2274,6 +2906,10 @@ impl PageRegionParseState {
         }
 
         match local_name(start.name().as_ref()) {
+            b"p" if self.active_text.is_none() => {
+                self.start(start)?;
+                self.finish_paragraph();
+            }
             b"s" => {
                 if let Some(active) = self.active_text.as_mut() {
                     let count = attr_value(start, b"c")?
@@ -2295,26 +2931,10 @@ impl PageRegionParseState {
                     self.push_page_field(field);
                 }
             }
-            b"header-first" | b"footer-first" => self.read_first_page_setting(start),
-            b"header" | b"footer" => {}
-            b"document-styles"
-            | b"automatic-styles"
-            | b"master-styles"
-            | b"style"
-            | b"page-layout"
-            | b"page-layout-properties" => {}
             _ if self.active_region.is_some() => self.mark_active_region_read_only(),
             _ => {}
         }
         Ok(())
-    }
-
-    fn read_first_page_setting(&mut self, start: &BytesStart<'_>) {
-        if self.different_first_page_setting.is_none()
-            && !start.name().as_ref().starts_with(b"word900:")
-        {
-            self.regions.different_first_page = true;
-        }
     }
 
     fn end(&mut self, name: &[u8]) {
@@ -2338,9 +2958,6 @@ impl PageRegionParseState {
                     active.flush();
                     active.link_stack.pop();
                 }
-            }
-            b"header" | b"footer" | b"header-first" | b"footer-first" => {
-                self.active_region = None;
             }
             _ => {}
         }
@@ -2371,9 +2988,12 @@ impl PageRegionParseState {
     }
 
     fn mark_active_region_read_only(&mut self) {
-        let Some(region) = self.active_region else {
-            return;
-        };
+        if let Some(region) = self.active_region {
+            self.mark_region_read_only(region);
+        }
+    }
+
+    fn mark_region_read_only(&mut self, region: PageRegionKind) {
         self.regions.region_mut(region).read_only = true;
         let label = page_region_label(region);
         if self.warned_regions.insert(label) {
@@ -2398,6 +3018,8 @@ fn page_region_label(region: PageRegionKind) -> &'static str {
         PageRegionKind::Footer => "footer",
         PageRegionKind::FirstHeader => "first_header",
         PageRegionKind::FirstFooter => "first_footer",
+        PageRegionKind::EvenHeader => "even_header",
+        PageRegionKind::EvenFooter => "even_footer",
     }
 }
 
@@ -2418,9 +3040,14 @@ struct ParseState<'a> {
     notes: BTreeMap<String, Note>,
     warnings: Vec<DocumentWarning>,
     date_styles: DateStyleMatches,
+    page_break_styles: BTreeMap<String, PageBreakStyle>,
+    legacy_soft_page_breaks: bool,
+    last_break_after: bool,
     unsupported_elements: BTreeSet<String>,
     unsupported_depth: usize,
     list_counter: usize,
+    writer_list_styles: BTreeMap<String, bool>,
+    active_writer_list_style: Option<WriterListStyle>,
     active_annotation: Option<AnnotationParse>,
     annotation_depth: usize,
     imported_comment_counter: usize,
@@ -2435,6 +3062,8 @@ impl<'a> ParseState<'a> {
         asset_payloads: &'a BTreeMap<String, AssetPayload>,
         annotation_ids: AnnotationIds,
         date_styles: DateStyleMatches,
+        page_break_styles: BTreeMap<String, PageBreakStyle>,
+        legacy_soft_page_breaks: bool,
     ) -> Self {
         Self {
             blocks: Vec::new(),
@@ -2452,9 +3081,14 @@ impl<'a> ParseState<'a> {
             notes: BTreeMap::new(),
             warnings: Vec::new(),
             date_styles,
+            page_break_styles,
+            legacy_soft_page_breaks,
+            last_break_after: false,
             unsupported_elements: BTreeSet::new(),
             unsupported_depth: 0,
             list_counter: 0,
+            writer_list_styles: BTreeMap::new(),
+            active_writer_list_style: None,
             active_annotation: None,
             annotation_depth: 0,
             imported_comment_counter: 0,
@@ -2497,6 +3131,10 @@ impl<'a> ParseState<'a> {
             b"section" => self.flatten_section(),
             b"p" => self.start_paragraph(start)?,
             b"h" => self.start_heading(start)?,
+            b"soft-page-break" => {
+                self.read_soft_page_break();
+                self.unsupported_depth = 1;
+            }
             b"span" => self.start_span(start)?,
             b"a" => self.start_link(start)?,
             b"note" => self.start_note(start)?,
@@ -2510,7 +3148,12 @@ impl<'a> ParseState<'a> {
                     self.start_page_field(field);
                 }
             }
-            b"date-style" if is_native_date_style(start)? => self.unsupported_depth = 1,
+            b"date-style"
+                if self.date_styles.writer_definition_ends.contains(&position)
+                    || is_native_date_style(start)? =>
+            {
+                self.unsupported_depth = 1;
+            }
             b"list" => self.start_list(start)?,
             b"list-item" => self.start_list_item(start)?,
             b"table" => {
@@ -2544,11 +3187,12 @@ impl<'a> ParseState<'a> {
             b"page-layout" => {}
             b"page-layout-properties" => self.read_page_layout_properties(start)?,
             b"paragraph-properties" => self.read_paragraph_style_properties(start)?,
-            b"text-properties"
-            | b"table-column-properties"
-            | b"list-style"
-            | b"list-level-style-bullet"
-            | b"list-level-style-number" => {}
+            b"text-properties" | b"table-column-properties" => {}
+            b"list-style" => self.start_writer_list_style(start)?,
+            b"list-level-style-number" => self.record_writer_list_level(start, true)?,
+            b"list-level-style-bullet" | b"list-level-style-image" => {
+                self.record_writer_list_level(start, false)?;
+            }
             b"list-level-properties" => self.unsupported_depth = 1,
             b"frame" => self.start_frame(start)?,
             b"image" => self.start_image(start)?,
@@ -2605,16 +3249,7 @@ impl<'a> ParseState<'a> {
             b"note" => self.start_and_finish_empty_note(start)?,
             b"annotation" => self.start_and_finish_empty_annotation(start, position)?,
             b"annotation-end" => self.end_annotation_anchor(start, position)?,
-            b"soft-page-break" => {
-                if self.active_text.is_none() {
-                    self.push_block(Block::PageBreak);
-                } else {
-                    self.warn(
-                        "odt_inline_page_break",
-                        "Inline page break was ignored during import",
-                    );
-                }
-            }
+            b"soft-page-break" => self.read_soft_page_break(),
             b"page-number" => self.push_page_field(PageField::PageNumber),
             b"page-count" => self.push_page_field(PageField::PageCount),
             b"date" => {
@@ -2639,10 +3274,15 @@ impl<'a> ParseState<'a> {
             | b"automatic-styles"
             | b"body"
             | b"text-properties"
-            | b"list-style"
-            | b"list-level-style-bullet"
-            | b"list-level-style-number"
             | b"list-level-properties" => {}
+            b"list-style" => {
+                self.start_writer_list_style(start)?;
+                self.finish_writer_list_style();
+            }
+            b"list-level-style-number" => self.record_writer_list_level(start, true)?,
+            b"list-level-style-bullet" | b"list-level-style-image" => {
+                self.record_writer_list_level(start, false)?;
+            }
             b"paragraph-properties" => self.read_paragraph_style_properties(start)?,
             b"table-column-properties" => {}
             b"table-column" => self.read_table_column(start)?,
@@ -2701,6 +3341,7 @@ impl<'a> ParseState<'a> {
                 }
             }
             b"annotation-end" => {}
+            b"list-style" => self.finish_writer_list_style(),
             b"list-item" => self.finish_list_item(),
             b"list" => self.finish_list(),
             b"table-cell" => self.finish_table_cell(),
@@ -2868,7 +3509,53 @@ impl<'a> ParseState<'a> {
         if attr_value_exact(start, b"word900:track-changes-recording")?.as_deref() == Some("true") {
             self.track_changes.recording = true;
         }
+        if start.name().as_ref() == b"office:text"
+            && matches!(
+                attr_value_exact(start, b"text:use-soft-page-breaks")?.as_deref(),
+                Some("true" | "1")
+            )
+        {
+            self.legacy_soft_page_breaks = false;
+        }
         Ok(())
+    }
+
+    fn read_soft_page_break(&mut self) {
+        if self.legacy_soft_page_breaks {
+            if self.active_text.is_none() {
+                self.push_block(Block::PageBreak);
+            } else {
+                self.warn_once(
+                    "odt_inline_page_break",
+                    "Inline page break was ignored during import",
+                );
+            }
+        }
+    }
+
+    fn text_page_breaks<'b>(&'b self, mut style_name: Option<&'b str>) -> TextPageBreaks {
+        let mut before = None;
+        let mut after = None;
+        let mut carrier = false;
+        for _ in 0..MAX_PAGE_BREAK_STYLE_CHAIN {
+            let Some(name) = style_name else { break };
+            let Some(style) = self.page_break_styles.get(name) else {
+                break;
+            };
+            before = before.or(style.before);
+            after = after.or(style.after);
+            carrier |= name == PAGE_BREAK_PARAGRAPH_STYLE;
+            style_name = style.parent.as_deref();
+        }
+        if self.contexts.is_empty() || carrier {
+            TextPageBreaks {
+                before: before.unwrap_or(false),
+                after: after.unwrap_or(false),
+                carrier,
+            }
+        } else {
+            TextPageBreaks::default()
+        }
     }
 
     fn start_paragraph(&mut self, start: &BytesStart<'_>) -> Result<(), OdtError> {
@@ -2879,6 +3566,8 @@ impl<'a> ParseState<'a> {
             );
             return Ok(());
         }
+        let style_name = attr_value(start, b"style-name")?;
+        let page_breaks = self.text_page_breaks(style_name.as_deref());
         if attr_value_exact(start, b"word900:block-type")?.as_deref() == Some("table-of-contents") {
             let title = attr_value_exact(start, b"word900:toc-title")?
                 .map(|value| sanitize_toc_title(&value))
@@ -2888,7 +3577,9 @@ impl<'a> ParseState<'a> {
                 .and_then(parse_toc_entries_metadata)
             {
                 Some(entries) => {
-                    self.set_active_text(ActiveText::table_of_contents(title, entries));
+                    let mut active = ActiveText::table_of_contents(title, entries);
+                    active.page_breaks = page_breaks;
+                    self.set_active_text(active);
                     return Ok(());
                 }
                 None => self.warn(
@@ -2897,12 +3588,17 @@ impl<'a> ParseState<'a> {
                 ),
             }
         }
-        let style = attr_value(start, b"style-name")?.unwrap_or_else(|| "body".to_string());
-        let (style, format) = paragraph_style_from_name(&style);
+        let (style, format) = paragraph_style_from_name(style_name.as_deref().unwrap_or("body"));
         let bookmark_id = self.read_bookmark_id(start)?;
-        let mut active = ActiveText::paragraph(StyleId::from(style.as_str()), format, bookmark_id);
+        let display_style = if style == PAGE_BREAK_PARAGRAPH_STYLE {
+            "body"
+        } else {
+            &style
+        };
+        let mut active = ActiveText::paragraph(StyleId::from(display_style), format, bookmark_id);
         active.visible_image_caption = is_image_paragraph_style(&style)
             && attr_value_exact(start, b"word900:visible-caption")?.as_deref() == Some("true");
+        active.page_breaks = page_breaks;
         self.set_active_text(active);
         Ok(())
     }
@@ -2917,7 +3613,10 @@ impl<'a> ParseState<'a> {
             .unwrap_or(1)
             .clamp(1, 6);
         let bookmark_id = self.read_bookmark_id(start)?;
-        self.set_active_text(ActiveText::heading(level, bookmark_id));
+        let style_name = attr_value(start, b"style-name")?;
+        let mut active = ActiveText::heading(level, bookmark_id);
+        active.page_breaks = self.text_page_breaks(style_name.as_deref());
+        self.set_active_text(active);
         Ok(())
     }
 
@@ -3343,6 +4042,75 @@ impl<'a> ParseState<'a> {
         }
     }
 
+    fn start_writer_list_style(&mut self, start: &BytesStart<'_>) -> Result<(), OdtError> {
+        self.active_writer_list_style =
+            attr_value_exact(start, b"style:name")?.map(|name| WriterListStyle {
+                name,
+                decimal_levels: 0,
+                mixed_numbering: false,
+            });
+        Ok(())
+    }
+
+    fn record_writer_list_level(
+        &mut self,
+        start: &BytesStart<'_>,
+        numbered: bool,
+    ) -> Result<(), OdtError> {
+        let Some(style) = self.active_writer_list_style.as_mut() else {
+            return Ok(());
+        };
+        let Some(level) =
+            attr_value_exact(start, b"text:level")?.and_then(|value| value.parse::<u8>().ok())
+        else {
+            style.mixed_numbering = true;
+            return Ok(());
+        };
+        if level > MAX_LIST_LEVEL {
+            return Ok(());
+        }
+        let Some(bit) = level.checked_sub(1).map(|shift| 1_u16 << shift) else {
+            style.mixed_numbering = true;
+            return Ok(());
+        };
+        // Writer adds its local marker format when resaving the generated decimal style.
+        let expected = format!("%{level}%.");
+        if numbered
+            && style.decimal_levels & bit == 0
+            && attr_value_exact(start, b"loext:num-list-format")?.as_deref() == Some(&expected)
+            && attr_value_exact(start, b"style:num-format")?.as_deref() == Some("1")
+            && attr_value_exact(start, b"style:num-suffix")?.as_deref() == Some(".")
+            && matches!(
+                attr_value_exact(start, b"style:num-prefix")?.as_deref(),
+                None | Some("")
+            )
+            && matches!(
+                attr_value_exact(start, b"text:start-value")?.as_deref(),
+                None | Some("1")
+            )
+            && matches!(
+                attr_value_exact(start, b"text:display-levels")?.as_deref(),
+                None | Some("1")
+            )
+        {
+            style.decimal_levels |= bit;
+        } else {
+            style.mixed_numbering = true;
+        }
+        Ok(())
+    }
+
+    fn finish_writer_list_style(&mut self) {
+        if let Some(style) = self.active_writer_list_style.take() {
+            let supported =
+                !style.mixed_numbering && style.decimal_levels == (1_u16 << MAX_LIST_LEVEL) - 1;
+            self.writer_list_styles
+                .entry(style.name)
+                .and_modify(|accepted| *accepted = false)
+                .or_insert(supported);
+        }
+    }
+
     fn start_list(&mut self, start: &BytesStart<'_>) -> Result<(), OdtError> {
         let style = attr_value(start, b"style-name")?;
         if style.is_none()
@@ -3361,6 +4129,7 @@ impl<'a> ParseState<'a> {
                         definition_id: definition_id.clone(),
                         ordered: *ordered,
                         native_depth: Some(depth + 1),
+                        writer_decimal: None,
                         items: Vec::new(),
                     });
                     return Ok(());
@@ -3368,21 +4137,64 @@ impl<'a> ParseState<'a> {
             }
         }
 
+        let writer_parent = match self.contexts.as_slice() {
+            [.., ParseContext::List {
+                definition_id,
+                writer_decimal: Some(parent),
+                ..
+            }, ParseContext::ListItem { .. }]
+                if style.is_none() =>
+            {
+                Some((definition_id.clone(), parent.level.saturating_add(1)))
+            }
+            _ => None,
+        };
+        let writer_level = writer_parent.as_ref().map(|(_, level)| *level).or_else(|| {
+            style
+                .as_ref()
+                .filter(|id| self.writer_list_styles.get(*id) == Some(&true))
+                .map(|_| 1)
+        });
+        let writer_decimal = writer_level.map(|level| WriterDecimalList {
+            level,
+            simple: level <= MAX_LIST_LEVEL
+                && if level == 1 {
+                    start.attributes().all(|attribute| {
+                        attribute.is_ok_and(|attribute| {
+                            matches!(attribute.key.as_ref(), b"text:style-name" | b"xml:id")
+                        })
+                    })
+                } else {
+                    start.attributes().next().is_none()
+                },
+        });
+        if writer_decimal.as_ref().is_some_and(|writer| !writer.simple)
+            && (matches!(
+                attr_value_exact(start, b"text:continue-numbering")?.as_deref(),
+                Some("true" | "1")
+            ) || attr_value_exact(start, b"text:continue-list")?.is_some())
+        {
+            self.warn_writer_list_numbering();
+        }
+
         self.list_counter += 1;
-        let ordered = style
-            .as_deref()
-            .map(|value| {
-                let lower = value.to_ascii_lowercase();
-                lower == ORDERED_LIST_STYLE || lower.ends_with("-ordered")
-            })
-            .unwrap_or(false);
+        let ordered = writer_decimal.is_some()
+            || style
+                .as_deref()
+                .map(|value| {
+                    let lower = value.to_ascii_lowercase();
+                    lower == ORDERED_LIST_STYLE || lower.ends_with("-ordered")
+                })
+                .unwrap_or(false);
         let native_depth = (matches!(
             style.as_deref(),
             Some(ORDERED_LIST_STYLE | UNORDERED_LIST_STYLE)
         ) && attr_value_exact(start, b"word900:flat-list")?.as_deref()
             == Some("true"))
         .then_some(1);
-        let definition_id = style.unwrap_or_else(|| format!("list-{}", self.list_counter));
+        let definition_id = style
+            .or_else(|| writer_parent.map(|(definition_id, _)| definition_id))
+            .unwrap_or_else(|| format!("list-{}", self.list_counter));
         self.lists.insert(
             definition_id.clone(),
             ListDefinition {
@@ -3394,16 +4206,32 @@ impl<'a> ParseState<'a> {
             definition_id,
             ordered,
             native_depth,
+            writer_decimal,
             items: Vec::new(),
         });
         Ok(())
     }
 
     fn start_list_item(&mut self, start: &BytesStart<'_>) -> Result<(), OdtError> {
-        let native_depth = match self.contexts.last() {
-            Some(ParseContext::List { native_depth, .. }) => *native_depth,
+        let mut writer_numbering_override = false;
+        let native_depth = match self.contexts.last_mut() {
+            Some(ParseContext::List {
+                native_depth,
+                writer_decimal,
+                ..
+            }) => {
+                if let Some(writer) = writer_decimal {
+                    writer.simple &= start.attributes().next().is_none();
+                    writer_numbering_override =
+                        attr_value_exact(start, b"text:start-value")?.is_some();
+                }
+                *native_depth
+            }
             _ => None,
         };
+        if writer_numbering_override {
+            self.warn_writer_list_numbering();
+        }
         let native_level = if native_depth.is_some() {
             attr_value_exact(start, b"word900:list-level")?
                 .and_then(|value| value.parse::<u8>().ok())
@@ -3421,6 +4249,13 @@ impl<'a> ParseState<'a> {
             continuation: None,
         });
         Ok(())
+    }
+
+    fn warn_writer_list_numbering(&mut self) {
+        self.warn_once(
+            "odt_unsupported_list_numbering",
+            "Writer list restart or continuation numbering was omitted during import",
+        );
     }
 
     fn start_frame(&mut self, start: &BytesStart<'_>) -> Result<(), OdtError> {
@@ -3461,7 +4296,36 @@ impl<'a> ParseState<'a> {
             return;
         };
         active.flush();
+        let TextPageBreaks {
+            before,
+            after,
+            carrier,
+        } = active.page_breaks;
+        let previous_break_after = std::mem::take(&mut self.last_break_after);
+        if before && !previous_break_after {
+            self.push_block(Block::PageBreak);
+        }
+        let empty_carrier = before
+            && carrier
+            && active.inlines.is_empty()
+            && active.embedded_blocks.is_empty()
+            && matches!(
+                &active.kind,
+                ActiveTextKind::Paragraph {
+                    bookmark_id: None,
+                    ..
+                }
+            );
+        if !empty_carrier {
+            self.finish_text_block_contents(active);
+        }
+        if after {
+            self.push_block(Block::PageBreak);
+            self.last_break_after = true;
+        }
+    }
 
+    fn finish_text_block_contents(&mut self, mut active: ActiveText) {
         let embedded = std::mem::take(&mut active.embedded_blocks);
         let is_image_paragraph = matches!(
             &active.kind,
@@ -3544,7 +4408,18 @@ impl<'a> ParseState<'a> {
             return;
         };
         match self.contexts.last_mut() {
-            Some(ParseContext::List { items, .. }) => {
+            Some(ParseContext::List {
+                items,
+                writer_decimal,
+                ..
+            }) => {
+                if let Some(writer) = writer_decimal {
+                    writer.simple &= matches!(
+                        blocks.as_slice(),
+                        [Block::Paragraph(_) | Block::Heading(_)]
+                            | [Block::Paragraph(_) | Block::Heading(_), Block::List(_)]
+                    );
+                }
                 items.push(ListItem { level, blocks });
                 if let Some(continuation) = continuation {
                     items.extend(continuation.items);
@@ -3562,6 +4437,7 @@ impl<'a> ParseState<'a> {
             definition_id,
             ordered,
             native_depth,
+            writer_decimal,
             items,
         }) = self.contexts.pop()
         else {
@@ -3575,10 +4451,23 @@ impl<'a> ParseState<'a> {
                 marker: None,
             },
         );
-        let list = ListBlock {
+        let mut list = ListBlock {
             definition_id,
             items,
         };
+        if let [.., ParseContext::List {
+            writer_decimal: Some(parent),
+            ..
+        }, ParseContext::ListItem { .. }] = self.contexts.as_mut_slice()
+        {
+            parent.simple &= writer_decimal
+                .as_ref()
+                .is_some_and(|child| child.simple && child.level > 1 && !list.items.is_empty());
+        }
+        if writer_decimal.is_some_and(|writer| writer.simple && writer.level == 1) {
+            let items = std::mem::take(&mut list.items);
+            flatten_writer_list_items(items, 1, &mut list.items);
+        }
         if native_depth.is_some_and(|depth| depth > 1) {
             if let Some(ParseContext::ListItem {
                 blocks,
@@ -3718,6 +4607,7 @@ impl<'a> ParseState<'a> {
     }
 
     fn push_block(&mut self, block: Block) {
+        self.last_break_after = false;
         match self.contexts.last_mut() {
             Some(ParseContext::ListItem {
                 blocks,
@@ -3781,6 +4671,12 @@ impl<'a> ParseState<'a> {
     }
 
     fn into_document(mut self) -> Document {
+        if matches!(self.blocks.as_slice(), [Block::Paragraph(first), Block::PageBreak, ..]
+            if first.style.as_str() == BLANK_START_STYLE && first.inlines.is_empty()
+                && first.bookmark_id.is_none() && first.format.is_default())
+        {
+            self.blocks.remove(0);
+        }
         if !self.annotation_ranges.is_empty() {
             self.warn_once(
                 "odt_unsupported_comment",
@@ -3806,11 +4702,40 @@ impl<'a> ParseState<'a> {
 }
 
 #[derive(Debug)]
+struct WriterListStyle {
+    name: String,
+    decimal_levels: u16,
+    mixed_numbering: bool,
+}
+
+#[derive(Debug)]
+struct WriterDecimalList {
+    level: u8,
+    simple: bool,
+}
+
+fn flatten_writer_list_items(items: Vec<ListItem>, level: u8, flat: &mut Vec<ListItem>) {
+    for mut item in items {
+        item.level = level;
+        let child = if matches!(item.blocks.last(), Some(Block::List(_))) {
+            item.blocks.pop()
+        } else {
+            None
+        };
+        flat.push(item);
+        if let Some(Block::List(child)) = child {
+            flatten_writer_list_items(child.items, level + 1, flat);
+        }
+    }
+}
+
+#[derive(Debug)]
 enum ParseContext {
     List {
         definition_id: String,
         ordered: bool,
         native_depth: Option<u8>,
+        writer_decimal: Option<WriterDecimalList>,
         items: Vec<ListItem>,
     },
     ListItem {
@@ -4043,6 +4968,7 @@ enum ActiveTextKind {
 #[derive(Debug)]
 struct ActiveText {
     kind: ActiveTextKind,
+    page_breaks: TextPageBreaks,
     text: String,
     inlines: Vec<Inline>,
     mark_stack: Vec<Vec<InlineMark>>,
@@ -4071,6 +4997,7 @@ impl ActiveText {
             tracked_change_stack: Vec::new(),
             embedded_blocks: Vec::new(),
             visible_image_caption: false,
+            page_breaks: TextPageBreaks::default(),
         }
     }
 
@@ -4086,6 +5013,7 @@ impl ActiveText {
             tracked_change_stack: Vec::new(),
             embedded_blocks: Vec::new(),
             visible_image_caption: false,
+            page_breaks: TextPageBreaks::default(),
         }
     }
 
@@ -4101,6 +5029,7 @@ impl ActiveText {
             tracked_change_stack: Vec::new(),
             embedded_blocks: Vec::new(),
             visible_image_caption: false,
+            page_breaks: TextPageBreaks::default(),
         }
     }
 
@@ -4228,35 +5157,50 @@ impl ActiveText {
     }
 }
 
-fn extract_meta_title(meta: &str) -> Result<Option<String>, OdtError> {
+fn extract_odt_metadata(meta: &str) -> Result<(Option<String>, bool), OdtError> {
     let mut reader = Reader::from_str(meta);
     reader.config_mut().trim_text(false);
-    let mut in_title = false;
+    let mut current = None::<&mut String>;
     let mut title = String::new();
+    let mut generator = String::new();
+    let mut saw_title = false;
 
     loop {
         match reader
             .read_event()
             .map_err(|err| xml_error("meta.xml", err))?
         {
-            Event::Start(start) if local_name(start.name().as_ref()) == b"title" => {
-                in_title = true;
+            Event::Start(start) if !saw_title && local_name(start.name().as_ref()) == b"title" => {
+                saw_title = true;
+                current = Some(&mut title);
             }
-            Event::End(end) if local_name(end.name().as_ref()) == b"title" => break,
-            Event::Text(text) if in_title => {
-                title.push_str(
-                    &text
-                        .xml10_content()
-                        .map_err(|err| xml_error("meta.xml", err))?,
-                );
+            Event::Start(start) if start.name().as_ref() == b"meta:generator" => {
+                current = Some(&mut generator);
             }
-            Event::GeneralRef(reference) if in_title => {
-                if let Some(text) = decode_general_ref(
-                    &reference
-                        .xml10_content()
-                        .map_err(|err| xml_error("meta.xml", err))?,
-                ) {
-                    title.push_str(&text);
+            Event::End(end)
+                if local_name(end.name().as_ref()) == b"title"
+                    || end.name().as_ref() == b"meta:generator" =>
+            {
+                current = None;
+            }
+            Event::Text(text) => {
+                if let Some(value) = current.as_deref_mut() {
+                    value.push_str(
+                        &text
+                            .xml10_content()
+                            .map_err(|err| xml_error("meta.xml", err))?,
+                    );
+                }
+            }
+            Event::GeneralRef(reference) => {
+                if let Some(value) = current.as_deref_mut() {
+                    if let Some(text) = decode_general_ref(
+                        &reference
+                            .xml10_content()
+                            .map_err(|err| xml_error("meta.xml", err))?,
+                    ) {
+                        value.push_str(&text);
+                    }
                 }
             }
             Event::Eof => break,
@@ -4264,11 +5208,10 @@ fn extract_meta_title(meta: &str) -> Result<Option<String>, OdtError> {
         }
     }
 
-    if title.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(title))
-    }
+    Ok((
+        (!title.is_empty()).then_some(title),
+        generator.trim() == "900Word",
+    ))
 }
 
 fn attr_value(start: &BytesStart<'_>, local: &[u8]) -> Result<Option<String>, OdtError> {
@@ -5833,28 +6776,182 @@ mod tests {
     }
 
     #[test]
+    fn leading_page_break_preserves_blank_pages_without_eating_ordinary_paragraphs() {
+        let empty = Block::Paragraph(Paragraph {
+            bookmark_id: None,
+            style: StyleId::from("body"),
+            format: Default::default(),
+            inlines: vec![],
+        });
+        for prefix in [vec![], vec![empty], vec![Block::PageBreak]] {
+            let mut document = Document::new_untitled();
+            let blocks = &mut document.sections[0].blocks;
+            *blocks = prefix;
+            blocks.extend([Block::PageBreak, paragraph_block("Later")]);
+            let bytes = write_odt_bytes(&document).unwrap();
+            let content = content_xml_from_package(&bytes);
+            assert_eq!(
+                content.contains(BLANK_START_STYLE),
+                starts_with_page_break(&document)
+            );
+            let parsed = read_odt_bytes(&bytes).unwrap();
+            assert_eq!(parsed.sections[0].blocks, document.sections[0].blocks);
+            assert!(parsed.warnings.is_empty());
+            if starts_with_page_break(&document) {
+                let edited = content.replace(
+                    r#"<text:p text:style-name="Word900BlankStart"/>"#,
+                    r#"<text:p text:style-name="Word900BlankStart">Cover</text:p>"#,
+                );
+                let styles = render_styles_xml(&document);
+                let edited =
+                    read_odt_bytes(&test_package_with_content_and_styles(&edited, &styles))
+                        .unwrap();
+                assert!(matches!(edited.sections[0].blocks.first(),
+                    Some(Block::Paragraph(p)) if p.inlines == [Inline::text("Cover")]));
+            }
+        }
+    }
+
+    #[test]
     fn page_break_round_trips_as_block() {
         let mut document = Document::new_untitled();
         document.sections[0].blocks = vec![
-            Block::Paragraph(Paragraph {
-                bookmark_id: None,
-                style: StyleId::from("body"),
-                format: Default::default(),
-                inlines: vec![Inline::text("Before")],
+            paragraph_block("Before"),
+            Block::PageBreak,
+            Block::Heading(Heading {
+                bookmark_id: Some("bm-middle".to_string()),
+                level: 2,
+                inlines: vec![Inline::text("Middle")],
             }),
             Block::PageBreak,
-            Block::Paragraph(Paragraph {
-                bookmark_id: None,
-                style: StyleId::from("body"),
-                format: Default::default(),
-                inlines: vec![Inline::text("After")],
-            }),
+            Block::PageBreak,
+            paragraph_block("After"),
+            Block::PageBreak,
         ];
 
-        let parsed =
-            read_odt_bytes(&write_odt_bytes(&document).expect("write should succeed")).unwrap();
+        let bytes = write_odt_bytes(&document).expect("write should succeed");
+        let content = content_xml_from_package(&bytes);
+        assert_eq!(
+            content
+                .matches(r#"<text:p text:style-name="Word900PageBreak"/>"#)
+                .count(),
+            4
+        );
+        assert!(!content.contains("text:soft-page-break"));
+        let parsed = read_odt_bytes(&bytes).expect("explicit breaks should reopen");
+        assert_eq!(parsed.sections[0].blocks, document.sections[0].blocks);
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+    }
 
-        assert!(matches!(parsed.sections[0].blocks[1], Block::PageBreak));
+    #[test]
+    fn odt_style_breaks_preserve_paragraphs_and_headings() {
+        let content = r#"<office:document-content
+          xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+          xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+          xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"
+          xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.3">
+          <office:automatic-styles>
+            <style:style style:name="HeadingBreak" style:family="paragraph" style:parent-style-name="SharedBreak"/>
+            <style:style style:name="NoBreak" style:family="paragraph" style:parent-style-name="SharedBreak">
+              <style:paragraph-properties fo:break-before="auto"/>
+            </style:style>
+            <style:style style:name="PAfter" style:family="paragraph">
+              <style:paragraph-properties fo:break-after="page"/>
+            </style:style>
+          </office:automatic-styles><office:body><office:text text:use-soft-page-breaks="true">
+            <text:p text:style-name="PAfter">Before<text:soft-page-break/> end</text:p>
+            <text:p text:style-name="NoBreak">Next page</text:p>
+            <text:soft-page-break/>
+            <text:h text:style-name="HeadingBreak" text:outline-level="2">A heading</text:h>
+            <text:p text:style-name="PAfter">One shared boundary</text:p>
+            <text:p text:style-name="SharedBreak"/>
+            <text:p text:style-name="Word900PageBreak">Text typed in the carrier</text:p>
+            <text:p text:style-name="Word900PageBreak"/>
+          </office:text></office:body></office:document-content>"#;
+        let styles = format!(
+            r#"<office:document-styles
+              xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+              xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+              xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" office:version="1.3">
+              <office:styles>
+                <style:style style:name="SharedBreak" style:family="paragraph">
+                  <style:paragraph-properties fo:break-before="page"/>
+                </style:style>
+                {}
+              </office:styles></office:document-styles>"#,
+            render_page_break_style()
+        );
+        let parsed = read_odt_bytes(&test_package_with_content_and_styles(content, &styles))
+            .expect("Writer layout should import");
+        let blocks = &parsed.sections[0].blocks;
+        let [Block::Paragraph(before), Block::PageBreak, Block::Paragraph(next), Block::PageBreak, Block::Heading(heading), Block::Paragraph(shared), Block::PageBreak, Block::Paragraph(empty), Block::PageBreak, Block::Paragraph(carrier), Block::PageBreak] =
+            blocks.as_slice()
+        else {
+            panic!("expected text interleaved with explicit page breaks: {blocks:?}");
+        };
+        assert_eq!(before.inlines, [Inline::text("Before end")]);
+        assert_eq!(next.inlines, [Inline::text("Next page")]);
+        assert_eq!(heading.inlines, [Inline::text("A heading")]);
+        assert_eq!(heading.level, 2);
+        assert_eq!(shared.inlines, [Inline::text("One shared boundary")]);
+        assert!(empty.inlines.is_empty());
+        assert_eq!(carrier.inlines, [Inline::text("Text typed in the carrier")]);
+        assert_eq!(carrier.style.as_str(), "body");
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        let reopened = read_odt_bytes(&write_odt_bytes(&parsed).expect("rewrite should succeed"))
+            .expect("rewritten breaks should reopen");
+        assert_eq!(reopened.sections[0].blocks, *blocks);
+    }
+
+    #[test]
+    fn legacy_900word_but_not_writer_soft_breaks_import_as_blocks() {
+        let content = r#"<office:document-content
+          xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+          xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.3">
+          <office:body><office:text><text:p>Before</text:p><text:soft-page-break/>
+          <text:p>After<text:soft-page-break/> page</text:p></office:text></office:body>
+          </office:document-content>"#;
+        let foreign = read_odt_bytes(&test_package_with_content(content)).unwrap();
+        assert_eq!(
+            foreign.sections[0].blocks,
+            [paragraph_block("Before"), paragraph_block("After page")]
+        );
+        assert!(foreign.warnings.is_empty());
+
+        for declared_layout in [false, true] {
+            let content = if declared_layout {
+                content.replace(
+                    "<office:text>",
+                    r#"<office:text text:use-soft-page-breaks="true">"#,
+                )
+            } else {
+                content.to_string()
+            };
+            let mut writer =
+                ZipWriter::new_append(Cursor::new(test_package_with_content(&content))).unwrap();
+            writer.start_file("meta.xml", deflated_options()).unwrap();
+            writer.write_all(br#"<office:document-meta
+              xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+              xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0"
+              xmlns:dc="http://purl.org/dc/elements/1.1/">
+              <office:meta><dc:title>Old &amp; local</dc:title><meta:generator>900Word</meta:generator>
+              </office:meta></office:document-meta>"#).unwrap();
+            let bytes = writer.finish().unwrap().into_inner();
+            let parsed = read_odt_bytes(&bytes).expect("old package should read");
+            assert_eq!(parsed.meta.title, "Old & local");
+            if declared_layout {
+                assert_eq!(parsed.sections[0].blocks, foreign.sections[0].blocks);
+            } else {
+                assert_eq!(
+                    parsed.sections[0].blocks,
+                    [
+                        paragraph_block("Before"),
+                        Block::PageBreak,
+                        paragraph_block("After page")
+                    ]
+                );
+            }
+        }
     }
 
     #[test]
@@ -5895,8 +6992,8 @@ mod tests {
 
         let styles = render_styles_xml(&document);
         assert!(styles.contains("<style:master-page style:name=\"Standard\""));
-        assert!(styles.contains("<style:header-first/>"));
-        assert!(styles.contains("<style:footer-first/>"));
+        assert!(styles.contains(r#"<style:header-first word900:blank-region="true"><text:p/>"#));
+        assert!(styles.contains(r#"<style:footer-first word900:blank-region="true"><text:p/>"#));
 
         let parsed =
             read_odt_bytes(&write_odt_bytes(&document).expect("write should succeed")).unwrap();
@@ -5979,6 +7076,215 @@ mod tests {
             parsed.sections[0].page_regions,
             document.sections[0].page_regions
         );
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+    }
+
+    const WRITER_ISO_DATE_STYLE: &str = concat!(
+        r#"<number:date-style style:name="N49"><number:year number:style="long"/>"#,
+        r#"<number:text>-</number:text><number:month number:style="long"/>"#,
+        r#"<number:text>-</number:text><number:day number:style="long"/></number:date-style>"#,
+    );
+
+    fn writer_date_test_package(
+        body_styles: &str,
+        shared_common_styles: &str,
+        shared_automatic_styles: &str,
+        body: &str,
+        region: &str,
+    ) -> Vec<u8> {
+        let namespaces = concat!(
+            r#"xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" "#,
+            r#"xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" "#,
+            r#"xmlns:number="urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0" "#,
+            r#"xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0""#,
+        );
+        let content = format!(
+            "<office:document-content {namespaces}>\
+                <office:automatic-styles>{body_styles}</office:automatic-styles>\
+                <office:body><office:text>{body}</office:text></office:body>\
+             </office:document-content>"
+        );
+        let styles = format!(
+            r#"<office:document-styles {namespaces}>
+                <office:styles>{shared_common_styles}</office:styles>
+                <office:automatic-styles>{shared_automatic_styles}</office:automatic-styles>
+                <office:master-styles><style:master-page style:name="Standard">
+                    <style:header>{region}</style:header><style:footer>{region}</style:footer>
+                </style:master-page></office:master-styles>
+            </office:document-styles>"#
+        );
+        test_package_with_content_and_styles(&content, &styles)
+    }
+
+    #[test]
+    fn writer_renamed_live_date_styles_resolve_in_body_and_regions() {
+        let short_mdy = concat!(
+            r#"<n:date-style xmlns:n="urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0" "#,
+            r#"style:name="N30" n:automatic-order="true" n:format-source="language">"#,
+            "<n:month/><n:text>/</n:text><n:day/><n:text>/</n:text><n:year/></n:date-style>",
+        );
+        let long_mdy = concat!(
+            r#"<number:date-style style:name="N36" number:automatic-order="true">"#,
+            r#"<number:month number:style="long"/><number:text>/</number:text>"#,
+            r#"<number:day number:style="long"/><number:text>/</number:text>"#,
+            r#"<number:year number:style="long"/></number:date-style>"#,
+        );
+        let long_dmy = concat!(
+            r#"<number:date-style style:name="N129">"#,
+            r#"<number:day number:style="long"/><number:text>/</number:text>"#,
+            r#"<number:month number:style="long"/><number:text>/</number:text>"#,
+            r#"<number:year number:style="long"/></number:date-style>"#,
+        );
+        let fields = [
+            ("N30", "3/9/26", PageField::DateMdyShort),
+            ("N36", "03/09/2026", PageField::DateMdy),
+            ("N129", "09/03/2026", PageField::DateDmy),
+            ("N49", "2026-03-09", PageField::DateIso),
+        ];
+        let region = fields
+            .iter()
+            .map(|(name, cache, _)| {
+                format!(
+                    r#"<text:p><text:date style:data-style-name="{name}" text:date-value="2026-03-09T12:00:00">{cache}</text:date></text:p>"#
+                )
+            })
+            .collect::<String>();
+        let local = WRITER_ISO_DATE_STYLE.replace("N49", "N97");
+        let body = format!(r#"{region}<text:p><text:date style:data-style-name="N97"/></text:p>"#);
+        let parsed = read_odt_bytes(&writer_date_test_package(
+            &local,
+            long_dmy,
+            &format!("{short_mdy}{long_mdy}{WRITER_ISO_DATE_STYLE}"),
+            &body,
+            &region,
+        ))
+        .unwrap();
+        let section = &parsed.sections[0];
+        let expected = fields.map(|(_, _, field)| Inline::field(field));
+        assert_eq!(section.blocks.len(), expected.len() + 1);
+        for (block, field) in section.blocks.iter().zip(
+            expected
+                .iter()
+                .cloned()
+                .chain([Inline::field(PageField::DateIso)]),
+        ) {
+            let Block::Paragraph(paragraph) = block else {
+                panic!("expected a body paragraph");
+            };
+            assert_eq!(paragraph.inlines, [field]);
+        }
+        for region in [&section.page_regions.header, &section.page_regions.footer] {
+            assert_eq!(
+                region.blocks,
+                expected
+                    .iter()
+                    .cloned()
+                    .map(|field| PageRegionBlock::Paragraph(PageRegionParagraph {
+                        inlines: vec![field],
+                    }))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        let native = read_odt_bytes(&write_odt_bytes(&parsed).unwrap()).unwrap();
+        assert_eq!(native.sections[0].blocks, section.blocks);
+        assert_eq!(native.sections[0].page_regions, section.page_regions);
+    }
+
+    #[test]
+    fn writer_date_style_rejects_conflicting_or_unsupported_definitions() {
+        let live = r#"<text:p>Before <text:date style:data-style-name="N49">2026-03-09</text:date> after</text:p>"#;
+        let duplicate =
+            format!(r#"{WRITER_ISO_DATE_STYLE}<number:number-style style:name="N49"/>"#);
+        let too_many = format!(
+            "{WRITER_ISO_DATE_STYLE}{}",
+            (1000..1000 + MAX_WRITER_DATE_STYLE_NAMES)
+                .map(|id| format!(r#"<number:number-style style:name="N{id}"/>"#))
+                .collect::<String>()
+        );
+        for definition in [
+            String::new(),
+            duplicate,
+            too_many,
+            WRITER_ISO_DATE_STYLE.replace(r#"style:name="N49""#, r#"style:name="N049""#),
+            WRITER_ISO_DATE_STYLE.replace(
+                r#"style:name="N49""#,
+                r#"style:name="N49" number:language="en""#,
+            ),
+            WRITER_ISO_DATE_STYLE.replace(
+                r#"style:name="N49""#,
+                r#"style:name="N49" number:automatic-order="true""#,
+            ),
+            WRITER_ISO_DATE_STYLE
+                .replace("number:month ", r#"number:month number:textual="true" "#),
+            WRITER_ISO_DATE_STYLE
+                .replace("number:year ", r#"number:year xmlns:number="urn:other" "#),
+            WRITER_ISO_DATE_STYLE.replace(
+                "<number:text>-",
+                "<number:text><number:text/></number:text><number:text>-",
+            ),
+            WRITER_ISO_DATE_STYLE.replacen(r#"number:style="long""#, "", 1),
+        ] {
+            let parsed =
+                read_odt_bytes(&writer_date_test_package("", "", &definition, live, live)).unwrap();
+            let section = &parsed.sections[0];
+            assert_eq!(
+                section.blocks,
+                [paragraph_block("Before 2026-03-09 after")],
+                "{definition}"
+            );
+            for region in [&section.page_regions.header, &section.page_regions.footer] {
+                assert_eq!(
+                    region.blocks,
+                    [PageRegionBlock::Paragraph(PageRegionParagraph {
+                        inlines: vec![Inline::text("Before 2026-03-09 after")],
+                    })],
+                    "{definition}",
+                );
+            }
+            assert!(parsed
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "odt_unsupported_date_style"));
+        }
+
+        let local_conflict = r#"<number:number-style style:name="N49"/>"#;
+        let parsed = read_odt_bytes(&writer_date_test_package(
+            local_conflict,
+            "",
+            WRITER_ISO_DATE_STYLE,
+            live,
+            live,
+        ))
+        .unwrap();
+        assert_eq!(
+            parsed.sections[0].blocks,
+            [paragraph_block("Before 2026-03-09 after")]
+        );
+        let PageRegionBlock::Paragraph(header) = &parsed.sections[0].page_regions.header.blocks[0];
+        assert_eq!(header.inlines[1].field, Some(PageField::DateIso));
+    }
+
+    #[test]
+    fn writer_fixed_and_offset_dates_keep_cached_text() {
+        let dates = concat!(
+            r#"<text:p><text:date style:data-style-name="N49" text:fixed="1">2026-03-09</text:date> / "#,
+            r#"<text:date style:data-style-name="N49" text:date-adjust="P1D">2026-03-10</text:date></text:p>"#,
+        );
+        let parsed = read_odt_bytes(&writer_date_test_package(
+            "",
+            "",
+            WRITER_ISO_DATE_STYLE,
+            dates,
+            dates,
+        ))
+        .unwrap();
+        assert_eq!(
+            parsed.sections[0].blocks,
+            [paragraph_block("2026-03-09 / 2026-03-10")]
+        );
+        let PageRegionBlock::Paragraph(footer) = &parsed.sections[0].page_regions.footer.blocks[0];
+        assert_eq!(footer.inlines, [Inline::text("2026-03-09 / 2026-03-10")]);
         assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
     }
 
@@ -6076,15 +7382,21 @@ mod tests {
     }
 
     #[test]
-    fn disabled_first_page_regions_persist_without_external_rendering() {
+    fn disabled_page_regions_persist_without_external_rendering() {
         let mut document = Document::new_untitled();
         document.sections[0].page_regions.first_header.blocks =
             vec![PageRegionBlock::Paragraph(PageRegionParagraph {
                 inlines: vec![Inline::text("Saved inactive header")],
             })];
+        document.sections[0].page_regions.even_footer.blocks =
+            vec![PageRegionBlock::Paragraph(PageRegionParagraph {
+                inlines: vec![Inline::text("Saved inactive even footer")],
+            })];
         let styles = render_styles_xml(&document);
         assert!(styles.contains("<word900:header-first><text:p>Saved inactive header</text:p>"));
+        assert!(styles.contains("<word900:footer-left><text:p>Saved inactive even footer</text:p>"));
         assert!(!styles.contains("<style:header-first"));
+        assert!(!styles.contains("<style:footer-left"));
 
         let bytes = write_odt_bytes(&document).expect("inactive region can be stored");
         let parsed = read_odt_bytes(&bytes).expect("inactive region can be reopened");
@@ -6093,6 +7405,177 @@ mod tests {
             document.sections[0].page_regions
         );
         assert!(parsed.warnings.is_empty());
+    }
+
+    #[test]
+    fn native_first_and_even_regions_round_trip_with_an_active_empty_footer() {
+        let mut document = Document::new_untitled();
+        let regions = &mut document.sections[0].page_regions;
+        regions.different_first_page = true;
+        regions.different_even_pages = true;
+        for (kind, label) in [
+            (PageRegionKind::Header, "Regular header"),
+            (PageRegionKind::Footer, "Regular footer"),
+            (PageRegionKind::FirstHeader, "First header"),
+            (PageRegionKind::FirstFooter, "First footer"),
+            (PageRegionKind::EvenHeader, "Even header"),
+        ] {
+            regions.region_mut(kind).blocks =
+                vec![PageRegionBlock::Paragraph(PageRegionParagraph {
+                    inlines: vec![Inline::text(label), Inline::field(PageField::PageNumber)],
+                })];
+        }
+
+        let styles = render_styles_xml(&document);
+        assert!(styles.contains(r#"word900:different-even-pages="true""#));
+        assert!(styles.contains("<style:header-left><text:p>Even header<text:page-number>"));
+        assert!(styles.contains(r#"<style:footer-left word900:blank-region="true"><text:p/>"#));
+        let parsed = read_odt_bytes(&write_odt_bytes(&document).unwrap()).unwrap();
+        assert_eq!(
+            parsed.sections[0].page_regions,
+            document.sections[0].page_regions
+        );
+        assert!(parsed.warnings.is_empty());
+    }
+
+    #[test]
+    fn writer_inactive_slots_share_regular_regions_and_active_empty_slots_stay_empty() {
+        let styles = r#"<office:document-styles
+            xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+            xmlns:loext="urn:org:documentfoundation:names:experimental:office:xmlns:loext:1.0">
+            <office:master-styles><style:master-page style:name="Standard">
+              <style:header><text:p>Regular header</text:p></style:header>
+              <style:header-left style:display="false"/>
+              <loext:header-first><text:p>First header</text:p></loext:header-first>
+              <style:footer><text:p>Regular footer</text:p></style:footer>
+              <style:footer-left style:display="1"><text:p text:style-name="Footer"/></style:footer-left>
+            </style:master-page></office:master-styles></office:document-styles>"#;
+        let parsed = parse_page_regions_xml(styles, DateStyleMatches::default()).unwrap();
+        assert!(parsed.regions.different_first_page);
+        assert!(parsed.regions.different_even_pages);
+        assert_eq!(parsed.regions.first_footer, parsed.regions.footer);
+        assert_eq!(parsed.regions.even_header, parsed.regions.header);
+        assert!(parsed.regions.even_footer.blocks.is_empty());
+        assert!(parsed.warnings.is_empty());
+    }
+
+    #[test]
+    fn foreign_hidden_slots_do_not_enable_page_overrides() {
+        let styles = r#"<office:document-styles
+            xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+            <office:master-styles><style:master-page style:name="Standard">
+              <style:header style:display="0"><text:p>Hidden regular header</text:p></style:header>
+              <style:header-left style:display="false"><text:p>Dormant even header</text:p></style:header-left>
+              <style:footer-first style:display="false"/>
+            </style:master-page></office:master-styles></office:document-styles>"#;
+        let parsed = parse_page_regions_xml(styles, DateStyleMatches::default()).unwrap();
+        assert!(!parsed.regions.different_first_page);
+        assert!(!parsed.regions.different_even_pages);
+        assert!(parsed.regions.header.blocks.is_empty());
+        assert_eq!(
+            parsed.regions.even_header.blocks,
+            vec![PageRegionBlock::Paragraph(PageRegionParagraph {
+                inlines: vec![Inline::text("Dormant even header")],
+            })]
+        );
+        assert!(parsed.warnings.is_empty());
+    }
+
+    #[test]
+    fn unsupported_display_values_keep_region_content_hidden() {
+        let styles = r#"<office:document-styles
+            xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+            xmlns:s="urn:oasis:names:tc:opendocument:xmlns:style:1.0">
+            <office:master-styles><style:master-page style:name="Standard">
+              <style:header><text:p>Regular header</text:p></style:header>
+              <style:header-first style:display="false"/>
+              <style:footer s:display="unknown"><text:p>Hidden footer</text:p></style:footer>
+              <style:footer-left s:display="unknown"><text:p>Hidden even footer</text:p></style:footer-left>
+            </style:master-page></office:master-styles></office:document-styles>"#;
+        let parsed = parse_page_regions_xml(styles, DateStyleMatches::default()).unwrap();
+        assert!(parsed.regions.header.read_only);
+        assert!(parsed.regions.first_header.read_only);
+        assert!(parsed.regions.footer.read_only);
+        assert!(parsed.regions.even_footer.read_only);
+        assert!(parsed.regions.footer.blocks.is_empty());
+        assert!(parsed.regions.even_footer.blocks.is_empty());
+        assert!(!parsed.regions.different_even_pages);
+        assert!(!parsed.regions.different_first_page);
+        assert!(parsed
+            .warnings
+            .iter()
+            .any(|w| w.code == "odt_header_footer_unsupported"));
+    }
+
+    #[test]
+    fn writer_empty_regular_slots_resave_as_blank_carriers_without_phantom_lines() {
+        let styles = r#"<office:document-styles
+            xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+            <office:master-styles><style:master-page style:name="Standard">
+              <style:header><text:p text:style-name="Header"/></style:header>
+              <style:header-left><text:p>Even header</text:p></style:header-left>
+            </style:master-page></office:master-styles></office:document-styles>"#;
+        let parsed = parse_page_regions_xml(styles, DateStyleMatches::default()).unwrap();
+        assert!(parsed.regions.different_even_pages);
+        assert!(parsed.regions.header.blocks.is_empty());
+        assert!(parsed.warnings.is_empty());
+
+        let mut document = Document::new_untitled();
+        document.sections[0].page_regions = parsed.regions;
+        let saved_styles = render_styles_xml(&document);
+        assert!(saved_styles.contains(r#"<style:header word900:blank-region="true"><text:p/>"#));
+        assert!(!saved_styles.contains("<style:footer-left"));
+        let reopened = read_odt_bytes(&write_odt_bytes(&document).unwrap()).unwrap();
+        assert_eq!(
+            reopened.sections[0].page_regions,
+            document.sections[0].page_regions
+        );
+    }
+
+    #[test]
+    fn external_master_pages_are_never_combined() {
+        let styles = r#"<office:document-styles
+            xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+            <office:master-styles>
+              <style:master-page style:name="Standard" style:next-style-name="Alternate">
+                <style:header><text:p>First master</text:p></style:header>
+              </style:master-page>
+              <style:master-page style:name="Alternate">
+                <style:header><text:p>Second master</text:p></style:header>
+                <style:header-left><text:p>Second master even</text:p></style:header-left>
+              </style:master-page>
+            </office:master-styles></office:document-styles>"#;
+        let parsed = parse_page_regions_xml(styles, DateStyleMatches::default()).unwrap();
+        assert_eq!(
+            parsed.regions.header.blocks,
+            vec![PageRegionBlock::Paragraph(PageRegionParagraph {
+                inlines: vec![Inline::text("First master")],
+            })]
+        );
+        assert!(parsed.regions.header.read_only);
+        assert!(!parsed.regions.different_even_pages);
+        assert!(parsed.regions.even_header.blocks.is_empty());
+        assert!(parsed
+            .warnings
+            .iter()
+            .any(|w| w.code == "odt_unsupported_master_pages"));
+
+        let mut document = Document::new_untitled();
+        document.sections[0].page_regions = parsed.regions;
+        assert!(matches!(
+            write_odt_bytes(&document),
+            Err(OdtError::ReadOnlyPageRegion)
+        ));
     }
 
     #[test]
@@ -6106,7 +7589,8 @@ mod tests {
               <style:header-first><text:p>First header</text:p></style:header-first>
               <style:footer-first/>
             </style:master-page></office:master-styles></office:document-styles>"#;
-        let parsed = parse_page_regions_xml(styles).expect("external regions are supported");
+        let parsed = parse_page_regions_xml(styles, DateStyleMatches::default())
+            .expect("external regions are supported");
         assert!(parsed.regions.different_first_page);
         let PageRegionBlock::Paragraph(first) = &parsed.regions.first_header.blocks[0];
         assert_eq!(first.inlines, vec![Inline::text("First header")]);
@@ -7646,6 +9130,125 @@ mod tests {
                 paragraph_block("After"),
             ]
         );
+    }
+
+    #[test]
+    fn writer_decimal_lists_reopen_with_their_levels_and_independent_roots() {
+        let body = r#"
+          <text:list text:style-name="L1">
+            <text:list-item><text:p>First</text:p><text:list>
+              <text:list-item><text:p>Child one</text:p></text:list-item>
+              <text:list-item><text:p>Child two</text:p><text:list>
+                <text:list-item><text:p>Grandchild</text:p></text:list-item>
+              </text:list></text:list-item>
+            </text:list></text:list-item>
+            <text:list-item><text:p>Second</text:p></text:list-item>
+          </text:list>
+          <text:list text:style-name="L1">
+            <text:list-item><text:p>New list</text:p></text:list-item>
+          </text:list>"#;
+        let parsed = read_odt_bytes(&writer_decimal_test_package(body)).expect("Writer list");
+        let expected = [
+            (1, "First"),
+            (2, "Child one"),
+            (2, "Child two"),
+            (3, "Grandchild"),
+            (1, "Second"),
+        ];
+        assert_eq!(
+            parsed.sections[0].blocks,
+            [
+                list_block("L1", &expected),
+                list_block("L1", &[(1, "New list")]),
+            ]
+        );
+        assert!(parsed.lists["L1"].ordered);
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        let bytes = write_odt_bytes(&parsed).expect("Writer list should save");
+        let reopened = read_odt_bytes(&bytes).expect("native copy should reopen");
+        assert_eq!(
+            reopened.sections[0].blocks,
+            [
+                list_block(ORDERED_LIST_STYLE, &expected),
+                list_block(ORDERED_LIST_STYLE, &[(1, "New list")]),
+            ]
+        );
+    }
+
+    #[test]
+    fn writer_decimal_complex_list_items_keep_sublist_boundaries_and_block_order() {
+        let body = r#"
+          <text:list text:style-name="L1">
+            <text:list-item><text:p>Before</text:p><text:list>
+              <text:list-item><text:p>Child</text:p></text:list-item>
+            </text:list><text:p>After</text:p></text:list-item>
+          </text:list>
+          <text:list text:style-name="L1">
+            <text:list-item><text:p>Next</text:p><text:list text:style-name="L2">
+              <text:list-item><text:p>Bullet</text:p></text:list-item>
+            </text:list></text:list-item>
+          </text:list>
+          <text:list text:style-name="L1">
+            <text:list-item><text:p>Root</text:p><text:list>
+              <text:list-item text:start-value="5"><text:p>Restart</text:p></text:list-item>
+            </text:list></text:list-item>
+          </text:list>"#;
+        let parsed = read_odt_bytes(&writer_decimal_test_package(body)).expect("Writer list");
+        let [Block::List(with_trailing_text), Block::List(with_bullet), Block::List(with_restart)] =
+            parsed.sections[0].blocks.as_slice()
+        else {
+            panic!("expected three top-level lists");
+        };
+        assert_eq!(with_trailing_text.items.len(), 1);
+        assert_eq!(with_bullet.items.len(), 1);
+        assert_eq!(with_restart.items.len(), 1);
+        assert_eq!(
+            with_trailing_text.items[0].blocks,
+            [
+                paragraph_block("Before"),
+                list_block("L1", &[(1, "Child")]),
+                paragraph_block("After"),
+            ]
+        );
+        assert_eq!(
+            with_bullet.items[0].blocks,
+            [paragraph_block("Next"), list_block("L2", &[(1, "Bullet")])]
+        );
+        assert_eq!(
+            with_restart.items[0].blocks,
+            [paragraph_block("Root"), list_block("L1", &[(1, "Restart")])]
+        );
+        assert!(parsed.lists["L1"].ordered);
+        assert!(!parsed.lists["L2"].ordered);
+        assert!(parsed
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "odt_unsupported_list_numbering"));
+    }
+
+    fn writer_decimal_test_package(body: &str) -> Vec<u8> {
+        let mut styles = String::new();
+        for level in 1..=10 {
+            styles.push_str(&format!(
+                r#"<text:list-level-style-number text:level="{level}" loext:num-list-format="%{level}%." style:num-format="1" style:num-suffix="."/>"#
+            ));
+        }
+        test_package_with_content(&format!(
+            r#"<office:document-content
+            xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+            xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+            xmlns:loext="urn:org:documentfoundation:names:experimental:office:xmlns:loext:1.0"
+            office:version="1.3">
+            <office:automatic-styles>
+              <text:list-style style:name="L1">{styles}</text:list-style>
+              <text:list-style style:name="L2">
+                <text:list-level-style-bullet text:level="1" text:bullet-char="&#8226;"/>
+              </text:list-style>
+            </office:automatic-styles>
+            <office:body><office:text>{body}</office:text></office:body>
+          </office:document-content>"#
+        ))
     }
 
     fn list_block(definition_id: &str, rows: &[(u8, &str)]) -> Block {

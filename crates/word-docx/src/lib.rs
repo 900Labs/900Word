@@ -1,6 +1,7 @@
 use jiff::{civil::Date, Timestamp};
 use quick_xml::events::{BytesStart, Event};
-use quick_xml::{Reader, XmlVersion};
+use quick_xml::name::{Namespace, ResolveResult};
+use quick_xml::{NsReader, Reader, XmlVersion};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Write};
 use thiserror::Error;
@@ -22,6 +23,8 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 const DOCUMENT_XML: &str = "word/document.xml";
 const DOCUMENT_RELS: &str = "word/_rels/document.xml.rels";
 const NUMBERING_XML: &str = "word/numbering.xml";
+const SETTINGS_XML: &str = "word/settings.xml";
+const WORD_NAMESPACE: &[u8] = b"http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const REL_TYPE_HYPERLINK: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
 const REL_TYPE_OFFICE_DOCUMENT: &str =
@@ -30,6 +33,8 @@ const REL_TYPE_STYLES: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles";
 const REL_TYPE_NUMBERING: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering";
+const REL_TYPE_SETTINGS: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings";
 const REL_TYPE_COMMENTS: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments";
 const REL_TYPE_FOOTNOTES: &str =
@@ -183,6 +188,7 @@ struct RelationshipMap {
     comments: BTreeMap<String, String>,
     notes: Vec<DocxNoteRelationship>,
     page_regions: BTreeMap<String, PageRegionRelationship>,
+    settings: bool,
     images: BTreeMap<String, DocxImageRelationship>,
 }
 
@@ -412,6 +418,8 @@ enum PageRegionReferenceKind {
     DefaultFooter,
     FirstHeader,
     FirstFooter,
+    EvenHeader,
+    EvenFooter,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -435,12 +443,16 @@ struct PageRegionReferences {
     footer: Option<String>,
     first_header: Option<String>,
     first_footer: Option<String>,
+    even_header: Option<String>,
+    even_footer: Option<String>,
     different_first_page: bool,
 }
 
 #[derive(Debug, Clone, Default)]
 struct DocxPageRegionExports {
     parts: Vec<DocxPageRegionPart>,
+    different_first_page: bool,
+    settings_rel_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -945,6 +957,13 @@ pub fn read_docx_bytes_with_limits(
     } else {
         parse_relationships_xml(&rels_xml, &mut warnings)?
     };
+    let settings = read_docx_settings(&mut archive, &rels, &mut warnings, limits)?;
+    expanded_size = expanded_size.saturating_add(settings.len() as u64);
+    let different_even_pages = if settings.is_empty() {
+        false
+    } else {
+        parse_even_page_setting(&settings, &mut warnings)?
+    };
     let imported_images = read_docx_image_parts(&mut archive, &rels, &mut warnings, limits)?;
     let page_region_part_xml = read_page_region_parts(&mut archive, &rels, &mut warnings, limits)?;
     let comments_part_xml = read_comment_parts(&mut archive, &rels, &mut warnings, limits)?;
@@ -981,6 +1000,7 @@ pub fn read_docx_bytes_with_limits(
         &document_xml,
         &context,
         &page_region_part_xml,
+        different_even_pages,
         &numbering,
         &mut warnings,
     )?;
@@ -1031,7 +1051,9 @@ pub fn write_docx_bytes(document: &Document) -> Result<Vec<u8>, DocxError> {
     let bookmark_exports = collect_docx_bookmark_exports(document);
     let (image_exports, next_rel_id) = collect_docx_image_exports(document, hyperlinks.len() + 3);
     let page_region_exports = collect_page_region_exports(document, next_rel_id);
-    let next_rel_id = next_rel_id + page_region_exports.parts.len();
+    let next_rel_id = next_rel_id
+        + page_region_exports.parts.len()
+        + usize::from(page_region_exports.settings_rel_id.is_some());
     let comment_exports = collect_docx_comment_exports(document, next_rel_id);
     let next_rel_id = next_rel_id + usize::from(comment_exports.has_comments());
     let note_exports = collect_docx_note_exports(document, next_rel_id);
@@ -1090,6 +1112,14 @@ pub fn write_docx_bytes(document: &Document) -> Result<Vec<u8>, DocxError> {
 
     writer.start_file(NUMBERING_XML, compressed)?;
     writer.write_all(render_numbering_xml(&render_context.numbering_instances).as_bytes())?;
+
+    if page_region_exports.settings_rel_id.is_some() {
+        writer.start_file(SETTINGS_XML, compressed)?;
+        writer.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:evenAndOddHeaders/></w:settings>"#,
+        )?;
+    }
 
     for part in &page_region_exports.parts {
         writer.start_file(part.path, compressed)?;
@@ -1204,6 +1234,7 @@ fn parse_relationships_xml(
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut relationships = RelationshipMap::default();
+    let mut saw_settings_relationship = false;
 
     loop {
         match reader
@@ -1218,6 +1249,19 @@ fn parse_relationships_xml(
                 let target = attr_value(&start, b"Target", DOCUMENT_RELS)?;
                 let target_mode = attr_value(&start, b"TargetMode", DOCUMENT_RELS)?;
                 match (id, rel_type, target) {
+                    (id, Some(rel_type), target) if rel_type == REL_TYPE_SETTINGS => {
+                        relationships.settings = !saw_settings_relationship
+                            && id.as_deref().is_some_and(|id| !id.is_empty())
+                            && matches!(target_mode.as_deref(), None | Some("Internal"))
+                            && matches!(
+                                target.as_deref(),
+                                Some("settings.xml" | "word/settings.xml" | "/word/settings.xml")
+                            );
+                        saw_settings_relationship = true;
+                        if !relationships.settings {
+                            warn_unsupported_docx_settings(warnings);
+                        }
+                    }
                     (Some(id), Some(rel_type), Some(target)) if rel_type == REL_TYPE_HYPERLINK => {
                         if !target_mode_is_external(target_mode.as_deref()) {
                             warnings.warn(
@@ -1363,6 +1407,92 @@ fn parse_relationships_xml(
     }
 
     Ok(relationships)
+}
+
+fn read_docx_settings<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    rels: &RelationshipMap,
+    warnings: &mut WarningSink,
+    limits: PackageLimits,
+) -> Result<String, DocxError> {
+    if !rels.settings {
+        return Ok(String::new());
+    }
+    match archive.by_name(SETTINGS_XML) {
+        Ok(mut file) => {
+            let xml = read_entry_string(&mut file, limits.max_entry_size, SETTINGS_XML)?;
+            if xml.trim_ascii().is_empty() {
+                warn_unsupported_docx_settings(warnings);
+            }
+            Ok(xml)
+        }
+        Err(zip::result::ZipError::FileNotFound) => {
+            warn_unsupported_docx_settings(warnings);
+            Ok(String::new())
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn parse_even_page_setting(xml: &str, warnings: &mut WarningSink) -> Result<bool, DocxError> {
+    let mut reader = NsReader::from_str(xml);
+    let mut in_settings = false;
+    let mut even_and_odd = None;
+    loop {
+        let (namespace, event) = reader
+            .read_resolved_event()
+            .map_err(|err| xml_error(SETTINGS_XML, err))?;
+        let word_element = matches!(namespace, ResolveResult::Bound(Namespace(WORD_NAMESPACE)));
+        let has_children = matches!(event, Event::Start(_));
+        match event {
+            Event::Start(start) | Event::Empty(start) if !in_settings => {
+                if !word_element || start.local_name().as_ref() != b"settings" {
+                    break;
+                }
+                if !has_children {
+                    return Ok(false);
+                }
+                in_settings = true;
+            }
+            Event::Start(start) | Event::Empty(start) => {
+                if start.local_name().as_ref() == b"evenAndOddHeaders" {
+                    if !word_element || even_and_odd.is_some() {
+                        break;
+                    }
+                    let value = attr_value(&start, b"val", SETTINGS_XML)?;
+                    even_and_odd = match value.as_deref() {
+                        None | Some("1" | "true" | "on") => Some(true),
+                        Some("0" | "false" | "off") => Some(false),
+                        _ => break,
+                    };
+                    if has_children {
+                        let text = reader
+                            .read_text(start.name())
+                            .map_err(|err| xml_error(SETTINGS_XML, err))?;
+                        if text.iter().any(|byte| !byte.is_ascii_whitespace()) {
+                            break;
+                        }
+                    }
+                } else if has_children {
+                    reader
+                        .read_to_end(start.name())
+                        .map_err(|err| xml_error(SETTINGS_XML, err))?;
+                }
+            }
+            Event::End(_) if in_settings => return Ok(even_and_odd.unwrap_or(false)),
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    warn_unsupported_docx_settings(warnings);
+    Ok(false)
+}
+
+fn warn_unsupported_docx_settings(warnings: &mut WarningSink) {
+    warnings.warn(
+        "docx_settings_ignored",
+        "Unsupported DOCX document settings were ignored during import",
+    );
 }
 
 fn read_page_region_parts<R: Read + std::io::Seek>(
@@ -2186,13 +2316,17 @@ fn parse_document_xml(
     xml: &str,
     context: &DocxImportContext<'_>,
     page_region_part_xml: &BTreeMap<String, String>,
+    different_even_pages: bool,
     numbering: &NumberingMap,
     warnings: &mut WarningSink,
 ) -> Result<ParsedDocument, DocxError> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut parsed = Vec::new();
-    let mut page_regions = PageRegions::default();
+    let mut page_regions = PageRegions {
+        different_even_pages,
+        ..PageRegions::default()
+    };
     let mut page_setup = None;
     let mut anchored_comment_ids = BTreeSet::new();
     let mut revision_state = RevisionImportState::default();
@@ -2247,6 +2381,7 @@ fn parse_document_xml(
                     page_setup = properties.page_setup;
                     page_regions = build_page_regions(
                         &properties.page_regions,
+                        different_even_pages,
                         context.rels,
                         page_region_part_xml,
                         state.warnings,
@@ -2449,76 +2584,83 @@ fn apply_page_region_reference(
         );
         return Ok(());
     };
-    match (kind, attr_value(start, b"type", DOCUMENT_XML)?.as_deref()) {
-        (PageRegionPartKind::Header, Some("first")) => {
-            references.first_header = Some(id);
-            references.different_first_page = true;
-        }
-        (PageRegionPartKind::Footer, Some("first")) => {
-            references.first_footer = Some(id);
-            references.different_first_page = true;
-        }
-        (PageRegionPartKind::Header, Some("even")) | (PageRegionPartKind::Footer, Some("even")) => {
-            warnings.warn(
-                "docx_even_page_regions_ignored",
-                "DOCX even-page headers or footers are not imported as editable page regions yet",
-            );
-        }
-        (PageRegionPartKind::Header, _) => references.header = Some(id),
-        (PageRegionPartKind::Footer, _) => references.footer = Some(id),
+    let slot = match (kind, attr_value(start, b"type", DOCUMENT_XML)?.as_deref()) {
+        (PageRegionPartKind::Header, Some("first")) => Some(&mut references.first_header),
+        (PageRegionPartKind::Footer, Some("first")) => Some(&mut references.first_footer),
+        (PageRegionPartKind::Header, Some("even")) => Some(&mut references.even_header),
+        (PageRegionPartKind::Footer, Some("even")) => Some(&mut references.even_footer),
+        (PageRegionPartKind::Header, None | Some("default")) => Some(&mut references.header),
+        (PageRegionPartKind::Footer, None | Some("default")) => Some(&mut references.footer),
+        _ => None,
+    };
+    if let Some(slot) = slot.filter(|slot| slot.is_none() && !id.is_empty()) {
+        *slot = Some(id);
+    } else {
+        warnings.warn(
+            "docx_page_region_reference_ignored",
+            "Unsupported DOCX header or footer references were ignored during import",
+        );
     }
     Ok(())
 }
 
 fn build_page_regions(
     references: &PageRegionReferences,
+    different_even_pages: bool,
     rels: &RelationshipMap,
     page_region_part_xml: &BTreeMap<String, String>,
     warnings: &mut WarningSink,
 ) -> Result<PageRegions, DocxError> {
-    let mut page_regions = PageRegions {
-        different_first_page: references.different_first_page,
-        ..PageRegions::default()
+    let different_first_page = references.different_first_page;
+    let mut read = |id: &Option<String>, kind| {
+        parse_referenced_page_region(id.as_deref(), kind, rels, page_region_part_xml, warnings)
     };
-    if let Some(region) = parse_referenced_page_region(
-        references.header.as_deref(),
-        PageRegionPartKind::Header,
-        rels,
-        page_region_part_xml,
-        warnings,
-    )? {
-        page_regions.header = region;
+    let header = read(&references.header, PageRegionPartKind::Header)?;
+    let footer = read(&references.footer, PageRegionPartKind::Footer)?;
+    Ok(PageRegions {
+        first_header: normalize_page_region_variant(
+            read(&references.first_header, PageRegionPartKind::Header)?,
+            &header,
+            different_first_page,
+        ),
+        first_footer: normalize_page_region_variant(
+            read(&references.first_footer, PageRegionPartKind::Footer)?,
+            &footer,
+            different_first_page,
+        ),
+        even_header: normalize_page_region_variant(
+            read(&references.even_header, PageRegionPartKind::Header)?,
+            &header,
+            different_even_pages,
+        ),
+        even_footer: normalize_page_region_variant(
+            read(&references.even_footer, PageRegionPartKind::Footer)?,
+            &footer,
+            different_even_pages,
+        ),
+        header,
+        footer,
+        different_first_page,
+        different_even_pages,
+    })
+}
+
+fn normalize_page_region_variant(
+    region: PageRegion,
+    default_region: &PageRegion,
+    enabled: bool,
+) -> PageRegion {
+    // Writer can emit unused references with duplicate default content or an
+    // empty paragraph. Neither represents a distinct enabled region.
+    let blank = region
+        .blocks
+        .iter()
+        .all(|PageRegionBlock::Paragraph(paragraph)| paragraph.inlines.is_empty());
+    if !enabled && (&region == default_region || blank) {
+        PageRegion::default()
+    } else {
+        region
     }
-    if let Some(region) = parse_referenced_page_region(
-        references.footer.as_deref(),
-        PageRegionPartKind::Footer,
-        rels,
-        page_region_part_xml,
-        warnings,
-    )? {
-        page_regions.footer = region;
-    }
-    if let Some(region) = parse_referenced_page_region(
-        references.first_header.as_deref(),
-        PageRegionPartKind::Header,
-        rels,
-        page_region_part_xml,
-        warnings,
-    )? {
-        page_regions.first_header = region;
-        page_regions.different_first_page = true;
-    }
-    if let Some(region) = parse_referenced_page_region(
-        references.first_footer.as_deref(),
-        PageRegionPartKind::Footer,
-        rels,
-        page_region_part_xml,
-        warnings,
-    )? {
-        page_regions.first_footer = region;
-        page_regions.different_first_page = true;
-    }
-    Ok(page_regions)
 }
 
 fn parse_referenced_page_region(
@@ -2527,28 +2669,37 @@ fn parse_referenced_page_region(
     rels: &RelationshipMap,
     page_region_part_xml: &BTreeMap<String, String>,
     warnings: &mut WarningSink,
-) -> Result<Option<PageRegion>, DocxError> {
+) -> Result<PageRegion, DocxError> {
     let Some(id) = id else {
-        return Ok(None);
+        return Ok(PageRegion::default());
     };
     let Some(relationship) = rels.page_regions.get(id) else {
         warnings.warn(
             "docx_page_region_reference_ignored",
             "Unsupported DOCX header or footer references were ignored during import",
         );
-        return Ok(None);
+        return Ok(PageRegion::default());
     };
     if relationship.kind != expected_kind {
         warnings.warn(
             "docx_page_region_reference_ignored",
             "Unsupported DOCX header or footer references were ignored during import",
         );
-        return Ok(None);
+        return Ok(PageRegion::default());
     }
     let Some(xml) = page_region_part_xml.get(&relationship.target) else {
-        return Ok(None);
+        return Ok(PageRegion::default());
     };
-    Ok(Some(parse_page_region_xml(xml, warnings)?))
+    let mut region = parse_page_region_xml(xml, warnings)?;
+    // Office suites can materialize a missing slot as a part containing one
+    // empty paragraph. Keep that slot blank without adding a layout line.
+    if matches!(
+        region.blocks.as_slice(),
+        [PageRegionBlock::Paragraph(paragraph)] if paragraph.inlines.is_empty()
+    ) {
+        region.blocks.clear();
+    }
+    Ok(region)
 }
 
 fn parse_table(
@@ -4224,6 +4375,13 @@ fn parse_paragraph_run(
             Event::Empty(start)
                 if local_name(start.name().as_ref()) == b"rPr"
                     && start.attributes().next().is_none() => {}
+            Event::Empty(start)
+                if local_name(start.name().as_ref()) == b"lastRenderedPageBreak"
+                    && start.attributes().next().is_none() =>
+            {
+                // Word records where its previous layout broke the page.
+                // Explicit page breaks are handled by the br branches below.
+            }
             Event::Start(start)
                 if matches!(local_name(start.name().as_ref()), b"t" | b"delText") =>
             {
@@ -6331,6 +6489,12 @@ fn render_content_types_xml(
   <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
   <Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>"#
     );
+    if page_regions.settings_rel_id.is_some() {
+        output.push_str(
+            r#"
+  <Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>"#,
+        );
+    }
     if comments.has_comments() {
         output.push_str(
             r#"
@@ -6419,6 +6583,11 @@ fn render_document_rels_xml(
         output.push_str(part.target);
         output.push_str("\"/>");
     }
+    if let Some(rel_id) = page_regions.settings_rel_id.as_deref() {
+        output.push_str(&format!(
+            "\n  <Relationship Id=\"{rel_id}\" Type=\"{REL_TYPE_SETTINGS}\" Target=\"settings.xml\"/>"
+        ));
+    }
     if let Some(rel_id) = comments.rel_id.as_deref() {
         output.push_str("\n  <Relationship Id=\"");
         output.push_str(&escape_xml(rel_id));
@@ -6467,6 +6636,9 @@ fn render_document_xml(
         document.sections.first().map(|section| &section.page),
         &mut output,
     );
+    if page_regions.different_first_page {
+        output.push_str("<w:titlePg/>");
+    }
     output.push_str("</w:sectPr>");
     output.push_str("</w:body></w:document>");
     output
@@ -6494,38 +6666,19 @@ fn render_section_page_setup_xml(page_setup: Option<&PageSetup>, output: &mut St
 }
 
 fn render_section_page_region_refs(page_regions: &DocxPageRegionExports, output: &mut String) {
-    let has_first = page_regions.parts.iter().any(|part| {
-        matches!(
-            part.reference,
-            PageRegionReferenceKind::FirstHeader | PageRegionReferenceKind::FirstFooter
-        )
-    });
     for part in &page_regions.parts {
-        match part.reference {
-            PageRegionReferenceKind::DefaultHeader => {
-                output.push_str("<w:headerReference w:type=\"default\" r:id=\"");
-                output.push_str(&escape_xml(&part.rel_id));
-                output.push_str("\"/>");
-            }
-            PageRegionReferenceKind::DefaultFooter => {
-                output.push_str("<w:footerReference w:type=\"default\" r:id=\"");
-                output.push_str(&escape_xml(&part.rel_id));
-                output.push_str("\"/>");
-            }
-            PageRegionReferenceKind::FirstHeader => {
-                output.push_str("<w:headerReference w:type=\"first\" r:id=\"");
-                output.push_str(&escape_xml(&part.rel_id));
-                output.push_str("\"/>");
-            }
-            PageRegionReferenceKind::FirstFooter => {
-                output.push_str("<w:footerReference w:type=\"first\" r:id=\"");
-                output.push_str(&escape_xml(&part.rel_id));
-                output.push_str("\"/>");
-            }
-        }
-    }
-    if has_first {
-        output.push_str("<w:titlePg/>");
+        let (tag, page_type) = match part.reference {
+            PageRegionReferenceKind::DefaultHeader => ("headerReference", "default"),
+            PageRegionReferenceKind::DefaultFooter => ("footerReference", "default"),
+            PageRegionReferenceKind::FirstHeader => ("headerReference", "first"),
+            PageRegionReferenceKind::FirstFooter => ("footerReference", "first"),
+            PageRegionReferenceKind::EvenHeader => ("headerReference", "even"),
+            PageRegionReferenceKind::EvenFooter => ("footerReference", "even"),
+        };
+        output.push_str(&format!(
+            r#"<w:{tag} w:type="{page_type}" r:id="{}"/>"#,
+            escape_xml(&part.rel_id)
+        ));
     }
 }
 
@@ -7718,25 +7871,54 @@ fn collect_page_region_exports(document: &Document, first_rel_id: usize) -> Docx
         "footer1.xml",
         &section.page_regions.footer,
     );
-    push_page_region_export(
-        &mut parts,
-        &mut next_id,
-        PageRegionReferenceKind::FirstHeader,
-        PageRegionPartKind::Header,
-        "word/header2.xml",
-        "header2.xml",
-        &section.page_regions.first_header,
-    );
-    push_page_region_export(
-        &mut parts,
-        &mut next_id,
-        PageRegionReferenceKind::FirstFooter,
-        PageRegionPartKind::Footer,
-        "word/footer2.xml",
-        "footer2.xml",
-        &section.page_regions.first_footer,
-    );
-    DocxPageRegionExports { parts }
+    let regions = &section.page_regions;
+    if regions.different_first_page {
+        push_page_region_export(
+            &mut parts,
+            &mut next_id,
+            PageRegionReferenceKind::FirstHeader,
+            PageRegionPartKind::Header,
+            "word/header2.xml",
+            "header2.xml",
+            &regions.first_header,
+        );
+        push_page_region_export(
+            &mut parts,
+            &mut next_id,
+            PageRegionReferenceKind::FirstFooter,
+            PageRegionPartKind::Footer,
+            "word/footer2.xml",
+            "footer2.xml",
+            &regions.first_footer,
+        );
+    }
+    if regions.different_even_pages {
+        push_page_region_export(
+            &mut parts,
+            &mut next_id,
+            PageRegionReferenceKind::EvenHeader,
+            PageRegionPartKind::Header,
+            "word/header3.xml",
+            "header3.xml",
+            &regions.even_header,
+        );
+        push_page_region_export(
+            &mut parts,
+            &mut next_id,
+            PageRegionReferenceKind::EvenFooter,
+            PageRegionPartKind::Footer,
+            "word/footer3.xml",
+            "footer3.xml",
+            &regions.even_footer,
+        );
+    }
+    DocxPageRegionExports {
+        parts,
+        different_first_page: regions.different_first_page,
+        settings_rel_id: regions
+            .different_even_pages
+            .then(|| format!("rId{next_id}")),
+    }
 }
 
 fn collect_docx_image_exports(
@@ -9310,6 +9492,55 @@ mod tests {
             panic!("after paragraph should import");
         };
         assert_eq!(after.inlines[0].text, "After break");
+    }
+
+    #[test]
+    fn ignores_rendered_page_break_hints_without_dropping_explicit_breaks() {
+        let bytes = synthetic_docx(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:body>
+  <w:p><w:r><w:t>Before </w:t><w:lastRenderedPageBreak/><w:t>break</w:t></w:r></w:p>
+  <w:p><w:r><w:br w:type="page"/></w:r></w:p>
+  <w:p><w:r><w:lastRenderedPageBreak/><w:t>After break</w:t></w:r></w:p>
+</w:body></w:document>"#,
+            None,
+            None,
+        );
+        let document = read_docx_bytes(&bytes).expect("Word-rendered break hints should import");
+        assert!(document.warnings.is_empty(), "{:?}", document.warnings);
+        let [Block::Paragraph(before), Block::PageBreak, Block::Paragraph(after)] =
+            document.sections[0].blocks.as_slice()
+        else {
+            panic!("expected two paragraphs separated by one explicit page break");
+        };
+        assert_eq!(inline_text(&before.inlines), "Before break");
+        assert_eq!(inline_text(&after.inlines), "After break");
+    }
+
+    #[test]
+    fn warns_on_unsupported_content_in_rendered_page_break_hints() {
+        for marker in [
+            r#"<w:lastRenderedPageBreak w:val="1"/>"#,
+            r#"<w:lastRenderedPageBreak><w:t>Unexpected child</w:t></w:lastRenderedPageBreak>"#,
+        ] {
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:body><w:p><w:r><w:t>Before </w:t>{marker}<w:t>after</w:t></w:r></w:p></w:body></w:document>"#
+            );
+            let bytes = synthetic_docx(&xml, None, None);
+            let document = read_docx_bytes(&bytes).expect("visible text should survive");
+            let [Block::Paragraph(paragraph)] = document.sections[0].blocks.as_slice() else {
+                panic!("expected one paragraph");
+            };
+            assert_eq!(inline_text(&paragraph.inlines), "Before after");
+            assert!(
+                document
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.code == "docx_unsupported_run_content"),
+                "{marker} should warn"
+            );
+        }
     }
 
     #[test]
@@ -10955,6 +11186,241 @@ mod tests {
             [first, Inline::text(" + Second + Third"), fourth]
         );
         assert!(warnings.seen.contains("docx_field_degraded"));
+    }
+
+    #[test]
+    fn exports_and_imports_docx_even_page_regions_and_empty_slots() {
+        let region = |text| PageRegion {
+            blocks: vec![PageRegionBlock::Paragraph(PageRegionParagraph {
+                inlines: vec![Inline::text(text), Inline::field(PageField::PageNumber)],
+            })],
+            ..PageRegion::default()
+        };
+        let mut document = Document::new_untitled();
+        let section = &mut document.sections[0];
+        section.page_regions = PageRegions {
+            different_first_page: true,
+            different_even_pages: true,
+            header: region("Odd header "),
+            footer: region("Odd footer "),
+            first_header: region("First header "),
+            even_footer: region("Even footer "),
+            ..PageRegions::default()
+        };
+        for page in 1..=4 {
+            if page != 1 {
+                section.blocks.push(Block::PageBreak);
+            }
+            section.blocks.push(paragraph_block_from_inlines(
+                vec![Inline::text(format!("Page {page}"))],
+                None,
+                None,
+                ParagraphFormat::default(),
+            ));
+        }
+        let bytes = write_docx_bytes(&document).expect("enabled page regions should export");
+        validate_docx_package(&bytes, PackageLimits::default()).expect("package should validate");
+        let settings = read_zip_text_part(&bytes, SETTINGS_XML);
+        assert!(settings.contains("<w:evenAndOddHeaders/>"));
+        let content_types = read_zip_text_part(&bytes, "[Content_Types].xml");
+        assert!(content_types.contains(
+            r#"PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml""#
+        ));
+        let rels = read_zip_text_part(&bytes, DOCUMENT_RELS);
+        assert!(rels.contains(&format!(
+            r#"Type="{REL_TYPE_SETTINGS}" Target="settings.xml""#
+        )));
+        let body = read_zip_text_part(&bytes, DOCUMENT_XML);
+        assert!(body.contains(r#"<w:footerReference w:type="even""#));
+        assert!(!body.contains(r#"<w:headerReference w:type="even""#));
+        assert!(!body.contains(r#"<w:footerReference w:type="first""#));
+        assert!(body.contains("<w:titlePg/>"));
+
+        let reopened = read_docx_bytes(&bytes).expect("even-page package should reopen");
+        assert!(reopened.warnings.is_empty(), "{:?}", reopened.warnings);
+        assert_eq!(
+            reopened.sections[0].page_regions,
+            document.sections[0].page_regions
+        );
+        assert_eq!(reopened.sections[0].blocks, document.sections[0].blocks);
+    }
+
+    #[test]
+    fn exports_docx_enabled_page_options_even_without_any_override_content() {
+        let mut document = Document::new_untitled();
+        let regions = &mut document.sections[0].page_regions;
+        regions.different_first_page = true;
+        regions.different_even_pages = true;
+        let bytes = write_docx_bytes(&document).expect("empty page options should export");
+        let xml = read_zip_text_part(&bytes, DOCUMENT_XML);
+        assert!(xml.contains("<w:titlePg/>"));
+        assert!(!xml.contains("headerReference"));
+        assert!(!xml.contains("footerReference"));
+        let reopened = read_docx_bytes(&bytes).expect("empty page options should reopen");
+        assert!(reopened.warnings.is_empty(), "{:?}", reopened.warnings);
+        assert_eq!(
+            reopened.sections[0].page_regions,
+            document.sections[0].page_regions
+        );
+
+        let body = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>
+<w:p/><w:sectPr><w:headerReference w:type="first" r:id="rFirst"/><w:footerReference w:type="even" r:id="rEven"/>
+<w:titlePg/></w:sectPr></w:body></w:document>"#;
+        let rels = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rFirst" Type="{REL_TYPE_HEADER}" Target="header2.xml"/>
+<Relationship Id="rEven" Type="{REL_TYPE_FOOTER}" Target="footer3.xml"/>
+<Relationship Id="rSettings" Type="{REL_TYPE_SETTINGS}" Target="/word/settings.xml"/>
+</Relationships>"#
+        );
+        let bytes = synthetic_docx_with_parts(
+            body,
+            Some(&rels),
+            None,
+            &[
+                (
+                    SETTINGS_XML,
+                    r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:evenAndOddHeaders/></w:settings>"#,
+                ),
+                (
+                    "word/header2.xml",
+                    r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p/></w:hdr>"#,
+                ),
+                (
+                    "word/footer3.xml",
+                    r#"<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:pStyle w:val="Footer"/></w:pPr><w:r/></w:p></w:ftr>"#,
+                ),
+            ],
+        );
+        let reopened = read_docx_bytes(&bytes).expect("Writer blank slots should reopen");
+        assert!(reopened.warnings.is_empty(), "{:?}", reopened.warnings);
+        assert_eq!(
+            reopened.sections[0].page_regions,
+            document.sections[0].page_regions
+        );
+    }
+
+    #[test]
+    fn disables_writer_duplicate_regions_and_excludes_distinct_inactive_content_from_export() {
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>
+<w:p><w:r><w:t>Body</w:t></w:r></w:p><w:sectPr>
+<w:headerReference w:type="default" r:id="rHdr1"/><w:headerReference w:type="first" r:id="rHdr2"/>
+<w:headerReference w:type="even" r:id="rHdr3"/><w:footerReference w:type="even" r:id="rFtr3"/>
+<w:titlePg w:val="false"/></w:sectPr></w:body></w:document>"#;
+        let rels = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rHdr1" Type="{REL_TYPE_HEADER}" Target="header1.xml"/>
+<Relationship Id="rHdr2" Type="{REL_TYPE_HEADER}" Target="header2.xml"/>
+<Relationship Id="rHdr3" Type="{REL_TYPE_HEADER}" Target="header3.xml"/>
+<Relationship Id="rFtr3" Type="{REL_TYPE_FOOTER}" Target="footer3.xml"/>
+<Relationship Id="rSettings" Type="{REL_TYPE_SETTINGS}" Target="settings.xml"/>
+</Relationships>"#
+        );
+        let duplicate_header = r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Default header</w:t></w:r></w:p></w:hdr>"#;
+        let disabled_header = r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Dormant even header</w:t></w:r></w:p></w:hdr>"#;
+        let empty_footer = r#"<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:pStyle w:val="Footer"/></w:pPr></w:p></w:ftr>"#;
+        for setting in ["", r#"<w:evenAndOddHeaders w:val="0"/>"#] {
+            let settings = format!(
+                r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{setting}</w:settings>"#
+            );
+            let bytes = synthetic_docx_with_parts(
+                xml,
+                Some(&rels),
+                None,
+                &[
+                    (SETTINGS_XML, &settings),
+                    ("word/header1.xml", duplicate_header),
+                    ("word/header2.xml", duplicate_header),
+                    ("word/header3.xml", disabled_header),
+                    ("word/footer3.xml", empty_footer),
+                ],
+            );
+            let document = read_docx_bytes(&bytes).expect("disabled variants should import");
+            let regions = &document.sections[0].page_regions;
+            assert!(document.warnings.is_empty(), "{:?}", document.warnings);
+            assert!(!regions.different_first_page && !regions.different_even_pages);
+            assert!(regions.first_header.is_default());
+            assert!(regions.even_footer.is_default());
+            let [PageRegionBlock::Paragraph(paragraph)] = regions.even_header.blocks.as_slice()
+            else {
+                panic!("distinct inactive region should stay available locally");
+            };
+            assert_eq!(inline_text(&paragraph.inlines), "Dormant even header");
+
+            let bytes = write_docx_bytes(&document).expect("disabled variants should export");
+            let archive = ZipArchive::new(Cursor::new(&bytes)).expect("package should open");
+            let parts = archive
+                .file_names()
+                .map(|name| name.expect("generated name should decode"))
+                .collect::<BTreeSet<_>>();
+            assert!(parts.contains("word/header1.xml"));
+            for name in [
+                SETTINGS_XML,
+                "word/header2.xml",
+                "word/header3.xml",
+                "word/footer3.xml",
+            ] {
+                assert!(!parts.contains(name), "{name} should not be shared");
+            }
+        }
+    }
+
+    #[test]
+    fn ignores_invalid_docx_even_page_settings_and_unsafe_references() {
+        let document = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>
+<w:p/><w:sectPr><w:headerReference w:type="even" r:id="rUnsafe"/></w:sectPr></w:body></w:document>"#;
+        let good_settings = r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:evenAndOddHeaders/></w:settings>"#;
+        let good_rel = format!(
+            r#"<Relationship Id="rSettings" Type="{REL_TYPE_SETTINGS}" Target="settings.xml"/>"#
+        );
+        let external_rel = format!(
+            r#"<Relationship Id="rSettings" Type="{REL_TYPE_SETTINGS}" Target="https://invalid.example/settings.xml" TargetMode="External"/>"#
+        );
+        let traversal_rel = format!(
+            r#"<Relationship Id="rSettings" Type="{REL_TYPE_SETTINGS}" Target="../settings.xml"/>"#
+        );
+        let duplicate_rel = format!("{good_rel}{good_rel}");
+        let malformed_settings = [
+            "",
+            r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:evenAndOddHeaders w:val="yes"/></w:settings>"#,
+            r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:evenAndOddHeaders><w:other/></w:evenAndOddHeaders></w:settings>"#,
+            r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:fake="urn:other"><fake:evenAndOddHeaders/></w:settings>"#,
+            r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:evenAndOddHeaders/><w:evenAndOddHeaders w:val="0"/></w:settings>"#,
+        ];
+        let mut cases = vec![
+            (external_rel.as_str(), Some(good_settings), false),
+            (traversal_rel.as_str(), Some(good_settings), false),
+            (duplicate_rel.as_str(), Some(good_settings), false),
+            (good_rel.as_str(), None, false),
+            (good_rel.as_str(), Some(good_settings), true),
+        ];
+        cases.extend(malformed_settings.map(|xml| (good_rel.as_str(), Some(xml), false)));
+        for (settings_rel, settings, enabled) in cases {
+            let rels = format!(
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rUnsafe" Type="{REL_TYPE_HEADER}" Target="../header3.xml"/>
+{settings_rel}</Relationships>"#,
+            );
+            let extras = settings.map(|xml| (SETTINGS_XML, xml));
+            let bytes = synthetic_docx_with_parts(document, Some(&rels), None, extras.as_slice());
+            let reopened = read_docx_bytes(&bytes).expect("unsafe relationships should degrade");
+            assert_eq!(
+                reopened.sections[0].page_regions.different_even_pages,
+                enabled
+            );
+            assert!(reopened.sections[0].page_regions.even_header.is_default());
+            let codes = reopened
+                .warnings
+                .iter()
+                .map(|warning| warning.code.as_str())
+                .collect::<BTreeSet<_>>();
+            assert_eq!(
+                codes.contains("docx_settings_ignored"),
+                !enabled,
+                "{settings_rel} {settings:?}"
+            );
+            assert!(codes.contains("docx_page_region_relationship_ignored"));
+        }
     }
 
     #[test]

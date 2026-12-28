@@ -3290,6 +3290,18 @@ select:focus-visible {
   gap: 0.55rem;
 }
 
+.page-region-editor-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+  column-gap: 0.9rem;
+}
+
+.page-region-editor {
+  display: grid;
+  align-content: start;
+  min-width: 0;
+  gap: 0.35rem;
+}
+
 .page-regions-grid textarea {
   width: 100%;
   min-width: 0;
@@ -4130,6 +4142,16 @@ select:focus-visible {
   }
 
   .context-inspector {
+    display: none;
+  }
+}
+
+@media (max-width: 760px), (max-height: 640px) {
+  .app-shell[data-active-view="settings"] {
+    grid-template-rows: auto auto minmax(0, 1fr) auto;
+  }
+
+  .app-shell[data-active-view="settings"] .ribbon-bar {
     display: none;
   }
 }

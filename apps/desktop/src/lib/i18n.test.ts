@@ -26,6 +26,14 @@ describe('i18n', () => {
     expect(translate('ar', 'dateFieldDefault')).toBe('افتراضي');
   });
 
+  it('localizes the even-page header and footer controls', () => {
+    expect(translate('en-US', 'differentEvenPages')).toBe('Different even pages');
+    expect(translate('es-ES', 'differentEvenPages')).toBe('Diferente en páginas pares');
+    expect(translate('es-ES', 'evenHeaderFields')).toBe('Campos del encabezado de página par');
+    expect(translate('ar', 'differentEvenPages')).toBe('صفحات زوجية مختلفة');
+    expect(translate('ar', 'evenFooterFields')).toBe('حقول تذييل الصفحة الزوجية');
+  });
+
   it('labels user template library controls with fallback', () => {
     expect(translate('en-US', 'saveTemplate')).toBe('Save Template');
     expect(translate('es-ES', 'deleteTemplate')).toBe('Eliminar plantilla');

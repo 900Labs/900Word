@@ -32,6 +32,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &word_fixtures::visual_sample(),
     )?;
 
+    let multipage = word_fixtures::multipage_sample();
+    let multipage_base = output_dir.join("900word-multipage-sample");
+    write_document_packages(&multipage_base, &multipage)?;
+    fs::write(
+        multipage_base.with_extension("pdf"),
+        word_export::export_basic_pdf(&multipage)?,
+    )?;
+
     fs::write(output_dir.join("README.md"), compatibility_readme())?;
 
     println!("Generated compatibility artifacts.");
@@ -42,6 +50,18 @@ fn write_document_artifacts(
     base: &Path,
     document: &Document,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    write_document_packages(base, document)?;
+    fs::write(
+        base.with_extension("html"),
+        word_export::export_html(document)?,
+    )?;
+    Ok(())
+}
+
+fn write_document_packages(
+    base: &Path,
+    document: &Document,
+) -> Result<(), Box<dyn std::error::Error>> {
     fs::write(
         base.with_extension("odt"),
         word_odf::write_odt_bytes(document)?,
@@ -49,10 +69,6 @@ fn write_document_artifacts(
     fs::write(
         base.with_extension("docx"),
         word_docx::write_docx_bytes(document)?,
-    )?;
-    fs::write(
-        base.with_extension("html"),
-        word_export::export_html(document)?,
     )?;
     Ok(())
 }

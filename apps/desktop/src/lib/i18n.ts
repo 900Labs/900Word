@@ -105,6 +105,7 @@ export type UiStringKey =
   | 'dictionarySourceUserFolder'
   | 'dictionaryUnavailable'
   | 'dictionaryUnavailableOption'
+  | 'differentEvenPages'
   | 'differentFirstPage'
   | 'documentActions'
   | 'documentEditor'
@@ -131,6 +132,10 @@ export type UiStringKey =
   | 'sourceOverwriteProtected'
   | 'editingToolbar'
   | 'emptyChangeText'
+  | 'evenFooter'
+  | 'evenFooterFields'
+  | 'evenHeader'
+  | 'evenHeaderFields'
   | 'export'
   | 'externalLink'
   | 'exportHtml'
@@ -607,6 +612,7 @@ const english: UiStrings = {
   dictionaryUnavailable:
     'The selected dictionary is not installed. Spell checks fall back to the bundled English bootstrap dictionary when needed.',
   dictionaryUnavailableOption: 'Unavailable ({languageTag})',
+  differentEvenPages: 'Different even pages',
   differentFirstPage: 'Different first page',
   documentActions: 'Document actions',
   documentFormat: 'Document format',
@@ -633,6 +639,10 @@ const english: UiStrings = {
   sourceOverwriteProtected: 'Some content could not be imported. Use Save As to keep the original file safe.',
   editingToolbar: 'Editing toolbar',
   emptyChangeText: 'Empty text change',
+  evenFooter: 'Even-page footer',
+  evenFooterFields: 'Even-page footer fields',
+  evenHeader: 'Even-page header',
+  evenHeaderFields: 'Even-page header fields',
   export: 'Export',
   externalLink: 'External link',
   exportHtml: 'Export HTML',
@@ -1056,6 +1066,7 @@ const spanish: Partial<UiStrings> = {
   dictionaryUnavailable:
     'El diccionario seleccionado no esta instalado. La revision ortografica usara el diccionario ingles incluido cuando sea necesario.',
   dictionaryUnavailableOption: 'No disponible ({languageTag})',
+  differentEvenPages: 'Diferente en páginas pares',
   documentActions: 'Acciones del documento',
   documentFormat: 'Formato de documento',
   documentNavigation: 'Navegacion',
@@ -1075,6 +1086,10 @@ const spanish: Partial<UiStrings> = {
   recoveryListUnavailable: 'La lista de recuperación no está disponible. Puedes seguir guardando documentos.',
   sourceOverwriteProtected: 'No se pudo importar parte del contenido. Usa Guardar como para conservar el archivo original.',
   editingToolbar: 'Barra de edicion',
+  evenFooter: 'Pie de página par',
+  evenFooterFields: 'Campos del pie de página par',
+  evenHeader: 'Encabezado de página par',
+  evenHeaderFields: 'Campos del encabezado de página par',
   export: 'Exportar',
   exportDocxDescription: 'Conversion DOCX acotada',
   exportHtmlDescription: 'HTML sin conexion saneado',
@@ -1265,12 +1280,17 @@ const dictionaries: Record<UiLocaleTag, Partial<UiStrings>> = {
     dateField: 'التاريخ',
     dateFieldFormat: 'تنسيق التاريخ',
     dateFieldDefault: 'افتراضي',
+    differentEvenPages: 'صفحات زوجية مختلفة',
     discard: 'تجاهل',
     documentEditor: 'محرر المستندات',
     draftDecisionCancel: 'إلغاء',
     draftDecisionDescription: 'هل تريد حفظ التغييرات قبل مغادرة هذا المستند؟',
     draftDecisionTitle: 'تغييرات غير محفوظة',
     editorReadOnly: 'المحرر للقراءة فقط',
+    evenFooter: 'تذييل الصفحة الزوجية',
+    evenFooterFields: 'حقول تذييل الصفحة الزوجية',
+    evenHeader: 'رأس الصفحة الزوجية',
+    evenHeaderFields: 'حقول رأس الصفحة الزوجية',
     recoveryListUnavailable: 'قائمة الاسترداد غير متاحة. لا يزال بإمكانك حفظ المستندات.',
     save: 'حفظ',
     sourceOverwriteProtected: 'تعذر استيراد بعض المحتوى. استخدم «حفظ باسم» للحفاظ على الملف الأصلي.'
