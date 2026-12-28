@@ -19,7 +19,7 @@ Run this matrix before making public claims such as "opens in Word", "works in G
 
 Create the fixtures from generated or placeholder content:
 
-The generator creates a broad document, a [visual report](#sprint-084-visual-check) with landscape and portrait artwork, a [four-page field report](#sprint-085-multi-page-check) and a [survey with pictures, notes and a table](#sprint-086-writer-odt-check).
+The generator creates a broad document, a [visual report](#sprint-084-visual-check) with landscape and portrait artwork, a [four-page field report](#sprint-085-multi-page-check), a [survey with pictures, notes and a table](#sprint-086-writer-odt-check) and [two versions of a report with contents and tracked edits](#sprint-087-contents-and-review).
 
 ```bash
 cargo run -p word-fixtures --example generate_compatibility_artifacts -- target/compatibility
@@ -36,6 +36,7 @@ The command writes only generated placeholder artifacts under the ignored `targe
 - `900word-visual-sample.docx`, `900word-visual-sample.odt` and `900word-visual-sample.html`
 - `900word-multipage-sample.odt`, `900word-multipage-sample.docx` and `900word-multipage-sample.pdf`
 - `900word-writer-fidelity-sample.odt` and `900word-writer-fidelity-sample.docx`
+- `900word-review-fidelity-sample.odt`, `900word-review-fidelity-sample.docx` and `900word-curated-sample.odt`
 
 Regenerate these artifacts from the release candidate commit being tested. Do not edit generated artifacts to include real content. Use additional generated or sanitized placeholder documents when a release claim needs a workflow-specific fixture beyond the broad sample.
 
@@ -279,3 +280,41 @@ cargo test --locked -p word-fixtures --test writer_fidelity -- --include-ignored
 ```
 
 For the second conversion, import each Writer ODT in 900Word and choose **Save As** in a new directory. Repeat the Writer save and render commands on those copies. Use `pdftotext -layout` to compare lines and `pdftoppm -r 144` to compare the resulting page images by page number. Opening the generated files in another office suite or using other fonts may produce different results.
+
+## Sprint 087 contents and review
+
+On 28 December 2026 we used headless LibreOfficeDev Writer 26.8.0.0.alpha0, build `2c87e51e`, on macOS 27.3 arm64. [The new tests](../crates/word-fixtures/tests/review_fidelity.rs) check how the document edits after a Save As. The [broader suite](../crates/word-fixtures/tests/writer_fidelity.rs) now requires an editable index and pending revisions in the broad report as well.
+
+| ODT sample | Verified after Writer Save As and a native reopen |
+| --- | --- |
+| Creek Crossing Maintenance Plan | Three linked entries in heading order. Recording stayed on. The deletion of “Monday afternoon” and insertion of “Tuesday morning” stayed independently reviewable. The bold and plain parts of the insertion remained one change. |
+| Curated Creek Crossing | “Field crew quick reference” had two rows. “Where to leave the key” at level 1 went to Reporting and handover. “Site access” at level 3 went to Access and staging. The middle heading was still in the body. |
+| Broad report | The three links from the earlier test now belong to a contents block. Check recorded text, grouping, paragraph spacing, bold and colors as well as visible labels. |
+| Illustrated report, survey and four-page report | Retained the page layouts from [Sprint 086](#sprint-086-writer-odt-check). The survey and four-page report also passed the external model checks. |
+
+Both Creek Crossing tests exercised another label and ordering change, a heading rename and refresh, removal and separate revision decisions after native reopen. The generated index test also converted through DOCX. Its two styled insertion runs received separate IDs in DOCX. Writer replaced the original ODT revision IDs but retained the tested authors, timestamps, text and grouping. Save As alone does not demonstrate Writer’s **Update Index** behavior.
+
+All six Writer ODT copies reported skipped `scripts`, `font-face-decls` and `sequence-decls`. The three indexed copies also reported `section-properties` on a Writer section style. The native app protects the original and offers Save As. No diagnostic was waived. The generated native review copies reopened cleanly.
+
+### Repeat the contents and review check
+
+Run from the root with a local Writer installation. Keep the input and output directories separate. Use fresh output directories for each version of the program.
+
+```sh
+base=target/compatibility
+cargo run --locked -p word-fixtures --example generate_compatibility_artifacts -- "$base"
+out="$base/writer-087"
+mkdir -p "$out"
+soffice --headless --convert-to odt:writer8 --outdir "$out" "$base"/900word-*-sample.odt
+WRITER_REVIEW_ODT_COPY="$out/900word-review-fidelity-sample.odt" \
+WRITER_CURATED_ODT_COPY="$out/900word-curated-sample.odt" \
+WRITER_GENERATED_ODT_COPY="$out/900word-compatibility-sample.odt" \
+WRITER_FIDELITY_ODT_COPY="$out/900word-writer-fidelity-sample.odt" \
+cargo test --locked -p word-fixtures --test review_fidelity --test writer_fidelity -- --include-ignored
+```
+
+Save the Writer copies as new native ODT files in 900Word. Save those once more in Writer, then repeat the checks on the second Writer copies. Compare the original with all three stages using `pdftotext -layout` and per-page `pdftoppm -r 144` output. The six inputs have ten pages in total. The 30 page comparisons matched text and 144 dpi rasters using Poppler 26.09.0 and a fresh Writer profile per PDF.
+
+In an earlier batch, Writer assigned different colors to revision authors depending on which file opened first. The text and occupied pixels matched. To reproduce the isolated comparison, pass a fresh `-env:UserInstallation=file:///absolute/path/to/unused-profile` to each `soffice --headless --convert-to pdf` invocation and render one file per invocation. Use a valid local file URL. Keep the original display difference in the test report if testing in a reused profile.
+
+These checks cover generated reports, a fixed build and available fonts. Recheck interactive recalculation, page-number templates, nested revisions, overlapping changes, other suite versions and physical output separately.

@@ -13,6 +13,7 @@ Start with the root [README](../README.md) for product overview and source-build
 - [084 · Nested numbering, formatted dates and image proportions](sprints/sprint-084-numbering-dates-images.md)
 - [085 · Multi-page reports and LibreOffice Writer](sprints/sprint-085-multipage-writer.md)
 - [086 · Writer ODT fidelity and everyday editing](sprints/sprint-086-writer-usability.md)
+- [087 · Editing, contents, revision history and Writer review](sprints/sprint-087-editing-writer.md)
 
 ## Build, Release, And Validation
 

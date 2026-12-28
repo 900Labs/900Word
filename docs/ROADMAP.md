@@ -757,3 +757,7 @@ Merged after v0.1.0. See the [hardening record](sprints/sprint-077-security-hard
 [The illustrated survey](sprints/sprint-086-writer-usability.md) combines two pictures, a table with unequal columns, a footnote and an endnote. [Writer checks](COMPATIBILITY_TESTING.md#sprint-086-writer-odt-check) compare visible pages and editable content. Desktop checks cover first launch, common file actions, typing, formatting, finding text, adding and revising notes, inserting and removing page breaks, and the minimum window size.
 
 Next, prioritize the parts of a document that can look correct while losing editing behavior. Start with Writer contents links and review history. Test edited copies and a second save before extending support to other layouts.
+
+## Sprint 087 — Editing, contents and revision history
+
+[Contents and history](sprints/sprint-087-editing-writer.md) make a heading index editable and an earlier in-session draft restorable. The [Writer matrix](COMPATIBILITY_TESTING.md#sprint-087-contents-and-review) now checks whether a recipient can follow the same links and independently accept or reject a proposed text edit. The editor restores focus for the next keystroke after Undo, Redo and review.

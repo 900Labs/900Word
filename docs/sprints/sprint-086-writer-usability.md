@@ -28,4 +28,4 @@ The [survey](../../crates/word-fixtures/tests/writer_fidelity.rs) retained both 
 
 Keep your original. Writer may renumber notes or strip metadata and the three declaration warnings still require a separate native copy. Older files may already lack the image description or an unambiguous caption marker. The editor has a continuous page view with explicit separators and estimated page counts. The lightweight PDF exporter has [separate image limits](../FILE_FORMATS.md).
 
-A generated contents list can look correct after a Writer save yet reopen as ordinary links. Check that behavior and editable review history next. Hands-on Windows work, Windows and macOS signing, physical older hardware, physical printing and assistive technology acceptance remain outside this run.
+A generated contents list can look correct after a Writer save yet reopen as ordinary links. [Sprint 087](sprint-087-editing-writer.md) checks both editable contents and review history. Hands-on Windows work, Windows and macOS signing, physical older hardware, physical printing and assistive technology acceptance remain outside this run.

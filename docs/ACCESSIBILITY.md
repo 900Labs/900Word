@@ -19,7 +19,9 @@ Sprint 022 adds a comments sidebar using native buttons and textareas. Comment c
 
 Sprint 023 adds a track changes toolbar toggle and review sidebar using native checkbox and button controls. Accept/reject, accept all/reject all, and jump-to-change actions are keyboard-focusable and not hover-only. Insertions and deletions receive visible inline text styling in addition to the review list labels.
 
-Sprint 024 adds the table-of-contents insert/update command inside the existing File menu as a native button. Generated TOC blocks render in the editor as a visible document block with normal focusable internal links where safe bookmark targets exist; the command and links are not hover-only.
+Choose **Insert → Table of contents**. With a table present, choose **Edit contents** or **Refresh contents**. Tab and Shift+Tab move between enabled fields and actions. Each row has named label, level, move and remove controls. Escape cancels. Follow a heading link with Enter or a click.
+
+Choose **Review → Revision history**. Up and Down change the selected revision and its preview. Tab reaches Cancel and Restore. Escape closes without changing the draft. The preview uses a polite live region for the selected excerpt. After Restore, use Undo to return to the later edit.
 
 Footnotes and endnotes have visible superscript references with accessible names. Use **Insert** to add either kind. In **Review → Notes**, each **Edit** button includes the note label in its accessible name. The dialog exposes the character limit, disables empty or oversized submissions and supports keyboard cancellation. At narrower window sizes open the Notes sidebar from Review.
 
@@ -60,3 +62,11 @@ Use a generated document. Run at 760 × 560 and 1280 × 800. Repeat in Arabic fo
 4. Insert a page break at a top-level caret. Remove it with Backspace, undo, then select and delete the marker. Confirm the neighboring paragraphs and bookmarks survive. Use Tab and Shift+Tab in a table. At the outer boundaries keyboard focus can leave the table.
 5. On **Insert**, choose **Footnote** or **Endnote**. Tab stays in the dialog. Cancel with Escape and resume typing at the caret. Open it again and commit with Ctrl+Enter or Cmd+Enter. Under **Review → Notes**, change the note, apply the edit, undo and check the same reference.
 6. Save, reopen and inspect the text, breaks, table and notes. Verify the **Save As** label on a protected import and inspect its warnings. Repeat with a screen reader and a physical input method before making assistive technology or language claims.
+
+## Editing and review regression checks
+
+1. Type in paragraph two. Undo, immediately type another letter, and check its position. Repeat with Undo then Redo. Switch recording on from that paragraph and start typing without clicking again.
+2. Select a pending change, accept or reject it and type at the restored selection. Try deleting one combining character or emoji, then inspect the whole change in Review.
+3. Edit a contents label and level, reorder a row and follow it with Enter. Cancel a refresh and confirm the label survives. Apply a refresh and undo it.
+4. Save, reopen and check that history starts empty. Make two edits and navigate the entries by keyboard. Restore, undo, then cancel a second restore. Confirm the path and the protected-file prompt.
+5. Check English, Spanish and Arabic at minimum size, including large controls and high contrast. Verify visible focus and scrolling to the last row in long lists. Test spoken announcements and physical input methods on an equipped host.

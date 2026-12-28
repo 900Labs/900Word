@@ -87,6 +87,10 @@ Package preflight enforces raw package size, entry count, entry size, expanded s
 
 The [editor](../apps/desktop/src/lib/editor.ts) splits and joins compatible text blocks, steps through cells and represents a top-level hard break as one atomic node. A transaction goes through the same [projection](../apps/desktop/src/lib/documentProjection.ts) and native undo path as other edits. The [note dialog](../apps/desktop/src/lib/NoteDialog.svelte) returns text or cancellation. Insertion batches the reference and note body. Updating a note changes the stored body while the existing reference stays in place.
 
+On a same-draft rebuild, [selection mapping](../apps/desktop/src/lib/editSelection.ts) maps positions across content changes. It ignores presentation-only differences. A replacement opens a fresh selection. The busy guard waits for the editor to become interactive before returning focus.
+
+The [contents dialog](../apps/desktop/src/lib/ContentsDialog.svelte) submits heading block indexes. [Core](../crates/word-core/src/lib.rs) validates targets and stores stable bookmarks. [History](../apps/desktop/src/lib/HistoryDialog.svelte) sends a retained token to [the desktop session](../apps/desktop/src-tauri/src/lib.rs). Restore copies the chosen document into the current session, pushes the displaced draft onto Undo, clears Redo and leaves file state protection intact. Replaced and evicted entries expire.
+
 The [ODT reader](../crates/word-odf/src/lib.rs) resolves [basic character styles](../crates/word-odf/src/text_styles.rs), [figure styles](../crates/word-odf/src/image_styles.rs) and [column declarations](../crates/word-odf/src/table_widths.rs) against preflighted XML. Frame extents must agree with the embedded asset. Repeated column declarations expand only within the model bounds. Source note identifiers are checked independently of local identifiers. [Real-copy tests](../crates/word-fixtures/tests/writer_fidelity.rs) compare bytes, presentation, cell content and reference positions through native reopen and conversion.
 
 ## Page selection and interoperability

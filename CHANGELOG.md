@@ -26,6 +26,8 @@ All notable changes to 900Word are tracked here.
 
 ### Fixed
 
+- Keep typing at the mapped caret after Undo, Redo and recording changes. Return to the editor after accepting or rejecting a revision. Follow contents links with the mouse or Enter.
+- Group adjacent recorded typing and protect earlier changes and note references during recorded deletion. Backspace and Delete respect whole graphemes.
 - Preserve supported picture placement, image descriptions, caption attachment, unequal column widths and simple footnotes and endnotes through Writer ODT Save As. Keep line breaks around links, paragraph spacing, and supported bold, color and highlighting. See [the Writer checks](docs/COMPATIBILITY_TESTING.md#sprint-086-writer-odt-check).
 - Start typing immediately in a blank document. Split and join paragraphs, insert line breaks and move through table cells by keyboard. Keep the editor visible at 760 × 560 and keep Find available from every editor tab.
 - Show a picture at the same long-edge scale as its exported file. Fit menus to the window in both layout directions and return focus after dismissing Find or a note dialog.
@@ -65,6 +67,9 @@ All notable changes to 900Word are tracked here.
 
 ### Added
 
+- Edit a table of contents on Insert, preview a refresh from headings and remove the table without removing its heading bookmarks.
+- Browse and restore up to 100 earlier edits in Review → Revision history. History stays in the current document session. Restoring is undoable.
+- Exchange [supported contents and text revisions](docs/FILE_FORMATS.md#contents-and-review-in-writer) through Writer ODT. Verify the generated Creek Crossing report after Writer Save As.
 - Insert and remove explicit page breaks in the editor. Add a footnote or endnote from Insert, then edit its text in Review → Notes. See [Sprint 086](docs/sprints/sprint-086-writer-usability.md).
 - Repository bootstrap with Rust workspace, Tauri/Svelte desktop shell, public documentation, validation scripts, and governance scaffolding.
 - Initial `word-core`, `word-odf`, `word-spell`, `word-export`, and `word-fixtures` crates.

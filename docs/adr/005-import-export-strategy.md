@@ -27,3 +27,5 @@ Sprint 056 extends it to unique safe paragraph/heading bookmark markers plus gen
 - Export-to-path commands validate format-specific extensions and return format and size. PDF results also include a count and bounded examples of substituted code points.
 - DOCX imports open as dirty documents without a save path. Save opens a Save As chooser to establish an ODT path for subsequent saves. Use Export to write a DOCX copy without changing the save path or dirty flag.
 - External converters are not bundled in the bootstrap.
+
+[Sprint 087](../sprints/sprint-087-editing-writer.md) checks a standard ODF contents index against the actual headings. An explicit manual role and matching templates permit custom rows with valid local targets. The ODT writer uses standard revision declarations and body markers for supported text groups. The native fallback keeps more complex drafts saveable. Check both the rendered copy and the [editing results](../COMPATIBILITY_TESTING.md#sprint-087-contents-and-review) after Writer rewrites the package. Earlier Undo snapshots never become exchange data.

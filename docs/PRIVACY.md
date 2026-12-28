@@ -15,6 +15,10 @@ Documents stay on the user's machine unless the user explicitly exports or share
 
 ## Before sharing an ODT
 
+An ODT can contain a deleted passage, its author and its change time. Other applications can display deleted text. Accept or reject pending edits, check comments and review cached contents labels before distributing the file. Refresh from headings to remove obsolete labels, then reapply any custom wording.
+
+**Revision history** uses the current document’s in-memory Undo stack. A restore changes the draft. Saving, exporting or making a recovery copy afterward can retain that restored content. The snapshot list itself is never added to those files.
+
 Review image descriptions, visible captions and note text. A Writer save can keep those details in standard ODF elements even when it removes application-specific metadata. Check the [supported forms and limits](FILE_FORMATS.md#writer-odt-pictures-tables-and-notes) and save a separate copy when prompted.
 
 ## Bootstrap Enforcement
