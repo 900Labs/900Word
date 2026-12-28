@@ -29,3 +29,5 @@ Sprint 056 extends it to unique safe paragraph/heading bookmark markers plus gen
 - External converters are not bundled in the bootstrap.
 
 [Sprint 087](../sprints/sprint-087-editing-writer.md) checks a standard ODF contents index against the actual headings. An explicit manual role and matching templates permit custom rows with valid local targets. The ODT writer uses standard revision declarations and body markers for supported text groups. The native fallback keeps more complex drafts saveable. Check both the rendered copy and the [editing results](../COMPATIBILITY_TESTING.md#sprint-087-contents-and-review) after Writer rewrites the package. Earlier Undo snapshots never become exchange data.
+
+[Sprint 088](../sprints/sprint-088-review-index.md) recognizes Writer’s recalculated heading links when the ranges, targets and visible outline agree. An explicit refresh can replace manual entries. Keep pending paragraph-break identities in the native revision representation until standard cross-paragraph review can preserve the effect of both Accept and Reject. DOCX conversion projects the paragraphs and supported text changes.

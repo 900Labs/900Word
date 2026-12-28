@@ -85,4 +85,6 @@ Hunspell-shaped `.aff` and `.dic` files are treated as untrusted local input. Sp
 
 Use the [ODT review limits](FILE_FORMATS.md#contents-and-review-in-writer) alongside package preflight. Cross-check index templates against visible rows and unique, local heading anchors. Keep an ambiguous index out of the editable table model. Test changes with mismatched IDs, duplicate declarations, hidden sections, malformed ranges and oversized deleted paragraphs. Only a supported marker in visible body content can bring a deleted passage back into the review model. Check the [reader tests](../crates/word-odf/src/lib.rs) for fallback behavior.
 
+A Writer index alias is local to the parsed report. Verify the complete, unique heading range and the visible link before mapping it to a bookmark. A matching title alone cannot establish identity. The [paragraph review checks](../crates/word-core/src/tracked_paragraphs.rs) reject mismatched or duplicate pairs before joining text. Malformed marker attributes on import trigger warnings. Recheck both the editor and direct block commands after changing these rules.
+
 A protected imported path stays protected across restoration of an earlier draft. History lookup is limited to entries still on the active Undo stack and uses an opaque token. The frontend receives summaries without paths.

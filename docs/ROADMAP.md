@@ -761,3 +761,7 @@ Next, prioritize the parts of a document that can look correct while losing edit
 ## Sprint 087 — Editing, contents and revision history
 
 [Contents and history](sprints/sprint-087-editing-writer.md) make a heading index editable and an earlier in-session draft restorable. The [Writer matrix](COMPATIBILITY_TESTING.md#sprint-087-contents-and-review) now checks whether a recipient can follow the same links and independently accept or reject a proposed text edit. The editor restores focus for the next keystroke after Undo, Redo and review.
+
+## Sprint 088 — Recorded transfers and Writer Update Index
+
+[Recorded transfers](sprints/sprint-088-review-index.md) keep pasted paragraph breaks reviewable across native saves, distinguish text moves from copies, and expose plain-text preview in Edit and Home. Writer’s recalculated links can reopen as editable entries. Next candidates are richer standard ODF revision exchange, longer multilingual input sessions, and Writer’s page numbers and review rendering.

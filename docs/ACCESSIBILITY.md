@@ -70,3 +70,11 @@ Use a generated document. Run at 760 × 560 and 1280 × 800. Repeat in Arabic fo
 3. Edit a contents label and level, reorder a row and follow it with Enter. Cancel a refresh and confirm the label survives. Apply a refresh and undo it.
 4. Save, reopen and check that history starts empty. Make two edits and navigate the entries by keyboard. Restore, undo, then cancel a second restore. Confirm the path and the protected-file prompt.
 5. Check English, Spanish and Arabic at minimum size, including large controls and high contrast. Verify visible focus and scrolling to the last row in long lists. Test spoken announcements and physical input methods on an equipped host.
+
+## Paste, drag and keyboard review
+
+1. Place the caret in a body paragraph and open **Edit → Paste as plain text…** from the keyboard. Repeat with the Home clipboard button. Check the dialog name, text box label, shortcut guidance and disabled empty Insert. Tab and Shift+Tab should cycle inside.
+2. Enter three lines with the middle one empty. Cancel and check the original selection. Reopen, paste and confirm with Ctrl+Enter or Cmd+Enter. Type immediately, undo typing, then undo the paste.
+3. Record a paste over selected words. Verify that Review shows a deletion plus one insertion with two ¶ separators. Save and reopen in 900Word. Reject both to recover the original. Undo and accept both to keep three paragraphs.
+4. Drag unmarked words, then copy a marked insertion. Check the review count and identities. Repeat by pasting text from the keyboard. A table drop while recording should announce a limit and leave the draft alone. Dropping a file must never navigate away.
+5. Tab to the last row of a long contents list. Check the focus ring above the actions, then change a label and check for Writer guidance. Repeat at minimum size with large controls, RTL and high contrast. Verify spoken labels, changes and caret placement with assistive technology and a physical keyboard.

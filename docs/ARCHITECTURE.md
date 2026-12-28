@@ -123,3 +123,11 @@ The following are not part of the bootstrap implementation:
 - Full document encryption.
 
 Each requires an accepted ADR before implementation.
+
+## Recorded transfers
+
+[Paste](../apps/desktop/src/lib/editor.ts) and [drop](../apps/desktop/src/lib/revisionDrop.ts) share insertion construction. A same-editor move captures the selection at drag start. Its deletion and destination insertion form one transaction. A copy strips source identities. The window delivers drag events to the WebView, which blocks file drops before the editor can handle them.
+
+[Projection](../apps/desktop/src/lib/documentProjection.ts) maps a pair of empty native inlines to adjacent paragraph attributes. They add no cursor positions. The before marker starts the right paragraph and the after marker ends the left. The ID, ordinal, author and creation time must agree. Clipboard HTML omits the markers.
+
+[Core](../crates/word-core/src/tracked_paragraphs.rs) checks the completed batch, since the first block command can install one side before the next command installs its neighbor. It validates groups before resolution. Reject joins compatible neighbors only when this preserves paragraph formatting and bookmarks. Accept removes markers while retaining paragraphs. [Native ODT](../crates/word-odf/src/revisions.rs) keeps the group through save and reopen. See the [exchange limits](FILE_FORMATS.md#contents-and-review-in-writer).

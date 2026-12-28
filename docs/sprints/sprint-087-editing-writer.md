@@ -28,7 +28,7 @@ An Undo in paragraph two used to leave the caret in paragraph one. Redo could le
 
 Consecutive recorded keystrokes can share one insertion until a pause or cursor move. Backspace and Delete respect whole characters, including combining marks and emoji. A supported paste receives its own revision identity. Text typed with recording off inside an existing deletion stays independent. The [checklist](../ACCESSIBILITY.md#editing-and-review-regression-checks) includes the very next keystroke after an action.
 
-**Recording limits.** Use a text selection and Delete for whole words. Use one paragraph of text to replace a selection while recording. A complex paste over a selection leaves the selection in place. A complex insertion at the caret, drag-and-drop and structural edits can bypass recording. Keep a separate copy when those edits matter.
+**Recording limits in Sprint 087.** See [Sprint 088](sprint-088-review-index.md) for updated paste and drag support. Use a text selection and Delete for whole words. Use one paragraph of text to replace a selection while recording. A complex paste over a selection leaves the selection in place. A complex insertion at the caret, drag-and-drop and structural edits can bypass recording. Keep a separate copy when those edits matter.
 
 ## What Writer kept
 
@@ -36,6 +36,6 @@ Writer Save As preserved a heading-derived index and a manually edited subset. B
 
 See the [verification record](../RELEASE_EVIDENCE.md#sprint-087-editing-and-review) for the automated coverage. This sprint did not test Windows, sign applications or qualify older physical computers.
 
-## Suggested next checks
+## Follow-up covered in [Sprint 088](sprint-088-review-index.md)
 
 Exercise Writer’s **Update Index** on a renamed heading and an intentionally customized list. Check the stored links and labels after reopening. Extend recording to multi-paragraph paste and copy-drops, then try the same edits with a physical input method and a screen reader.

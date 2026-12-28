@@ -24,6 +24,12 @@ All notable changes to 900Word are tracked here.
 - Sandboxed the WebView print iframe without script execution as defense in depth around the sanitized print HTML.
 - Added an editor load-generation guard so a document-replacing action (undo, redo, open, recent, template, new) can no longer be silently overwritten by a stale editor-to-backend sync captured before the replacement.
 
+### Editing and review
+
+- Added [plain-text paste preview, recorded paragraph breaks and reviewed moves](docs/sprints/sprint-088-review-index.md). Reopen the ODT in 900Word to resolve pasted breaks. Other editors may remove review data.
+- Recognize Writer’s recalculated links to verified headings and preserve valid date-only revision timestamps. Warn about custom entries in the contents editor.
+- Keep narrow Review labels readable and the focused row visible in long dialogs. Block unsupported recorded transfers before they can silently edit the draft.
+
 ### Fixed
 
 - Keep typing at the mapped caret after Undo, Redo and recording changes. Return to the editor after accepting or rejecting a revision. Follow contents links with the mouse or Enter.

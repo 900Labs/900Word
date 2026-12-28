@@ -310,11 +310,38 @@ WRITER_REVIEW_ODT_COPY="$out/900word-review-fidelity-sample.odt" \
 WRITER_CURATED_ODT_COPY="$out/900word-curated-sample.odt" \
 WRITER_GENERATED_ODT_COPY="$out/900word-compatibility-sample.odt" \
 WRITER_FIDELITY_ODT_COPY="$out/900word-writer-fidelity-sample.odt" \
-cargo test --locked -p word-fixtures --test review_fidelity --test writer_fidelity -- --include-ignored
+cargo test --locked -p word-fixtures --test review_fidelity --test writer_fidelity -- --include-ignored --skip writer_update_index
 ```
 
 Save the Writer copies as new native ODT files in 900Word. Save those once more in Writer, then repeat the checks on the second Writer copies. Compare the original with all three stages using `pdftotext -layout` and per-page `pdftoppm -r 144` output. The six inputs have ten pages in total. The 30 page comparisons matched text and 144 dpi rasters using Poppler 26.09.0 and a fresh Writer profile per PDF.
 
 In an earlier batch, Writer assigned different colors to revision authors depending on which file opened first. The text and occupied pixels matched. To reproduce the isolated comparison, pass a fresh `-env:UserInstallation=file:///absolute/path/to/unused-profile` to each `soffice --headless --convert-to pdf` invocation and render one file per invocation. Use a valid local file URL. Keep the original display difference in the test report if testing in a reused profile.
 
-These checks cover generated reports, a fixed build and available fonts. Recheck interactive recalculation, page-number templates, nested revisions, overlapping changes, other suite versions and physical output separately.
+These checks cover generated reports, a fixed build and available fonts. See [Update Index](#sprint-088-writer-update-index) for explicit recalculation. Recheck page-number templates, nested revisions, overlapping changes, other suite versions and physical output separately.
+
+## Sprint 088 Writer Update Index
+
+Perform this separately from [Save As](#sprint-087-contents-and-review). A stale index can retain old labels even when a heading changes. Use only the freshly generated reports with [this driver](../scripts/check-writer-index.py), a local `soffice` executable and a Python interpreter with LibreOffice’s UNO bindings. On the tested Debian environment these came from `libreoffice-writer` and `python3-uno`. The driver creates a private pipe, temporary profile and new output directory.
+
+```sh
+base=target/compatibility
+cargo run --locked -p word-fixtures --example generate_compatibility_artifacts -- "$base"
+out="$base/writer-updated-088"
+python3 scripts/check-writer-index.py "$base" "$out"
+WRITER_UPDATED_ODT_COPY="$out/900word-review-fidelity-sample.odt" \
+WRITER_UPDATED_CURATED_ODT_COPY="$out/900word-curated-sample.odt" \
+cargo test --locked -p word-fixtures --test review_fidelity writer_update_index -- --ignored
+```
+
+The driver temporarily suspends recording, appends “ for June” to the level-two heading “Survey window”, verifies that the index is stale, updates the index, restores recording and saves copies. To test interactively, perform those steps in Writer with **Update Index**, then run the same Rust test against the two copies.
+
+| Report | Before recalculation | After recalculation |
+| --- | --- | --- |
+| Review | Heading-based rows with the old name | The renamed heading is the second link at level two. |
+| Curated | Two custom rows omit that heading | “Field crew quick reference” remains. All three headings return in outline order. |
+
+Both the macOS LibreOfficeDev 26.8.0.0.alpha0 build `2c87e51e` and Debian Writer 7.4.7.2 produced editable rows with the original heading bookmarks, one insertion and one deletion. The Mac run changed the heading in the generated XML before executing Writer’s `.uno:UpdateCurIndex`. The Debian run edited the heading through UNO. Debian Writer saved one midnight timestamp as a date alone. Both runs retained the four expected import warnings and native Save As protection.
+
+Render both updated ODTs and their fresh 900Word ODT copies in the same version of Writer with one new profile per input. The [observed differences](RELEASE_EVIDENCE.md#sprint-088-paste-drag-and-writer-update-index) matter even when the words match. Also check that all three links land on their headings and that a second edit, refresh, removal and both review outcomes work after native reopen.
+
+A separate structural paste test saved an ODT with a blank middle paragraph. Writer retained the visible paragraphs but removed the private review information. Finish review in 900Word before exchange.
