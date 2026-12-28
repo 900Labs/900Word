@@ -11,5 +11,7 @@ export function navigateDialog(event: KeyboardEvent) {
   event.preventDefault();
   const next = index < 0 ? (event.shiftKey ? controls.length - 1 : 0)
     : (index + (event.shiftKey ? -1 : 1) + controls.length) % controls.length;
-  controls[next]?.focus();
+  const control = controls[next];
+  control?.focus({ preventScroll: true });
+  control?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }

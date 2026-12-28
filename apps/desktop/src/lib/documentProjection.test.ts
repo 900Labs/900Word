@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { EditorState } from 'prosemirror-state';
+import { EditorState, TextSelection } from 'prosemirror-state';
 import { supportedSchema } from './editorSchema';
 import rustUntitled from './fixtures/untitled-rust.json';
 import {
@@ -24,6 +24,7 @@ import {
   pageRegionsHaveReadOnlyContent,
   trackedChangesInDocument,
   type DocumentState,
+  type Inline,
   type PageRegion,
   type PageRegions
 } from './documentProjection';
@@ -54,6 +55,99 @@ it('projects invalid model text consistently in either direction', () => {
   expect(doc.textContent).toBe('A😀B');
   const edited = EditorState.create({ doc }).tr.insertText('\u007FC', 1).doc;
   expect(JSON.stringify(editorDocToWordCoreBlocks(edited.toJSON()))).toContain('CA😀B');
+});
+
+const pasteRevision = {
+  id: 'chg-multiparagraph-paste',
+  author: 'Field Editor',
+  created_at: '2026-01-05T10:00:00.123456789Z'
+};
+
+function boundary(side: 'before' | 'after', ordinal: number): Inline {
+  return {
+    text: '',
+    marks: [],
+    link: null,
+    tracked_change: {
+      id: pasteRevision.id,
+      kind: { paragraph_break: { ordinal, side } },
+      author: pasteRevision.author,
+      created_at: pasteRevision.created_at
+    }
+  };
+}
+
+it('round-trips paired tracked paragraph seams without adding text or editor positions', () => {
+  const insertion = (text: string): Inline => ({
+    text,
+    marks: ['Bold'],
+    link: null,
+    tracked_change: {
+      id: pasteRevision.id, kind: 'insertion', author: pasteRevision.author, created_at: pasteRevision.created_at
+    }
+  });
+  const paragraph = (inlines: Inline[]) => ({ type: 'Paragraph' as const, value: { style: 'body', inlines } });
+  const blocks = [
+    paragraph([{ text: 'Start 😀 ', marks: [], link: null }, insertion('alpha'), boundary('after', 0)]),
+    paragraph([boundary('before', 0), boundary('after', 1)]),
+    paragraph([boundary('before', 1), insertion('omega'), { text: ' tail', marks: [], link: null }])
+  ];
+  const document: DocumentState = { meta: { title: 'Recorded paste' }, sections: [{ blocks }] };
+  expect(documentProjectionWarnings(document)).toEqual([]);
+
+  const doc = supportedSchema.nodeFromJSON(documentToEditorDoc(document));
+  expect(doc.childCount).toBe(3);
+  expect(doc.child(1).nodeSize).toBe(2);
+  expect(doc.child(1).attrs.insertedBreakBefore).toEqual({
+    id: pasteRevision.id, author: pasteRevision.author, createdAt: pasteRevision.created_at, ordinal: 0
+  });
+  expect(doc.child(1).attrs.insertedBreakAfter.ordinal).toBe(1);
+  expect(doc.textBetween(0, doc.content.size, '\n')).toBe('Start 😀 alpha\n\nomega tail');
+  expect(editorDocToWordCoreBlocks(doc.toJSON())).toEqual(blocks);
+  expect(trackedChangesInDocument(document)).toEqual([{
+    ...pasteRevision, kind: 'insertion', text: 'alpha\n\nomega'
+  }]);
+
+  const caret = doc.child(0).nodeSize + doc.child(1).nodeSize + 1 + 'omega tail'.length;
+  const state = EditorState.create({ doc, selection: TextSelection.create(doc, caret) });
+  const edited = state.tr.insertText('!');
+  const editedBlocks = editorDocToWordCoreBlocks(edited.doc.toJSON());
+  expect(buildEditorSyncCommands(document, editedBlocks)).toEqual([{
+    type: 'replace_block', section_index: 0, block_index: 2, block: {
+      type: 'Paragraph', value: {
+        style: 'body', inlines: [boundary('before', 1), insertion('omega'), { text: ' tail!', marks: [], link: null }]
+      }
+    }
+  }]);
+  expect(edited.selection.from).toBe(caret + 1);
+});
+
+it('includes a boundary-only paste once in review even when the new paragraph is empty', () => {
+  const document: DocumentState = { meta: { title: 'Recorded break' }, sections: [{ blocks: [
+    { type: 'Paragraph', value: { style: 'body', inlines: [boundary('after', 0)] } },
+    { type: 'Paragraph', value: { style: 'body', inlines: [boundary('before', 0)] } }
+  ] }] };
+  expect(canEditProjectedDocument(document)).toBe(true);
+  expect(trackedChangesInDocument(document)).toEqual([{ ...pasteRevision, kind: 'insertion', text: '\n' }]);
+});
+
+it('keeps unpaired, misplaced and nested boundary markers read-only', () => {
+  const paragraph = { type: 'Paragraph' as const, value: { style: 'body', inlines: [boundary('before', 0)] } };
+  const documents: DocumentState[] = [
+    { meta: { title: 'Unpaired' }, sections: [{ blocks: [paragraph] }] },
+    { meta: { title: 'Heading' }, sections: [{ blocks: [{
+      type: 'Heading', value: { level: 1, inlines: [{ text: 'Heading' }, boundary('after', 0)] }
+    }] }] },
+    { meta: { title: 'List' }, sections: [{ blocks: [{
+      type: 'List', value: { definition_id: '900w-ordered', items: [{ level: 1, blocks: [paragraph] }] }
+    }] }] }
+  ];
+  for (const document of documents) {
+    expect(documentProjectionWarnings(document)).toEqual([
+      'Unsupported tracked paragraph boundaries are preserved but read-only in the editor projection.'
+    ]);
+    expect(buildEditorSyncCommands(document, [])).toEqual([]);
+  }
 });
 
 it('projects paragraph splits and joins with comment anchors and note references in the moved block', () => {

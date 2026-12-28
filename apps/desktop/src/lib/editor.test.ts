@@ -8,6 +8,7 @@ import {
   adjustSelectedListLevelTransaction,
   clearEditorDirectFormattingTransaction,
   continueListOnEnterTransaction,
+  editorTopLevelInsertionIndex,
   editorDocPlainText,
   editorDocSpellText,
   editorStateSelectionFormatting,
@@ -23,6 +24,7 @@ import {
   moveToAdjacentTableCellTransaction,
   orderedListMarkerPlugin,
   pastePlainTextAsBlocksTransaction,
+  preservesInsertedParagraphBreaks,
   recordAdjacentDeletionTransaction,
   recordComposedTextTransaction,
   recordPastedTextTransaction,
@@ -283,8 +285,122 @@ describe('tracked typing and deletion', () => {
     expect(insertion.attrs.kind).toBe('insertion');
     expect(formatted.marks).toEqual([bold, insertion]);
     expect(rest.marks).toEqual([]);
-    expect(recordPastedTextTransaction(state, new Slice(Fragment.fromArray([paragraph, paragraph]), 1, 1))).toBeUndefined();
     expect(recordPastedTextTransaction(state, new Slice(Fragment.from(note), 0, 0))).toBeUndefined();
+  });
+
+  it('records a multiline replacement with paired breaks, a blank paragraph and the original tail', () => {
+    const bold = supportedSchema.mark('bold');
+    const heading = supportedSchema.node('heading', null, supportedSchema.text('Overview'));
+    const paragraph = supportedSchema.node('paragraph', { bookmarkId: 'original', align: 'center' }, [
+      supportedSchema.text('Status: OLD. Keep the checklist.'), note
+    ]);
+    const doc = supportedSchema.node('doc', null, [heading, paragraph]);
+    const start = heading.nodeSize + 1 + 'Status: '.length;
+    const state = stateAt(doc, start, start + 3);
+    const pasted = new Slice(Fragment.fromArray([
+      supportedSchema.node('paragraph', null, supportedSchema.text('Boxed', [bold, revision])),
+      supportedSchema.node('paragraph'),
+      supportedSchema.node('paragraph', null, supportedSchema.text('Ready'))
+    ]), 1, 1);
+    const result = recordPastedTextTransaction(state, pasted)!;
+    const [existingHeading, first, blank, last] = result.doc.content.content;
+    const firstBoundary = first.attrs.insertedBreakAfter;
+    const secondBoundary = blank.attrs.insertedBreakAfter;
+    expect(existingHeading).toBe(heading);
+    expect([first.textContent, blank.textContent, last.textContent])
+      .toEqual(['Status: OLDBoxed', '', 'Ready. Keep the checklist.1']);
+    expect(first.attrs.bookmarkId).toBe('original');
+    expect([blank.attrs.bookmarkId, last.attrs.bookmarkId]).toEqual([null, null]);
+    expect([first.attrs.align, blank.attrs.align, last.attrs.align]).toEqual(['center', 'center', 'center']);
+    expect(blank.attrs.insertedBreakBefore).toEqual({ ...firstBoundary, ordinal: 0 });
+    expect(last.attrs.insertedBreakBefore).toEqual({ ...firstBoundary, ordinal: 1 });
+    expect(secondBoundary).toEqual(last.attrs.insertedBreakBefore);
+    expect(first.firstChild?.text).toBe('Status: ');
+    expect(first.child(1).marks[0].attrs.kind).toBe('deletion');
+    expect(first.child(1).marks[0].attrs.id).not.toBe(firstBoundary.id);
+    expect(first.lastChild?.marks.map((mark) => mark.type.name)).toEqual(['bold', 'trackedChange']);
+    expect(first.lastChild?.marks[1]?.attrs.id).toBe(firstBoundary.id);
+    expect(firstBoundary.id).not.toBe(revision.attrs.id);
+    expect(last.firstChild?.marks[0].attrs.id).toBe(firstBoundary.id);
+    expect(last.lastChild).toBe(note);
+    expect(result.selection.$from.parent).toBe(last);
+    expect(result.selection.$from.parentOffset).toBe('Ready'.length);
+    expect(preservesInsertedParagraphBreaks(doc, result.doc)).toBe(true);
+    const exported = editorDocToWordCoreBlocks(result.doc.toJSON());
+    expect(exported[2]).toMatchObject({ type: 'Paragraph', value: { inlines: [
+      { text: '', tracked_change: { id: firstBoundary.id, kind: { paragraph_break: { ordinal: 0, side: 'before' } } } },
+      { text: '', tracked_change: { id: firstBoundary.id, kind: { paragraph_break: { ordinal: 1, side: 'after' } } } }
+    ] } });
+
+    let restored = result.doc;
+    for (let index = result.steps.length - 1; index >= 0; index -= 1) {
+      restored = result.steps[index].invert(result.docs[index]).apply(restored).doc!;
+    }
+    expect(restored.eq(doc)).toBe(true);
+  });
+
+  it('protects paired boundaries from unsupported edits and removes their identity from copies', () => {
+    const node = supportedSchema.node('paragraph', null, supportedSchema.text('line'));
+    const pasted = new Slice(Fragment.fromArray([node, node]), 1, 1);
+    const base = body(supportedSchema.text('Before and after'));
+    const pastedState = stateAt(base, 8).apply(recordPastedTextTransaction(stateAt(base, 8), pasted)!);
+    const { doc } = pastedState;
+    const before = doc.firstChild!;
+    const after = doc.lastChild!;
+    const afterStart = before.nodeSize + 1;
+
+    const gap = (pos: number) => editorTopLevelInsertionIndex(
+      { state: stateAt(doc, pos) } as Parameters<typeof editorTopLevelInsertionIndex>[0]
+    );
+    expect(gap(2)).toBeUndefined();
+    expect(gap(afterStart + 1)).toBe(2);
+    expect(recordPastedTextTransaction(pastedState, pasted)).toBeUndefined();
+    expect(splitEditorTextblockTransaction(pastedState)).toBeUndefined();
+    expect(joinAdjacentEditorTextblocksTransaction(stateAt(doc, afterStart), -1)).toBeUndefined();
+    expect(setEditorBlockTypeTransaction(pastedState, 'heading', { level: 2 })).toBeUndefined();
+    expect(setEditorParagraphFormatTransaction(pastedState, { align: 'center' })).toBeUndefined();
+    expect(toggleEditorListTransaction(pastedState, 'bullet_list')).toBeUndefined();
+    expect(insertPageBreakTransaction(pastedState)).toBeUndefined();
+    const orphaned = supportedSchema.node('doc', null, after);
+    const dropped = supportedSchema.node('doc', null, before.copy(before.content));
+    const newRight = after.type.create({ ...after.attrs, align: 'right' }, after.content);
+    const reformatted = supportedSchema.node('doc', null, [before, newRight]);
+    expect(preservesInsertedParagraphBreaks(doc, orphaned)).toBe(false);
+    expect(preservesInsertedParagraphBreaks(doc, dropped)).toBe(false);
+    expect(preservesInsertedParagraphBreaks(doc, reformatted)).toBe(false);
+    expect(preservesInsertedParagraphBreaks(doc, pastedState.tr.insertText('x').doc)).toBe(true);
+
+    const copied = stripPastedTrackedChanges(new Slice(doc.content, 1, 1));
+    expect(copied.content.firstChild?.attrs.insertedBreakAfter).toBeNull();
+    expect(copied.content.lastChild?.attrs.insertedBreakBefore).toBeNull();
+    expect(copied.content.firstChild?.lastChild?.marks).toEqual([]);
+  });
+
+  it('leaves headings, cross-paragraph selections and structured incoming slices unchanged', () => {
+    const paragraph = supportedSchema.node('paragraph', null, supportedSchema.text('Body'));
+    const heading = supportedSchema.node('heading', null, supportedSchema.text('Heading'));
+    const list = supportedSchema.node('bullet_list', null, supportedSchema.node('list_item', null, paragraph));
+    const multi = new Slice(Fragment.fromArray([paragraph, paragraph]), 1, 1);
+    const doc = supportedSchema.node('doc', null, [heading, paragraph]);
+    expect(recordPastedTextTransaction(stateAt(doc, 2), multi)).toBeUndefined();
+    expect(recordPastedTextTransaction(stateAt(doc, 2, heading.nodeSize + 2), multi)).toBeUndefined();
+    const state = stateAt(doc, heading.nodeSize + 2);
+    expect(recordPastedTextTransaction(state, new Slice(Fragment.from(list), 2, 2))).toBeUndefined();
+    expect(recordPastedTextTransaction(state, new Slice(Fragment.from(heading), 1, 1))).toBeUndefined();
+  });
+
+  it('refuses partial replacements and paste inside a pending deletion', () => {
+    const deletion = supportedSchema.mark('trackedChange', { ...revision.attrs, kind: 'deletion' });
+    const text = body(supportedSchema.text('Old', [deletion]), supportedSchema.text('e\u0301'), note);
+    const paragraph = supportedSchema.node('paragraph', null, supportedSchema.text('New'));
+    for (const lines of [[paragraph], [paragraph, paragraph]]) {
+      const slice = new Slice(Fragment.fromArray(lines), 1, 1);
+      expect(recordPastedTextTransaction(stateAt(text, 2), slice)).toBeUndefined();
+      expect(recordPastedTextTransaction(stateAt(text, 1, 6), slice)).toBeUndefined();
+      expect(recordPastedTextTransaction(stateAt(text, 5, 6), slice)).toBeUndefined();
+      expect(recordPastedTextTransaction(stateAt(text, 4, 7), slice)).toBeUndefined();
+      expect(recordPastedTextTransaction(stateAt(text, 4, 6), slice)).toBeDefined();
+    }
   });
 
   it('gives a pasted copy of revised text a new insertion identity', () => {

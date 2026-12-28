@@ -1,6 +1,7 @@
 <script lang="ts">
   import ToolbarIcon from './lib/ToolbarIcon.svelte';
   import ContentsDialog from './lib/ContentsDialog.svelte';
+  import PasteDialog from './lib/PasteDialog.svelte';
   import HistoryDialog, { type HistoryEntry } from './lib/HistoryDialog.svelte';
   import { contentsHeadings } from './lib/contentsEditing';
   import { mappedSelection } from './lib/editSelection';
@@ -108,6 +109,7 @@
     isDialogTab,
     shortcutLabel,
     shortcutLabels,
+    normalizeShortcutLabel,
     shortcutPlatformFromNavigator,
     tabIndexForKey,
     type GlobalShortcutCommand
@@ -336,6 +338,7 @@
   const maxNoteBodyChars = 4000;
 
   let contentsDialog: ContentsDialog;
+  let pasteDialog: PasteDialog;
   let historyDialog: HistoryDialog;
   let noteDialog: NoteDialog;
   let propertiesOpen = $state(false);
@@ -493,6 +496,7 @@
   );
   let canSaveUserTemplate = $derived(userTemplateName.trim().length > 0);
   const shortcutPlatform = shortcutPlatformFromNavigator();
+  const pasteShortcut = normalizeShortcutLabel({ primary: true, key: 'V' }, shortcutPlatform);
   let documentState = $state.raw<DocumentState | undefined>(undefined);
   let hasContents = $derived(Boolean(documentState && tableOfContentsBlockIndex(documentState) >= 0));
   let editorEditable = $derived(documentState ? canEditProjectedDocument(documentState) : false);
@@ -868,7 +872,12 @@
       },
       smartTyping: () => settings.smart_typing ?? defaultSmartTypingSettings(),
       onReviewLimit: (kind) => {
-        status = tr(kind === 'paste' ? 'reviewPasteLimit' : 'reviewDeleteLimit');
+        status = tr(({
+          paste: 'reviewPasteLimit',
+          drop: 'reviewDropLimit',
+          delete: 'reviewDeleteLimit',
+          boundary: 'reviewBoundaryLimit'
+        } as const)[kind]);
       },
       onSelectionChange: (selection) => {
         lastEditorSelection = selection;
@@ -1046,6 +1055,11 @@
       status = tr('editorReadOnly');
       return;
     }
+    const blockIndex = editorTopLevelInsertionIndex(view, lastEditorSelection);
+    if (blockIndex === undefined) {
+      status = tr('reviewBoundaryLimit');
+      return;
+    }
     const selected = await openDialog({
       multiple: false,
       filters: imageFileFilters
@@ -1058,7 +1072,6 @@
       status = tr('editorReadOnly');
       return;
     }
-    const blockIndex = editorTopLevelInsertionIndex(view, lastEditorSelection);
     try {
       const document = await invoke<DocumentState>('import_image', {
         path: selected,
@@ -1919,9 +1932,14 @@
     let command: DocumentCommand;
     let message: UiStringKey = 'contentsEdited';
     if (index < 0) {
+      const blockIndex = editorTopLevelInsertionIndex(view, lastEditorSelection);
+      if (blockIndex === undefined) {
+        status = tr('reviewBoundaryLimit');
+        return;
+      }
       command = {
         type: 'insert_or_update_table_of_contents',
-        section_index: 0, block_index: editorTopLevelInsertionIndex(view, lastEditorSelection) ?? 0
+        section_index: 0, block_index: blockIndex
       };
       if (!contentsHeadings(blocks).length) message = 'contentsEmpty';
     } else {
@@ -1944,6 +1962,19 @@
   function insertOrUpdateTableOfContents() {
     return manageContents(false);
   }
+
+  const pastePlainText = guardDocumentMutation(async () => {
+    if (!view || !editorEditable) return;
+    focusEditorAfterAction = true;
+    await waitForEditorSync();
+    await pasteDialog.request(trackChangesRecording, (text) => {
+      if (!view || !editorEditable) return false;
+      const before = view.state.doc;
+      view.pasteText(text);
+      return view.state.doc !== before;
+    });
+    await waitForEditorSync();
+  });
 
   const showHistory = guardDocumentMutation(async () => {
     if (!documentState || !editorEditable) return;
@@ -2367,8 +2398,8 @@
   }
 
   function trackedChangePreview(change: TrackedChangeSummary) {
-    const text = change.text.replace(/\s+/g, ' ').trim();
-    return text.length > 80 ? `${text.slice(0, 77)}...` : text || tr('emptyChangeText');
+    const text = Array.from(change.text.replace(/\r?\n/g, ' ¶ ').replace(/\s+/g, ' ').trim());
+    return text.length > 80 ? text.slice(0, 79).join('') + '…' : text.join('') || tr('emptyChangeText');
   }
 
   function jumpToHeading(entry: DocumentOutlineEntry) {
@@ -3108,10 +3139,25 @@
     return `${label} (${shortcutList(command)})`;
   }
 
+  // With WebView drag events enabled, keep files and links from navigating the shell.
+  function preventDropNavigation(event: DragEvent) {
+    const target = event.target;
+    const transfer = event.dataTransfer;
+    if (transfer?.files.length || transfer?.types.includes('Files')) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (transfer) transfer.dropEffect = 'none';
+    } else if (!(target instanceof Element && target.closest('.ProseMirror[contenteditable="true"], input, textarea'))) {
+      event.preventDefault();
+    }
+  }
+
   onMount(() => {
     let active = true;
     let unlistenExit: (() => void) | undefined;
     window.addEventListener('keydown', handleGlobalKeydown);
+    window.addEventListener('dragover', preventDropNavigation, true);
+    window.addEventListener('drop', preventDropNavigation, true);
     window.addEventListener('click', handleWindowClick);
     void listen<'close' | 'quit'>('document-exit-requested', ({ payload }) => {
       if (active && (payload === 'close' || payload === 'quit')) {
@@ -3138,6 +3184,8 @@
       unlistenExit?.();
       resolveDraftDecision?.('cancel');
       window.removeEventListener('keydown', handleGlobalKeydown);
+      window.removeEventListener('dragover', preventDropNavigation, true);
+      window.removeEventListener('drop', preventDropNavigation, true);
       window.removeEventListener('click', handleWindowClick);
       view?.destroy();
     };
@@ -3470,6 +3518,10 @@
               <span class="menu-glyph glyph-redo" aria-hidden="true"></span>
               <span class="menu-command-main"><span class="menu-command-label">{tr('redo')}</span></span>
               <span class="menu-shortcut">{shortcut('redo')}</span>
+            </button>
+            <button class="menu-command" disabled={!editorEditable} type="button" onclick={() => runFileMenuAction(pastePlainText)}>
+              <span class="menu-glyph"><ToolbarIcon name="paste" /></span>
+              <span class="menu-command-main"><span class="menu-command-label">{tr('pastePlainText')}</span></span>
             </button>
             <div class="menu-separator" role="separator"></div>
             <button class="menu-command" type="button" onclick={() => runFileMenuAction(() => openFindPanel('find'))}>
@@ -4132,6 +4184,7 @@
     <div class:hidden-ribbon={activeRibbonTab !== 'home'} class="tool-group history-tools" role="group" aria-label={tr('history')}>
       <button disabled={!editorEditable} title={shortcutTitle(tr('undo'), 'undo')} type="button" aria-label={tr('undo')} onclick={undoDocument}><ToolbarIcon name="undo" /></button>
       <button disabled={!editorEditable} title={shortcutTitle(tr('redo'), 'redo')} type="button" aria-label={tr('redo')} onclick={redoDocument}><ToolbarIcon name="redo" /></button>
+      <button disabled={!editorEditable} title={tr('pastePlainText')} type="button" aria-label={tr('pastePlainText')} onclick={pastePlainText}><ToolbarIcon name="paste" /></button>
     </div>
 
     <div class:hidden-ribbon={activeRibbonTab !== 'view'} class="tool-group view-mode-tools" role="group" aria-label={tr('viewMode')}>
@@ -7077,6 +7130,8 @@
 </main>
 
 <ContentsDialog bind:this={contentsDialog} locale={settings.ui_locale}
+  large={settings.large_toolbar} contrast={settings.high_contrast} />
+<PasteDialog bind:this={pasteDialog} locale={settings.ui_locale} shortcut={pasteShortcut}
   large={settings.large_toolbar} contrast={settings.high_contrast} />
 <HistoryDialog bind:this={historyDialog} locale={settings.ui_locale}
   large={settings.large_toolbar} contrast={settings.high_contrast} />

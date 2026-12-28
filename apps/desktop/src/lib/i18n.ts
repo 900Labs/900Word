@@ -1,7 +1,15 @@
 export type UiLocaleTag = 'en-US' | 'es-ES' | 'ar';
 
 export type UiStringKey =
+  | 'pastePlainText'
+  | 'pasteTitle'
+  | 'pasteLabel'
+  | 'pasteHint'
+  | 'pasteRecording'
   | 'reviewPasteLimit'
+  | 'reviewDropLimit'
+  | 'reviewBoundaryLimit'
+  | 'writerIndexHint'
   | 'reviewDeleteLimit'
   | 'editContents'
   | 'refreshContents'
@@ -551,7 +559,15 @@ export interface UiLocaleInfo {
 }
 
 const english: UiStrings = {
-  reviewPasteLimit: 'To replace a selection while recording, paste one paragraph of text at a time.',
+  pastePlainText: 'Paste as plain text…',
+  pasteTitle: 'Paste as plain text',
+  pasteLabel: 'Text to insert',
+  pasteHint: 'Press {shortcut} here to preview the text. To keep formatting, paste directly into the document.',
+  pasteRecording: 'Recording is on. Review paragraph breaks in 900Word before sharing.',
+  reviewPasteLimit: 'Paste text in one body paragraph. Avoid pending changes, tables and objects.',
+  reviewDropLimit: 'Cannot drop here. Drag plain, unchanged text into a body paragraph or use Paste as plain text.',
+  reviewBoundaryLimit: 'Accept or reject the pasted paragraphs before changing their structure.',
+  writerIndexHint: 'Update Index in LibreOffice Writer keeps your title but replaces custom entries with the document outline.',
   reviewDeleteLimit: 'While recording, select the words to remove and press Backspace or Delete.',
   editContents: 'Edit contents',
   refreshContents: 'Refresh contents',
@@ -1026,7 +1042,7 @@ const english: UiStrings = {
   subscript: 'Subscript',
   superscript: 'Superscript',
   telemetry: 'Telemetry',
-  trackChangesPrivacyWarning: 'Other apps may show deleted text. Accept or reject changes and check the contents before sharing.',
+  trackChangesPrivacyWarning: 'Other apps may lose revisions and show deleted text. Resolve changes and check the contents here before sharing.',
   trackChangesRecordingOff: 'Track changes recording off',
   trackChangesRecordingOn: 'Track changes recording on',
   trackChangesStatus: 'Track changes status',
@@ -1095,7 +1111,34 @@ const english: UiStrings = {
 };
 
 const spanish: Partial<UiStrings> = {
-  reviewPasteLimit: 'Para reemplazar una selección al grabar cambios, pega un párrafo de texto a la vez.',
+  pastePlainText: 'Pegar como texto sin formato…',
+  pasteTitle: 'Pegar como texto sin formato',
+  pasteLabel: 'Texto que se insertará',
+  pasteHint: 'Pulsa {shortcut} aquí para ver el texto. Para conservar el formato, pega directamente en el documento.',
+  pasteRecording: 'La grabación está activa. Revisa los saltos de párrafo en 900Word antes de compartir.',
+  reviewPasteLimit: 'Pega texto en un solo párrafo del cuerpo. Evita los cambios pendientes, las tablas y los objetos.',
+  reviewDropLimit: 'No se puede soltar aquí. Arrastra texto sin cambios a un párrafo o usa Pegar como texto sin formato.',
+  reviewBoundaryLimit: 'Acepta o rechaza los párrafos pegados antes de cambiar su estructura.',
+  writerIndexHint: 'Actualizar índice en LibreOffice Writer conserva el título y sustituye las entradas personalizadas por el esquema del documento.',
+  all: 'Todos',
+  accept: 'Aceptar',
+  reject: 'Rechazar',
+  acceptAll: 'Aceptar todo',
+  rejectAll: 'Rechazar todo',
+  insertion: 'Inserción',
+  deletion: 'Eliminación',
+  noTrackedChanges: 'No hay cambios registrados',
+  reviewChanges: 'Revisar cambios',
+  recordChanges: 'Grabar cambios',
+  trackedChanges: 'Control de cambios',
+  recording: 'Grabando',
+  notRecording: 'Sin grabar',
+  comments: 'Comentarios',
+  unresolvedComments: 'Pendientes',
+  footnotes: 'Notas al pie',
+  endnotes: 'Notas finales',
+  trackChangesRecordingOn: 'Grabación de cambios activada',
+  trackChangesRecordingOff: 'Grabación de cambios desactivada',
   reviewDeleteLimit: 'Al grabar cambios, selecciona las palabras y pulsa Retroceso o Suprimir.',
   editContents: 'Editar índice',
   refreshContents: 'Actualizar índice',
@@ -1126,7 +1169,7 @@ const spanish: Partial<UiStrings> = {
   historyBlank: 'Sin texto para mostrar',
   historySteps: 'Hace {n} ediciones',
   previousEdit: 'Edición anterior',
-  trackChangesPrivacyWarning: 'Otras aplicaciones pueden mostrar texto eliminado. Acepta o rechaza los cambios y revisa el índice antes de compartir.',
+  trackChangesPrivacyWarning: 'Otras aplicaciones pueden perder revisiones y mostrar texto eliminado. Resuelve los cambios y revisa el índice aquí antes de compartir.',
   subscript: 'Subíndice',
   superscript: 'Superíndice',
   tableOfContents: 'Índice',
@@ -1426,7 +1469,36 @@ const dictionaries: Record<UiLocaleTag, Partial<UiStrings>> = {
   'en-US': english,
   'es-ES': spanish,
   ar: {
-    reviewPasteLimit: 'لاستبدال التحديد أثناء تسجيل التغييرات، الصق فقرة نصية واحدة في كل مرة.',
+    pastePlainText: 'لصق كنص عادي…',
+    pasteTitle: 'لصق كنص عادي',
+    pasteLabel: 'النص المراد إدراجه',
+    pasteHint: 'اضغط على {shortcut} هنا لمعاينة النص. للاحتفاظ بالتنسيق، الصق مباشرة في المستند.',
+    pasteRecording: 'تسجيل التغييرات مفعّل. راجع فواصل الفقرات في 900Word قبل المشاركة.',
+    reviewPasteLimit: 'الصق النص في فقرة واحدة من المتن. تجنب التغييرات المعلّقة والجداول والعناصر.',
+    reviewDropLimit: 'لا يمكن الإفلات هنا. اسحب نصًا بلا تغييرات إلى فقرة من المتن أو استخدم اللصق كنص عادي.',
+    reviewBoundaryLimit: 'اقبل الفقرات الملصقة أو ارفضها قبل تغيير بنيتها.',
+    writerIndexHint: 'يحتفظ تحديث الفهرس في LibreOffice Writer بالعنوان ويستبدل البنود المخصصة بمخطط المستند.',
+    all: 'الكل',
+    accept: 'قبول',
+    reject: 'رفض',
+    acceptAll: 'قبول الكل',
+    rejectAll: 'رفض الكل',
+    insertion: 'إدراج',
+    deletion: 'حذف',
+    noTrackedChanges: 'لا توجد تغييرات متعقبة',
+    reviewChanges: 'مراجعة التغييرات',
+    recordChanges: 'تسجيل التغييرات',
+    trackedChanges: 'تعقّب التغييرات',
+    recording: 'التسجيل مفعّل',
+    notRecording: 'التسجيل متوقف',
+    previousChange: 'التغيير السابق',
+    nextChange: 'التغيير التالي',
+    comments: 'التعليقات',
+    unresolvedComments: 'غير محلولة',
+    footnotes: 'حواشٍ سفلية',
+    endnotes: 'حواشٍ ختامية',
+    trackChangesRecordingOn: 'تم تفعيل تسجيل التغييرات',
+    trackChangesRecordingOff: 'تم إيقاف تسجيل التغييرات',
     reviewDeleteLimit: 'أثناء التسجيل، حدّد الكلمات المراد حذفها ثم اضغط على مفتاح الحذف.',
     editContents: 'تحرير الفهرس',
     refreshContents: 'تحديث الفهرس',
@@ -1457,7 +1529,7 @@ const dictionaries: Record<UiLocaleTag, Partial<UiStrings>> = {
     historyBlank: 'لا يوجد نص للمعاينة',
     historySteps: 'قبل {n} تعديلات',
     previousEdit: 'التعديل السابق',
-    trackChangesPrivacyWarning: 'قد تعرض التطبيقات الأخرى النص المحذوف. اقبل التغييرات أو ارفضها وتحقق من الفهرس قبل المشاركة.',
+    trackChangesPrivacyWarning: 'قد تفقد التطبيقات الأخرى المراجعات وتعرض النص المحذوف. احسم التغييرات وراجع الفهرس هنا قبل المشاركة.',
     subscript: 'نص منخفض',
     superscript: 'نص مرتفع',
     tableOfContents: 'الفهرس',

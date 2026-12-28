@@ -8,11 +8,14 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use tauri::{webview::PageLoadEvent, Listener, Manager, State};
 use word_core::{
-    Block, Document, Inline, InlineMark, NoteKind, PageField, TrackedChange, TrackedChangeKind,
+    Block, Document, Heading, Inline, InlineMark, NoteKind, PageField, ParagraphBreakSide,
+    TrackedChange, TrackedChangeKind,
 };
 
 const EVERYDAY_DRAFT: &str = "everyday.odt";
 const CONTENTS_REVIEW_DRAFT: &str = "contents-review.odt";
+const TRACKED_TRANSFER_SOURCE: &str = "tracked-transfer-source.odt";
+const TRACKED_TRANSFER_DRAFT: &str = "tracked-transfer.odt";
 
 #[cfg(target_os = "macos")]
 mod native_dialogs;
@@ -64,6 +67,7 @@ fn save(pickers: State<'_, Pickers>) -> Option<PathBuf> {
         4 => "review.pdf",
         5 => EVERYDAY_DRAFT,
         6 => CONTENTS_REVIEW_DRAFT,
+        7 => TRACKED_TRANSFER_DRAFT,
         _ => return None,
     };
     Some(pickers.dir.join(path))
@@ -76,6 +80,8 @@ fn open(pickers: State<'_, Pickers>) -> PathBuf {
         3 => "review.odt",
         4 if pickers.dir.join(EVERYDAY_DRAFT).is_file() => EVERYDAY_DRAFT,
         5 => CONTENTS_REVIEW_DRAFT,
+        6 => TRACKED_TRANSFER_SOURCE,
+        7 => TRACKED_TRANSFER_DRAFT,
         _ => "draft.odt",
     };
     pickers.dir.join(file)
@@ -351,6 +357,11 @@ fn run_workflow(dir: &Path, workflow: Workflow) -> Result<(), Box<dyn std::error
         assert_eq!(result["sessionHistoryRestored"], true);
         verify_contents_review_draft(&fs::read(dir.join(CONTENTS_REVIEW_DRAFT))?)?;
         println!("Generated contents and review ODT decoded with its custom entry, heading target and pending deletion");
+        assert_eq!(result["pastePreviewApplied"], true);
+        assert_eq!(result["trackedPasteReviewed"], true);
+        assert_eq!(result["trackedDropRecorded"], true);
+        verify_tracked_transfer_draft(&fs::read(dir.join(TRACKED_TRANSFER_DRAFT))?)?;
+        println!("Generated paste ODT decoded with shared insertion IDs on the inserted text and paragraph boundaries");
     }
     Ok(())
 }
@@ -373,6 +384,25 @@ fn write_fixtures(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     deleted.tracked_change = Some(TrackedChange::new(TrackedChangeKind::Deletion));
     para.inlines.push(deleted);
     fs::write(dir.join("review.odt"), word_odf::write_odt_bytes(&review)?)?;
+    let mut transfer = Document::new_untitled();
+    let blocks = &mut transfer.sections[0].blocks;
+    let Block::Paragraph(para) = &mut blocks[0] else {
+        panic!("missing paragraph")
+    };
+    para.inlines
+        .push(Inline::text("Status: OLD. Keep the checklist."));
+    blocks.insert(
+        0,
+        Block::Heading(Heading {
+            bookmark_id: None,
+            level: 1,
+            inlines: vec![Inline::text("Transfer checklist")],
+        }),
+    );
+    fs::write(
+        dir.join(TRACKED_TRANSFER_SOURCE),
+        word_odf::write_odt_bytes(&transfer)?,
+    )?;
     Ok(())
 }
 
@@ -503,4 +533,94 @@ fn text_without_note_refs(inlines: &[Inline]) -> String {
         .filter(|inline| inline.note_reference.is_none())
         .map(|inline| inline.text.as_str())
         .collect()
+}
+
+fn verify_tracked_transfer_draft(bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    let doc = word_odf::read_odt_bytes(bytes)?;
+    let [Block::Heading(heading), Block::Paragraph(first), Block::Paragraph(middle), Block::Paragraph(last)] =
+        doc.sections[0].blocks.as_slice()
+    else {
+        return Err("expected a saved heading and three body paragraphs".into());
+    };
+    assert_eq!(heading.level, 1);
+    assert_eq!(
+        text_without_note_refs(&heading.inlines),
+        "Transfer checklist"
+    );
+    assert!(heading
+        .inlines
+        .iter()
+        .all(|inline| inline.tracked_change.is_none()));
+    assert_eq!(text_without_note_refs(&first.inlines), "Status: OLDBoxed");
+    assert_eq!(text_without_note_refs(&middle.inlines), "Counted");
+    assert_eq!(
+        text_without_note_refs(&last.inlines),
+        "Ready. Keep the checklist."
+    );
+    let deletion = first
+        .inlines
+        .iter()
+        .find_map(|inline| {
+            let change = inline.tracked_change.as_ref()?;
+            (change.kind == TrackedChangeKind::Deletion && inline.text == "OLD").then_some(change)
+        })
+        .ok_or("expected the selected text to remain as a pending deletion")?;
+
+    let [first_insertion, middle_insertion, last_insertion] =
+        [first, middle, last].map(|paragraph| {
+            paragraph.inlines.iter().find_map(|inline| {
+                let change = inline.tracked_change.as_ref()?;
+                (change.kind == TrackedChangeKind::Insertion && !inline.text.is_empty())
+                    .then_some((&inline.text, change))
+            })
+        });
+    let (
+        Some((first_text, change)),
+        Some((middle_text, middle_change)),
+        Some((last_text, last_change)),
+    ) = (first_insertion, middle_insertion, last_insertion)
+    else {
+        return Err("expected one inserted run in each saved paragraph".into());
+    };
+    assert_eq!(
+        [
+            first_text.as_str(),
+            middle_text.as_str(),
+            last_text.as_str()
+        ],
+        ["Boxed", "Counted", "Ready"]
+    );
+    assert_ne!(change.id, deletion.id);
+    assert_eq!(change, middle_change);
+    assert_eq!(change, last_change);
+    let mut previous_ordinal = None;
+    for (left, right) in [(first, middle), (middle, last)] {
+        let after = left.inlines.last().and_then(Inline::paragraph_break_change);
+        let before = right
+            .inlines
+            .first()
+            .and_then(Inline::paragraph_break_change);
+        let (Some(after), Some(before)) = (after, before) else {
+            return Err("expected both markers of a saved paragraph boundary".into());
+        };
+        let TrackedChangeKind::ParagraphBreak {
+            ordinal,
+            side: ParagraphBreakSide::After,
+        } = after.kind
+        else {
+            return Err("expected a saved paragraph-end marker".into());
+        };
+        assert_eq!(after.id, change.id);
+        assert_eq!(before.id, change.id);
+        assert_eq!(
+            before.kind,
+            TrackedChangeKind::ParagraphBreak {
+                ordinal,
+                side: ParagraphBreakSide::Before
+            }
+        );
+        assert_ne!(previous_ordinal, Some(ordinal));
+        previous_ordinal = Some(ordinal);
+    }
+    Ok(())
 }

@@ -7452,6 +7452,9 @@ fn render_inline_xml(
     modified_date: Date,
     output: &mut String,
 ) {
+    if inline.paragraph_break_change().is_some() {
+        return;
+    }
     if let Some(reference) = inline.note_reference.as_ref() {
         if let Some(numeric_id) = notes.numeric_id(reference) {
             render_note_reference_xml(inline, reference.kind, numeric_id, output);
@@ -7489,9 +7492,10 @@ fn render_tracked_change_xml(
     numeric_id: u32,
     output: &mut String,
 ) {
-    let element = match change.kind {
-        TrackedChangeKind::Insertion => "ins",
-        TrackedChangeKind::Deletion => "del",
+    let (element, text_element) = match change.kind {
+        TrackedChangeKind::Insertion => ("ins", "t"),
+        TrackedChangeKind::Deletion => ("del", "delText"),
+        TrackedChangeKind::ParagraphBreak { .. } => return,
     };
     output.push_str("<w:");
     output.push_str(element);
@@ -7502,15 +7506,7 @@ fn render_tracked_change_xml(
     output.push_str("\" w:date=\"");
     output.push_str(&format!("{:.0}", change.created_at));
     output.push_str("\">");
-    render_run_xml_with_text_element(
-        inline,
-        match change.kind {
-            TrackedChangeKind::Insertion => "t",
-            TrackedChangeKind::Deletion => "delText",
-        },
-        None,
-        output,
-    );
+    render_run_xml_with_text_element(inline, text_element, None, output);
     output.push_str("</w:");
     output.push_str(element);
     output.push('>');
@@ -8117,7 +8113,8 @@ fn collect_docx_revision_exports_from_inlines(inlines: &[Inline], ids: &mut BTre
 
 fn exportable_docx_revision_change(inline: &Inline) -> Option<&TrackedChange> {
     let change = inline.tracked_change.as_ref()?;
-    if inline.text.is_empty()
+    if matches!(change.kind, TrackedChangeKind::ParagraphBreak { .. })
+        || inline.text.is_empty()
         || inline.field.is_some()
         || inline.note_reference.is_some()
         || validate_tracked_change_id(&change.id).is_err()
@@ -10722,6 +10719,53 @@ mod tests {
                 .as_ref()
                 .map(|change| change.kind),
             Some(TrackedChangeKind::Deletion)
+        );
+    }
+
+    #[test]
+    fn exports_recorded_paragraph_boundaries_as_visible_paragraphs_without_fake_runs() {
+        use word_core::ParagraphBreakSide;
+
+        let insertion = TrackedChange::new(TrackedChangeKind::Insertion);
+        let left = Paragraph {
+            bookmark_id: None,
+            style: "body".into(),
+            format: ParagraphFormat::default(),
+            inlines: vec![
+                Inline {
+                    tracked_change: Some(insertion.clone()),
+                    ..Inline::text("Inserted text")
+                },
+                Inline::tracked_paragraph_break(insertion.clone(), 0, ParagraphBreakSide::After),
+            ],
+        };
+        let right = Paragraph {
+            inlines: vec![
+                Inline::tracked_paragraph_break(insertion, 0, ParagraphBreakSide::Before),
+                Inline::text("Original suffix"),
+            ],
+            ..left.clone()
+        };
+        let mut document = Document::new_untitled();
+        document.sections[0].blocks = vec![Block::Paragraph(left), Block::Paragraph(right)];
+        let bytes = write_docx_bytes(&document).unwrap();
+        let document_xml = read_zip_text_part(&bytes, DOCUMENT_XML);
+        assert_eq!(document_xml.matches("<w:ins ").count(), 1);
+        assert_eq!(document_xml.matches("<w:r>").count(), 2);
+        let reopened = read_docx_bytes(&bytes).unwrap();
+        let [Block::Paragraph(first), Block::Paragraph(second)] =
+            reopened.sections[0].blocks.as_slice()
+        else {
+            panic!("expected both visible paragraphs");
+        };
+        assert_eq!(first.inlines.len(), 1);
+        assert_eq!(second.inlines, [Inline::text("Original suffix")]);
+        assert_eq!(
+            first.inlines[0]
+                .tracked_change
+                .as_ref()
+                .map(|change| change.kind),
+            Some(TrackedChangeKind::Insertion)
         );
     }
 

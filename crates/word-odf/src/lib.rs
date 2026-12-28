@@ -742,6 +742,9 @@ fn render_content_xml(
     document: &Document,
     image_dimensions: &ImagePixelDimensions<'_>,
 ) -> Result<String, OdtError> {
+    document
+        .validate_tracked_paragraph_boundaries()
+        .map_err(|_| OdtError::UnsupportedTrackedChange)?;
     match render_content_xml_with_revisions(document, image_dimensions, true) {
         Err(OdtError::UnsupportedTrackedChange) => {
             render_content_xml_with_revisions(document, image_dimensions, false)
@@ -990,6 +993,8 @@ fn render_block(
 ) -> Result<(), OdtError> {
     match block {
         Block::Paragraph(paragraph) => {
+            let (boundary_attrs, inlines) =
+                revisions::render_boundaries(&paragraph.inlines, revisions.standard)?;
             let style_name = if paragraph.format.is_default() {
                 match paragraph.style.as_str() {
                     PAGE_BREAK_PARAGRAPH_STYLE | BLANK_START_STYLE => "body".to_string(),
@@ -999,12 +1004,12 @@ fn render_block(
                 paragraph_style_name(paragraph.style.as_str(), &paragraph.format)
             };
             output.push_str(&format!(
-                "<text:p text:style-name=\"{}\">",
+                "<text:p text:style-name=\"{}\"{boundary_attrs}>",
                 escape_xml(&style_name),
             ));
             render_bookmark(paragraph.bookmark_id.as_deref(), output);
             render_inlines(
-                &paragraph.inlines,
+                inlines,
                 Some(document),
                 document.meta.modified_date(),
                 Some(revisions),
@@ -1403,6 +1408,11 @@ fn render_inlines(
     let mut remaining = inlines;
     while let Some(inline) = remaining.first() {
         let change = inline.tracked_change.as_ref();
+        if change
+            .is_some_and(|change| matches!(change.kind, TrackedChangeKind::ParagraphBreak { .. }))
+        {
+            return Err(OdtError::UnsupportedTrackedChange);
+        }
         let mut group = &remaining[..1];
         let mut insertion = None;
         if let (Some(writer), Some(change)) = (
@@ -1582,6 +1592,7 @@ fn tracked_change_kind_name(kind: TrackedChangeKind) -> &'static str {
     match kind {
         TrackedChangeKind::Insertion => "insertion",
         TrackedChangeKind::Deletion => "deletion",
+        TrackedChangeKind::ParagraphBreak { .. } => "paragraph-break",
     }
 }
 
@@ -2509,6 +2520,7 @@ fn parse_content_xml(
             }
             Event::Start(start) => {
                 let resolver = reader.resolver();
+                state.direct_body_child = xml_depth == 3 && body_scope == 3;
                 if xml_depth == body_scope && body_scope < 3 {
                     let (namespace, name) = resolver.resolve_element(start.name());
                     let expected: [&[u8]; 3] = [b"document-content", b"body", b"text"];
@@ -2522,6 +2534,7 @@ fn parse_content_xml(
                 state.start(&start, reader.buffer_position(), resolver)?
             }
             Event::Empty(start) => {
+                state.direct_body_child = xml_depth == 3 && body_scope == 3;
                 state.empty(&start, reader.buffer_position(), reader.resolver())?
             }
             Event::End(end) => {
@@ -2562,7 +2575,7 @@ fn parse_content_xml(
         }
     }
 
-    Ok(state.into_document())
+    state.into_document(content)
 }
 
 #[derive(Debug, Default)]
@@ -3300,6 +3313,7 @@ struct ParseState<'a> {
     in_native_toc_body: bool,
     contexts: Vec<ParseContext>,
     active_text: Option<ActiveText>,
+    direct_body_child: bool,
     active_frame: Option<ImageFrame>,
     image_styles: ImageStyles,
     active_style_name: Option<String>,
@@ -3351,6 +3365,7 @@ impl<'a> ParseState<'a> {
             in_native_toc_body: false,
             contexts: Vec::new(),
             active_text: None,
+            direct_body_child: false,
             active_frame: None,
             image_styles: style_indexes.image_styles,
             active_style_name: None,
@@ -3574,7 +3589,7 @@ impl<'a> ParseState<'a> {
                     active.text.push('\n');
                 }
             }
-            b"bookmark" | b"bookmark-start" => self.read_inline_bookmark_id(start)?,
+            b"bookmark" | b"bookmark-start" => self.read_inline_bookmark_id(start, resolver)?,
             b"bookmark-end" => {}
             b"p" if self.active_text.is_none() => {
                 self.start_paragraph(start, resolver)?;
@@ -3628,6 +3643,15 @@ impl<'a> ParseState<'a> {
             b"graphic-properties"
                 if self.active_text.is_none()
                     && image_styles::neutral_graphic_properties(start, resolver)? => {}
+            b"tab-stops"
+                if toc::neutral_writer_index_tabs(
+                    start,
+                    resolver,
+                    self.active_style_name
+                        .as_ref()
+                        .and_then(|style| self.page_break_styles.get(style))
+                        .and_then(|style| style.parent.as_deref()),
+                )? => {}
             b"table-column-properties" => {}
             b"table-properties"
                 if self.active_table_style
@@ -4027,6 +4051,17 @@ impl<'a> ParseState<'a> {
         }
         let style_name = attr_value(start, b"style-name")?;
         let page_breaks = self.text_page_breaks(style_name.as_deref());
+        let (boundaries, unsupported) = revisions::ParagraphBoundaries::read(
+            start,
+            resolver,
+            self.direct_body_child
+                && !self.in_native_toc_body
+                && resolver.resolve_element(start.name()).0
+                    == ResolveResult::Bound(IMAGE_TEXT_NAMESPACE),
+        )?;
+        if unsupported {
+            self.warn_unsupported_revision();
+        }
         if !self.in_native_toc_body
             && attr_value_exact(start, b"word900:block-type")?.as_deref()
                 == Some("table-of-contents")
@@ -4039,6 +4074,9 @@ impl<'a> ParseState<'a> {
                 .and_then(parse_toc_entries_metadata)
             {
                 Some(entries) => {
+                    if !boundaries.is_empty() {
+                        self.warn_unsupported_revision();
+                    }
                     let mut active = ActiveText::table_of_contents(title, entries);
                     active.page_breaks = page_breaks;
                     self.set_active_text(active);
@@ -4058,6 +4096,7 @@ impl<'a> ParseState<'a> {
             &style
         };
         let mut active = ActiveText::paragraph(StyleId::from(display_style), format, bookmark_id);
+        active.revision_boundaries = boundaries;
         active.visible_image_caption = is_image_paragraph_style(&style)
             && attr_value_exact(start, b"word900:visible-caption")?.as_deref() == Some("true");
         if resolver.resolve_element(start.name()).0 == ResolveResult::Bound(IMAGE_TEXT_NAMESPACE) {
@@ -4112,8 +4151,21 @@ impl<'a> ParseState<'a> {
         Ok(sanitized)
     }
 
-    fn read_inline_bookmark_id(&mut self, start: &BytesStart<'_>) -> Result<(), OdtError> {
+    fn read_inline_bookmark_id(
+        &mut self,
+        start: &BytesStart<'_>,
+        resolver: &quick_xml::name::NamespaceResolver,
+    ) -> Result<(), OdtError> {
         let name = attr_value(start, b"name")?;
+        if self
+            .active_text
+            .as_ref()
+            .is_some_and(|active| matches!(active.kind, ActiveTextKind::Heading { .. }))
+            && toc::is_writer_heading_marker(start, resolver)?
+        {
+            // Writer supplies a separate range for its generated index hyperlinks.
+            return Ok(());
+        }
         let sanitized = name.as_deref().and_then(sanitize_bookmark_id);
         if name.is_some() && sanitized.is_none() {
             self.warn(
@@ -4235,7 +4287,14 @@ impl<'a> ParseState<'a> {
     fn start_link(&mut self, start: &BytesStart<'_>) -> Result<(), OdtError> {
         let href = attr_value(start, b"href")?;
         let sanitized = href.as_deref().and_then(sanitize_text_href);
-        if href.is_some() && sanitized.is_none() {
+        if href.is_some()
+            && sanitized.is_none()
+            && !(self.in_native_toc_body
+                && href
+                    .as_deref()
+                    .and_then(|value| value.strip_prefix('#'))
+                    .is_some_and(toc::writer_heading_alias))
+        {
             self.warn(
                 "odt_unsafe_link",
                 "Unsafe text link was stripped during import",
@@ -4966,6 +5025,9 @@ impl<'a> ParseState<'a> {
                     }
                 }
                 if !embedded.is_empty() {
+                    if !active.revision_boundaries.is_empty() {
+                        self.warn_unsupported_revision();
+                    }
                     // The model stores images as blocks. Split mixed paragraphs at
                     // the image so prose remains on the original side of it.
                     let mut inlines = active.inlines.into_iter();
@@ -4995,6 +5057,7 @@ impl<'a> ParseState<'a> {
                     return;
                 }
                 if bookmark_id.is_none()
+                    && active.revision_boundaries.is_empty()
                     && is_image_paragraph_style(style.as_str())
                     && active.inlines.iter().all(|inline| {
                         inline.text.trim().is_empty()
@@ -5006,6 +5069,7 @@ impl<'a> ParseState<'a> {
                 {
                     return;
                 }
+                active.revision_boundaries.append_to(&mut active.inlines);
                 Block::Paragraph(Paragraph {
                     bookmark_id,
                     style,
@@ -5367,13 +5431,16 @@ impl<'a> ParseState<'a> {
         );
     }
 
-    fn into_document(mut self) -> Document {
+    fn into_document(mut self, content: &str) -> Result<Document, OdtError> {
         if let Some(candidate) = self.native_toc.take() {
-            if !candidate.promote(&mut self.blocks) {
+            if !candidate.promote(&mut self.blocks, content)? {
                 self.warn_unsupported_native_toc();
             }
         }
         if !self.revisions.markers.is_empty() {
+            self.warn_unsupported_revision();
+        }
+        if revisions::drop_unpaired_boundaries(&mut self.blocks) {
             self.warn_unsupported_revision();
         }
         if matches!(self.blocks.as_slice(), [Block::Paragraph(first), Block::PageBreak, ..]
@@ -5390,10 +5457,14 @@ impl<'a> ParseState<'a> {
         }
         let mut document = Document::new_untitled();
         document.sections = vec![Section {
-            blocks: self.blocks,
-            page: self.page,
+            blocks: std::mem::take(&mut self.blocks),
+            page: std::mem::take(&mut self.page),
             ..Section::default()
         }];
+        if document.validate_tracked_paragraph_boundaries().is_err() {
+            revisions::discard_native_boundaries(&mut document.sections[0].blocks);
+            self.warn_unsupported_revision();
+        }
         document.styles = self.styles;
         document.assets = self.assets;
         document.comments = self.comments;
@@ -5402,7 +5473,7 @@ impl<'a> ParseState<'a> {
         document.track_changes = self.track_changes;
         document.warnings = self.warnings;
         prune_unanchored_imported_comments(&mut document);
-        document
+        Ok(document)
     }
 }
 
@@ -5869,6 +5940,7 @@ struct ActiveText {
     comment_stack: Vec<String>,
     tracked_change_stack: Vec<Option<TrackedChange>>,
     standard_tracked_change: Option<TrackedChange>,
+    revision_boundaries: revisions::ParagraphBoundaries,
     embedded_blocks: Vec<EmbeddedImage>,
     visible_image_caption: bool,
     named_image_caption: bool,
@@ -5892,6 +5964,7 @@ impl ActiveText {
             comment_stack: Vec::new(),
             tracked_change_stack: Vec::new(),
             standard_tracked_change: None,
+            revision_boundaries: revisions::ParagraphBoundaries::default(),
             embedded_blocks: Vec::new(),
             visible_image_caption: false,
             named_image_caption: false,
@@ -5912,6 +5985,7 @@ impl ActiveText {
             comment_stack: Vec::new(),
             tracked_change_stack: Vec::new(),
             standard_tracked_change: None,
+            revision_boundaries: revisions::ParagraphBoundaries::default(),
             embedded_blocks: Vec::new(),
             visible_image_caption: false,
             named_image_caption: false,
@@ -5932,6 +6006,7 @@ impl ActiveText {
             comment_stack: Vec::new(),
             tracked_change_stack: Vec::new(),
             standard_tracked_change: None,
+            revision_boundaries: revisions::ParagraphBoundaries::default(),
             embedded_blocks: Vec::new(),
             visible_image_caption: false,
             named_image_caption: false,
@@ -9696,6 +9771,239 @@ mod tests {
     }
 
     #[test]
+    fn recorded_paragraph_paste_boundaries_and_group_survive_native_odt() {
+        use word_core::{DocumentCommand, ParagraphBreakSide};
+
+        let insertion = TrackedChange {
+            id: "chg-paragraph-paste".to_owned(),
+            kind: TrackedChangeKind::Insertion,
+            author: "Test \"reviser\" & editor".to_owned(),
+            created_at: "2026-03-09T12:15:00Z".parse().unwrap(),
+        };
+        let deletion = TrackedChange {
+            id: "chg-paragraph-replaced".to_owned(),
+            kind: TrackedChangeKind::Deletion,
+            ..insertion.clone()
+        };
+        let inserted = |text| Inline {
+            tracked_change: Some(insertion.clone()),
+            ..Inline::text(text)
+        };
+        let first = Inline {
+            marks: vec![InlineMark::Bold],
+            ..inserted("first")
+        };
+        let split =
+            |ordinal, side| Inline::tracked_paragraph_break(insertion.clone(), ordinal, side);
+        let paragraph = |inlines| {
+            Block::Paragraph(Paragraph {
+                bookmark_id: None,
+                style: "body".into(),
+                format: Default::default(),
+                inlines,
+            })
+        };
+        let original = vec![
+            paragraph(vec![Inline::text("Before the original text after.")]),
+            paragraph(vec![Inline::text("Untouched paragraph.")]),
+        ];
+        let mut document = Document::new_untitled();
+        document.track_changes.recording = true;
+        document.sections[0].blocks = vec![
+            paragraph(vec![
+                Inline::text("Before "),
+                Inline {
+                    tracked_change: Some(deletion),
+                    ..Inline::text("the original text")
+                },
+                first.clone(),
+                split(1, ParagraphBreakSide::After),
+            ]),
+            paragraph(vec![
+                split(1, ParagraphBreakSide::Before),
+                split(2, ParagraphBreakSide::After),
+            ]),
+            paragraph(vec![
+                split(2, ParagraphBreakSide::Before),
+                inserted("second"),
+                Inline::text(" after."),
+            ]),
+            original[1].clone(),
+        ];
+        let bytes = write_odt_bytes(&document).unwrap();
+        let xml = content_xml_from_package(&bytes);
+        assert_eq!(xml.matches("word900:paragraph-break-before=").count(), 2);
+        assert_eq!(xml.matches("word900:paragraph-break-after=").count(), 2);
+        assert!(!xml.contains("<text:tracked-changes"));
+        assert!(!xml.contains(r#"word900:change-kind="paragraph-break""#));
+
+        let reopened = read_odt_bytes(&bytes).unwrap();
+        assert!(reopened.track_changes.recording);
+        assert_eq!(reopened.sections[0].blocks, document.sections[0].blocks);
+        assert!(reopened.warnings.is_empty(), "{:?}", reopened.warnings);
+        let mut rejected = reopened.clone();
+        rejected
+            .apply_command(DocumentCommand::RejectAllTrackedChanges)
+            .unwrap();
+        let reopened_rejected = read_odt_bytes(&write_odt_bytes(&rejected).unwrap()).unwrap();
+        assert_eq!(reopened_rejected.sections[0].blocks, original);
+        let mut accepted = reopened;
+        accepted
+            .apply_command(DocumentCommand::AcceptAllTrackedChanges)
+            .unwrap();
+        let reopened_accepted = read_odt_bytes(&write_odt_bytes(&accepted).unwrap()).unwrap();
+        assert_eq!(
+            reopened_accepted.sections[0].blocks,
+            [
+                paragraph(vec![
+                    Inline::text("Before "),
+                    Inline {
+                        tracked_change: None,
+                        ..first
+                    }
+                ]),
+                paragraph(Vec::new()),
+                paragraph(vec![Inline::text("second after.")]),
+                original[1].clone(),
+            ]
+        );
+    }
+
+    #[test]
+    fn odt_keeps_paired_breaks_after_a_later_paragraph_format_or_bookmark_edit() {
+        use word_core::{DocumentCommand, ParagraphBreakSide};
+
+        let mut document = Document::new_untitled();
+        let change = TrackedChange {
+            id: "chg-formatted".to_owned(),
+            kind: TrackedChangeKind::Insertion,
+            author: "Test Editor".to_owned(),
+            created_at: "2026-03-09T12:15:00Z".parse().unwrap(),
+        };
+        document.sections[0].blocks = vec![
+            Block::Paragraph(Paragraph {
+                bookmark_id: None,
+                style: "body".into(),
+                format: Default::default(),
+                inlines: vec![
+                    Inline::text("Left"),
+                    Inline::tracked_paragraph_break(change.clone(), 0, ParagraphBreakSide::After),
+                ],
+            }),
+            Block::Paragraph(Paragraph {
+                bookmark_id: Some("new-bookmark".to_owned()),
+                style: "body".into(),
+                format: ParagraphFormat {
+                    alignment: Some(ParagraphAlignment::Center),
+                    ..Default::default()
+                },
+                inlines: vec![
+                    Inline::tracked_paragraph_break(change.clone(), 0, ParagraphBreakSide::Before),
+                    Inline::text("Right"),
+                ],
+            }),
+        ];
+        let saved = write_odt_bytes(&document).unwrap();
+        let mut reopened = read_odt_bytes(&saved).unwrap();
+        assert_eq!(reopened.sections[0].blocks, document.sections[0].blocks);
+        assert!(reopened.warnings.is_empty(), "{:?}", reopened.warnings);
+        assert!(reopened
+            .apply_command(DocumentCommand::RejectTrackedChange {
+                id: change.id.clone()
+            })
+            .is_err());
+        assert_eq!(reopened.sections[0].blocks, document.sections[0].blocks);
+        reopened
+            .apply_command(DocumentCommand::AcceptTrackedChange { id: change.id })
+            .unwrap();
+        let Block::Paragraph(right) = &reopened.sections[0].blocks[1] else {
+            panic!("expected the right paragraph")
+        };
+        assert_eq!(right.bookmark_id.as_deref(), Some("new-bookmark"));
+        assert_eq!(right.format.alignment, Some(ParagraphAlignment::Center));
+        assert_eq!(right.inlines, [Inline::text("Right")]);
+    }
+
+    #[test]
+    fn malformed_native_paragraph_boundary_metadata_does_not_join_visible_text() {
+        use word_core::{DocumentCommand, ParagraphBreakSide};
+
+        let make_attr = |side, author| {
+            let change = TrackedChange {
+                id: "chg-copy".to_owned(),
+                kind: TrackedChangeKind::ParagraphBreak { ordinal: 1, side },
+                author,
+                created_at: "2026-03-09T12:15:00Z".parse().unwrap(),
+            };
+            escape_xml_attribute(&serde_json::to_string(&change).unwrap())
+        };
+        let before = make_attr(ParagraphBreakSide::Before, "Test Editor".to_owned());
+        let after = make_attr(ParagraphBreakSide::After, "Test Editor".to_owned());
+        let mismatched = make_attr(ParagraphBreakSide::Before, "Private metadata".to_owned());
+        let cases = [
+            format!(r#"<text:p word900:paragraph-break-after="{after}">Left</text:p><text:p>Right</text:p>"#),
+            format!(r#"<text:p word900:paragraph-break-after="{after}">Left</text:p><text:p word900:paragraph-break-before="{mismatched}">Right</text:p>"#),
+            format!(r#"<text:p word900:paragraph-break-after="{before}">Left</text:p><text:p word900:paragraph-break-before="{before}">Right</text:p>"#),
+            format!(r#"<text:p word900:paragraph-break-after="{after}">Left</text:p><text:section><text:p word900:paragraph-break-before="{before}">Right</text:p></text:section>"#),
+            format!(r#"<text:p word900:paragraph-break-after="{after}">Left</text:p><text:p word900:paragraph-break-before="{before}">Right</text:p>"#).repeat(2),
+        ];
+        for body in cases {
+            let mut parsed = read_odt_bytes(&test_package_with_text_body(&body)).unwrap();
+            assert!(parsed
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "odt_unsupported_tracked_change"));
+            for block in &parsed.sections[0].blocks {
+                let Block::Paragraph(paragraph) = block else {
+                    panic!("expected visible paragraphs")
+                };
+                assert!(paragraph
+                    .inlines
+                    .iter()
+                    .all(|inline| inline.tracked_change.is_none()));
+            }
+            let visible = parsed.sections[0].blocks.clone();
+            parsed
+                .apply_command(DocumentCommand::RejectAllTrackedChanges)
+                .unwrap();
+            assert_eq!(parsed.sections[0].blocks, visible);
+            assert!(
+                !content_xml_from_package(&write_odt_bytes(&parsed).unwrap())
+                    .contains("Private metadata")
+            );
+        }
+    }
+
+    #[test]
+    fn foreign_cross_paragraph_revision_keeps_visible_paragraphs_and_warns() {
+        let body = concat!(
+            r#"<text:tracked-changes text:track-changes="false"><text:changed-region text:id="ct1"><text:insertion>"#,
+            r#"<office:change-info xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:creator>Test Writer</dc:creator><dc:date>2026-03-09T12:15:00</dc:date></office:change-info>"#,
+            r#"</text:insertion></text:changed-region></text:tracked-changes>"#,
+            r#"<text:p>Before <text:change-start text:change-id="ct1"/>first</text:p>"#,
+            r#"<text:p/><text:p>second<text:change-end text:change-id="ct1"/> after.</text:p>"#,
+        );
+        let parsed = read_odt_bytes(&test_package_with_text_body(body)).unwrap();
+        assert_eq!(
+            parsed.sections[0].blocks,
+            [
+                paragraph_block("Before first"),
+                Block::Paragraph(Paragraph {
+                    style: "body".into(),
+                    bookmark_id: None,
+                    format: Default::default(),
+                    inlines: Vec::new(),
+                }),
+                paragraph_block("second after."),
+            ],
+        );
+        assert!(parsed
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "odt_unsupported_tracked_change"));
+    }
+
+    #[test]
     fn non_word900_tracked_change_attributes_are_ignored() {
         let content = r#"<?xml version="1.0" encoding="UTF-8"?>
             <office:document-content
@@ -10062,6 +10370,131 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.code == "odt_unsupported_table_of_contents"));
+    }
+
+    #[test]
+    fn writer_updated_index_resolves_explicit_heading_ranges_and_inherited_row_styles() {
+        let headings = [
+            ("bm-intro", "Introduction", 1, "__RefHeading___Toc10_22"),
+            ("bm-detail", "Renamed detail", 2, "__RefHeading___Toc12_22"),
+        ];
+        let mut document = Document::new_untitled();
+        let entries = headings
+            .iter()
+            .map(|&(id, text, level, _)| TableOfContentsEntry {
+                level,
+                text: text.to_owned(),
+                target_bookmark_id: id.to_owned(),
+            })
+            .collect();
+        let expected = Block::TableOfContents(TableOfContents {
+            title: "Curated reading".to_owned(),
+            entries,
+        });
+        let mut blocks = vec![expected.clone()];
+        blocks.extend(headings.iter().map(|&(id, text, level, _)| {
+            Block::Heading(Heading {
+                bookmark_id: Some(id.to_owned()),
+                level,
+                inlines: vec![Inline::text(text)],
+            })
+        }));
+        document.sections[0].blocks = blocks;
+
+        let xml = content_xml_from_package(&write_odt_bytes(&document).unwrap());
+        let mut refreshed = xml.replace("Word900Contents", "Word900ManualContents");
+        let mut styles = String::new();
+        for (index, (id, label, level, alias)) in headings.into_iter().enumerate() {
+            let style = format!("P{level}");
+            let parent = format!("Word900TOCLevel{level}");
+            styles.push_str(&format!(
+                r#"<style:style style:name="{style}" style:family="paragraph" style:parent-style-name="{parent}"><style:paragraph-properties><style:tab-stops/></style:paragraph-properties></style:style>"#
+            ));
+            refreshed = refreshed
+                .replace(
+                    &format!(r#"<text:p text:style-name="{parent}">"#),
+                    &format!(r#"<text:p text:style-name="{style}">"#),
+                )
+                .replace(
+                    &format!(r##"xlink:href="#{id}""##),
+                    &format!(r##"xlink:href="#{alias}""##),
+                );
+            let point = format!(r#"<text:bookmark text:name="{id}"/>"#);
+            let start = format!(r#"<text:bookmark-start text:name="{alias}"/>"#);
+            let end = format!(r#"<text:bookmark-end text:name="{alias}"/>"#);
+            let prefix = if index == 0 {
+                format!("{point}{start}")
+            } else {
+                format!("{start}{point}")
+            };
+            refreshed = refreshed.replace(
+                &format!("{point}{label}</text:h>"),
+                &format!("{prefix}{label}{end}</text:h>"),
+            );
+        }
+        refreshed = refreshed.replace(
+            "<office:automatic-styles>",
+            &format!("<office:automatic-styles>{styles}"),
+        );
+
+        let read = |xml: &str| read_odt_bytes(&test_package_with_content(xml)).unwrap();
+        let parsed = read(&refreshed);
+        assert_eq!(parsed.sections[0].blocks[0], expected);
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        let reopened = read_odt_bytes(&write_odt_bytes(&parsed).unwrap()).unwrap();
+        assert_eq!(reopened.sections[0].blocks, parsed.sections[0].blocks);
+        assert!(reopened.warnings.is_empty());
+
+        for unsupported in [
+            refreshed.replace(
+                r#"<text:bookmark-end text:name="__RefHeading___Toc12_22"/>"#,
+                "",
+            ),
+            refreshed.replace(
+                r#"<text:bookmark-start text:name="__RefHeading___Toc10_22"/>"#,
+                r#"<text:bookmark-start text:name="__RefHeading___Toc10_22"/><text:bookmark-start text:name="__RefHeading___Toc10_22"/>"#,
+            ),
+            refreshed.replace(
+                r#"<text:bookmark-start text:name="__RefHeading___Toc12_22"/><text:bookmark text:name="bm-detail"/>"#,
+                r#"<text:bookmark text:name="bm-detail"/>Outside the range <text:bookmark-start text:name="__RefHeading___Toc12_22"/>"#,
+            ),
+            refreshed.replace(
+                "<style:tab-stops/>",
+                r#"<style:tab-stops><style:tab-stop style:position="1cm"/></style:tab-stops>"#,
+            ),
+            refreshed.replace(
+                r##"<text:a xlink:type="simple" xlink:href="#__RefHeading___Toc12_22">Renamed detail"##,
+                r##"Renamed <text:a xlink:type="simple" xlink:href="#__RefHeading___Toc12_22">detail"##,
+            ),
+        ] {
+            let parsed = read(&unsupported);
+            assert!(matches!(&parsed.sections[0].blocks[0], Block::Paragraph(_)));
+            assert!(parsed
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "odt_unsupported_table_of_contents"));
+        }
+
+        let stale = refreshed.replace(">Renamed detail</text:a>", ">Old detail</text:a>");
+        let parsed = read(&stale);
+        let Block::Paragraph(row) = &parsed.sections[0].blocks[2] else {
+            panic!("stale index should retain its visible cached row");
+        };
+        assert_eq!(row.inlines[0].text, "Old detail");
+        assert_eq!(row.inlines[0].link.as_deref(), Some("#bm-detail"));
+
+        let incomplete = refreshed.replace(
+            r#"<text:bookmark-end text:name="__RefHeading___Toc12_22"/>"#,
+            "",
+        );
+        let parsed = read(&incomplete);
+        let [Block::Paragraph(_), Block::Paragraph(valid), Block::Paragraph(unresolved), ..] =
+            parsed.sections[0].blocks.as_slice()
+        else {
+            panic!("expected visible cached rows without promotion");
+        };
+        assert_eq!(valid.inlines[0].link.as_deref(), Some("#bm-intro"));
+        assert_eq!(unresolved.inlines[0].link, None);
     }
 
     #[test]

@@ -1,6 +1,16 @@
 import { Schema, type MarkSpec, type NodeSpec } from 'prosemirror-model';
-import { sanitizeCommentId, sanitizeNoteId, sanitizeNoteLabel, sanitizeTrackedChangeId } from './documentProjection';
+import { normalizeInsertedParagraphBreak, sanitizeCommentId, sanitizeNoteId, sanitizeNoteLabel, sanitizeTrackedChangeId } from './documentProjection';
 import { sanitizeBookmarkId, sanitizeEditorHref } from './editorSecurity';
+
+// Review boundaries belong to the live document state, never to imported HTML.
+const insertedBreakAttr = {
+  default: null,
+  validate(value: unknown) {
+    if (value !== null && !normalizeInsertedParagraphBreak(value)) {
+      throw new RangeError('unsupported tracked paragraph boundary');
+    }
+  }
+};
 
 const nodes: Record<string, NodeSpec> = {
   doc: {
@@ -72,6 +82,8 @@ const nodes: Record<string, NodeSpec> = {
           }
         }
       },
+      insertedBreakBefore: insertedBreakAttr,
+      insertedBreakAfter: insertedBreakAttr,
       bookmarkId: {
         default: null,
         validate(value: unknown) {

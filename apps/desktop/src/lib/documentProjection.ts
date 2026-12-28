@@ -8,7 +8,7 @@ export interface Inline {
   style?: InlineStyle;
   field?: PageField | null;
   note_reference?: InlineNoteReference | null;
-  tracked_change?: TrackedChange | null;
+  tracked_change?: TrackedChange | TrackedParagraphBreak | null;
 }
 
 export const formattedDateFields = [
@@ -40,11 +40,27 @@ export interface NoteSummary extends Note {
 
 export type TrackedChangeKind = 'insertion' | 'deletion';
 
-export interface TrackedChange {
+interface TrackedChangeMetadata {
   id: string;
-  kind: TrackedChangeKind;
   author: string;
   created_at: string;
+}
+
+export interface TrackedChange extends TrackedChangeMetadata {
+  kind: TrackedChangeKind;
+}
+
+type ParagraphBreakSide = 'before' | 'after';
+
+export interface TrackedParagraphBreak extends TrackedChangeMetadata {
+  kind: { paragraph_break: { ordinal: number; side: ParagraphBreakSide } };
+}
+
+export interface InsertedParagraphBreak {
+  id: string;
+  author: string;
+  createdAt: string;
+  ordinal: number;
 }
 
 export interface TrackChangesState {
@@ -376,6 +392,8 @@ export interface EditorParagraphAttrs {
   indentStart?: number | null;
   indentEnd?: number | null;
   firstLineIndent?: number | null;
+  insertedBreakBefore?: InsertedParagraphBreak | null;
+  insertedBreakAfter?: InsertedParagraphBreak | null;
 }
 
 export type EditorBlockNode =
@@ -661,6 +679,9 @@ export function documentProjectionWarnings(document: DocumentState): string[] {
     warnings.push('Multiple sections are preserved but read-only in the current editor projection.');
   }
   for (const section of document.sections) {
+    if (hasUnsupportedParagraphBreaks(section.blocks)) {
+      warnings.push('Unsupported tracked paragraph boundaries are preserved but read-only in the editor projection.');
+    }
     for (const region of Object.values(section.page_regions ?? {})) {
       if (typeof region === 'object' && region !== null && 'read_only' in region && region.read_only) {
         warnings.push('Header/footer content with unsupported ODT structure is preserved read-only.');
@@ -919,6 +940,46 @@ function blockHasPageField(block: Block): boolean {
   return false;
 }
 
+function hasUnsupportedParagraphBreaks(blocks: Block[]): boolean {
+  let prior: InsertedParagraphBreak | null = null;
+  const seen = new Set<string>();
+  for (const block of blocks) {
+    if (!hasInlineContent(block) || block.type !== 'Paragraph') {
+      if (prior || blockContainsParagraphBreak(block)) return true;
+      continue;
+    }
+    const inlines = block.value.inlines;
+    const before = paragraphBreakFromInline(inlines[0], 'before');
+    const after = paragraphBreakFromInline(inlines.at(-1), 'after');
+    if (!equalInsertedBreaks(prior, before)) return true;
+    if (inlines.some((inline, index) => hasParagraphBreakKind(inline) &&
+      !(index === 0 && before) && !(index === inlines.length - 1 && after))) return true;
+    if (after) {
+      const key = `${after.id}:${after.ordinal}`;
+      if (seen.has(key)) return true;
+      seen.add(key);
+    }
+    prior = after;
+  }
+  return prior !== null;
+}
+
+function equalInsertedBreaks(left: InsertedParagraphBreak | null, right: InsertedParagraphBreak | null): boolean {
+  if (!left || !right) return left === right;
+  return left.id === right.id && left.ordinal === right.ordinal &&
+    left.author === right.author && left.createdAt === right.createdAt;
+}
+
+function blockContainsParagraphBreak(block: Block): boolean {
+  if (hasInlineContent(block)) return block.value.inlines.some(hasParagraphBreakKind);
+  if (isListBlock(block)) {
+    return block.value.items.some((item) => item.blocks.some(blockContainsParagraphBreak));
+  }
+  return isTableBlock(block) && block.value.rows.some((row) =>
+    row.cells.some((cell) => cell.blocks.some(blockContainsParagraphBreak))
+  );
+}
+
 export function hasInlineContent(block: Block): block is ParagraphBlock | HeadingBlock {
   return block.type === 'Paragraph' || block.type === 'Heading';
 }
@@ -1020,7 +1081,8 @@ function blockToEditorNode(
     type: 'paragraph',
     attrs: {
       ...paragraphAttrsFromFormat(block.value.style || 'body', block.value.format, styles),
-      ...bookmarkEditorAttr(block.value.bookmark_id)
+      ...bookmarkEditorAttr(block.value.bookmark_id),
+      ...paragraphBreakEditorAttrs(block.value.inlines)
     },
     content
   };
@@ -1080,7 +1142,6 @@ function editorBlockToWordCoreBlock(block: EditorBlockNode, styles?: Record<stri
       };
     }
     case 'paragraph': {
-      const inlines = (block.content ?? []).map(editorInlineToInline).filter(inlineHasContent);
       const format = editorParagraphAttrsToFormat(block.attrs, styles);
       return {
         type: 'Paragraph',
@@ -1088,7 +1149,7 @@ function editorBlockToWordCoreBlock(block: EditorBlockNode, styles?: Record<stri
           ...bookmarkWordCoreValue(block.attrs?.bookmarkId),
           style: block.attrs?.style || 'body',
           ...(format ? { format } : {}),
-          inlines
+          inlines: editorParagraphInlines(block)
         }
       };
     }
@@ -1787,17 +1848,81 @@ function collectTrackedChangesFromBlock(block: Block, changes: Map<string, Track
 
 function collectTrackedChangesFromInlines(inlines: Inline[], changes: Map<string, TrackedChangeSummary>) {
   for (const inline of inlines) {
-    const change = normalizeTrackedChange(inline.tracked_change);
-    if (!change) {
+    const boundary = paragraphBreakFromInline(inline, 'after');
+    if (boundary) {
+      appendTrackedChange(changes, {
+        id: boundary.id,
+        author: boundary.author,
+        created_at: boundary.createdAt,
+        kind: 'insertion'
+      }, '\n');
       continue;
     }
-    const existing = changes.get(change.id);
-    if (existing) {
-      existing.text += inline.text;
-    } else {
-      changes.set(change.id, { ...change, text: inline.text });
-    }
+    const change = normalizeTrackedChange(inline.tracked_change);
+    if (change) appendTrackedChange(changes, change, inline.text);
   }
+}
+
+function appendTrackedChange(changes: Map<string, TrackedChangeSummary>, change: TrackedChange, text: string) {
+  const existing = changes.get(change.id);
+  if (existing) {
+    existing.text += text;
+  } else {
+    changes.set(change.id, { ...change, text });
+  }
+}
+
+function hasParagraphBreakKind(inline: Inline): boolean {
+  const kind = inline.tracked_change?.kind;
+  return typeof kind === 'object' && kind !== null && 'paragraph_break' in kind;
+}
+
+function paragraphBreakFromInline(inline: Inline | undefined, side: ParagraphBreakSide): InsertedParagraphBreak | null {
+  if (!inline || inline.text !== '' || inline.marks?.length || inline.link != null || inline.comment_ids?.length ||
+      inline.note_reference != null || inline.field != null || (inline.style && !inlineStyleIsEmpty(inline.style))) return null;
+  const change = inline.tracked_change;
+  const kind = change?.kind;
+  if (!change || typeof kind !== 'object' || kind?.paragraph_break?.side !== side) return null;
+  return normalizeInsertedParagraphBreak({
+    id: change.id,
+    author: change.author,
+    createdAt: change.created_at,
+    ordinal: kind.paragraph_break.ordinal
+  });
+}
+
+function paragraphBreakEditorAttrs(inlines: Inline[]): Pick<EditorParagraphAttrs, 'insertedBreakBefore' | 'insertedBreakAfter'> {
+  const before = paragraphBreakFromInline(inlines[0], 'before');
+  const after = paragraphBreakFromInline(inlines.at(-1), 'after');
+  return {
+    ...(before ? { insertedBreakBefore: before } : {}),
+    ...(after ? { insertedBreakAfter: after } : {})
+  };
+}
+
+function paragraphBreakToInline(value: unknown, side: ParagraphBreakSide): Inline | null {
+  const boundary = normalizeInsertedParagraphBreak(value);
+  return boundary ? {
+    text: '',
+    marks: [],
+    link: null,
+    tracked_change: {
+      id: boundary.id,
+      kind: { paragraph_break: { ordinal: boundary.ordinal, side } },
+      author: boundary.author,
+      created_at: boundary.createdAt
+    }
+  } : null;
+}
+
+export function normalizeInsertedParagraphBreak(value: unknown): InsertedParagraphBreak | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const { id, author, createdAt, ordinal } = value as Partial<InsertedParagraphBreak>;
+  const changeId = sanitizeTrackedChangeId(id);
+  if (!changeId || typeof ordinal !== 'number' || !Number.isInteger(ordinal) || ordinal < 0 || ordinal > 65535 ||
+      typeof author !== 'string' || normalizeTrackedChangeAuthor(author) !== author ||
+      typeof createdAt !== 'string' || !Number.isFinite(Date.parse(createdAt))) return null;
+  return { id: changeId, author, createdAt: normalizeTrackedChangeTimestamp(createdAt), ordinal };
 }
 
 function trackedChangeFromMarkAttrs(attrs: Record<string, string | number | null> | undefined): TrackedChange | null {
@@ -1899,7 +2024,11 @@ function normalizeTrackedChangeTimestamp(value: unknown): string {
     return new Date(0).toISOString();
   }
   const timestamp = Date.parse(value);
-  return Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : new Date(0).toISOString();
+  if (!Number.isFinite(timestamp)) return new Date(0).toISOString();
+  const iso = new Date(timestamp).toISOString();
+  // Rust compares the full revision timestamp when resolving a paragraph pair.
+  const submillisecond = /\.\d{3}(\d{1,6})(?:Z|[+-]\d{2}:\d{2})$/i.exec(value)?.[1];
+  return submillisecond ? `${iso.slice(0, -1)}${submillisecond}Z` : iso;
 }
 
 function wordCoreListToEditorNode(
@@ -1955,14 +2084,13 @@ function editorChildBlockToWordCore(
   block: EditorParagraphNode | EditorHeadingNode,
   styles?: Record<string, DocumentStyle>
 ): ParagraphBlock | HeadingBlock | undefined {
-  const inlines = (block.content ?? []).map(editorInlineToInline).filter(inlineHasContent);
   if (block.type === 'heading') {
     return {
       type: 'Heading',
       value: {
         ...bookmarkWordCoreValue(block.attrs?.bookmarkId),
         level: clampHeadingLevel(block.attrs?.level ?? 1),
-        inlines
+        inlines: (block.content ?? []).map(editorInlineToInline).filter(inlineHasContent)
       }
     };
   }
@@ -1973,9 +2101,18 @@ function editorChildBlockToWordCore(
       ...bookmarkWordCoreValue(block.attrs?.bookmarkId),
       style: block.attrs?.style || 'body',
       ...(format ? { format } : {}),
-      inlines
+      inlines: editorParagraphInlines(block)
     }
   };
+}
+
+function editorParagraphInlines(block: EditorParagraphNode): Inline[] {
+  const inlines = (block.content ?? []).map(editorInlineToInline).filter(inlineHasContent);
+  const before = paragraphBreakToInline(block.attrs?.insertedBreakBefore, 'before');
+  const after = paragraphBreakToInline(block.attrs?.insertedBreakAfter, 'after');
+  if (before) inlines.unshift(before);
+  if (after) inlines.push(after);
+  return inlines;
 }
 
 function bookmarkEditorAttr(bookmarkId: unknown): { bookmarkId?: string } {

@@ -7,6 +7,7 @@
     save: 'M4 3h13l4 4v14H3V3z M8 3v6h8V3M7 21v-8h10v8',
     pdf: 'M13 3H5v18h14V9z M13 3v6h6M12 11v7m-3-3 3 3 3-3',
     undo: 'M9 5 3 11l6 6M4 11h10a6 6 0 0 1 6 6v2',
+    paste: 'M8 5H5v16h14V5h-3M8 3h8v4H8zM9 12h6M9 16h4',
     redo: 'M15 5l6 6-6 6M20 11H10a6 6 0 0 0-6 6v2',
     left: 'M3 5h18M3 10h12M3 15h18M3 20h12',
     center: 'M3 5h18M6 10h12M3 15h18M6 20h12',

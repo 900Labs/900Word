@@ -9,6 +9,8 @@ use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
+mod tracked_paragraphs;
+
 /// Reads the dimensions from a JPEG frame header before the first scan.
 pub fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let mut remaining = bytes.strip_prefix(&[0xFF, 0xD8])?;
@@ -123,7 +125,37 @@ impl Document {
     }
 
     pub fn apply_command(&mut self, command: DocumentCommand) -> Result<(), DocumentError> {
-        self.apply_command_batch([command])
+        if matches!(
+            command,
+            DocumentCommand::InsertBlock { .. }
+                | DocumentCommand::ReplaceBlock { .. }
+                | DocumentCommand::DeleteBlock { .. }
+                | DocumentCommand::InsertOrUpdateTableOfContents { .. }
+                | DocumentCommand::InsertNote { .. }
+                | DocumentCommand::UpdatePageRegion { .. }
+        ) {
+            self.apply_commands(vec![command]).map(|_| ())
+        } else {
+            self.apply_command_batch([command])
+        }
+    }
+
+    /// Validate the identities and positions of recorded paragraph boundary pairs.
+    pub fn validate_tracked_paragraph_boundaries(&self) -> Result<(), DocumentError> {
+        if self.sections.iter().any(|section| {
+            section.page_regions.all().iter().any(|region| {
+                region.blocks.iter().any(|block| {
+                    let PageRegionBlock::Paragraph(paragraph) = block;
+                    tracked_paragraphs::has_boundary_inline(&paragraph.inlines)
+                })
+            })
+        }) {
+            return Err(DocumentError::InvalidTrackedParagraphBreak {
+                reason: "the marker is outside a top-level paragraph",
+            });
+        }
+        tracked_paragraphs::plan_joins(&self.sections, None, TrackedChangeResolution::Accept)
+            .map(|_| ())
     }
 
     /// Applies a logical edit atomically, returning whether it changed the document.
@@ -147,6 +179,9 @@ impl Document {
         }
         let mut candidate = self.clone();
         candidate.apply_command_batch(commands)?;
+        // A single editor batch can create or relocate both sides of a break.
+        // Check the completed document before committing it to the undo stack.
+        candidate.validate_tracked_paragraph_boundaries()?;
         candidate.meta.modified_at = self.meta.modified_at;
         if candidate == *self {
             return Ok(None);
@@ -385,14 +420,14 @@ impl Document {
                 Ok(())
             }
             DocumentCommand::AcceptAllTrackedChanges => {
-                if self.resolve_all_tracked_changes(TrackedChangeResolution::Accept) {
+                if self.resolve_tracked_changes(None, TrackedChangeResolution::Accept)? {
                     *prune_references = true;
                     self.touch();
                 }
                 Ok(())
             }
             DocumentCommand::RejectAllTrackedChanges => {
-                if self.resolve_all_tracked_changes(TrackedChangeResolution::Reject) {
+                if self.resolve_tracked_changes(None, TrackedChangeResolution::Reject)? {
                     *prune_references = true;
                     self.touch();
                 }
@@ -524,23 +559,25 @@ impl Document {
         resolution: TrackedChangeResolution,
     ) -> Result<(), DocumentError> {
         let id = validate_tracked_change_id(id)?;
-        let mut changed = false;
-        for section in &mut self.sections {
-            changed |= resolve_tracked_change_in_blocks(&mut section.blocks, &id, resolution, 0);
-        }
-        if !changed {
+        if !self.resolve_tracked_changes(Some(&id), resolution)? {
             return Err(DocumentError::TrackedChangeNotFound { id });
         }
         self.touch();
         Ok(())
     }
 
-    fn resolve_all_tracked_changes(&mut self, resolution: TrackedChangeResolution) -> bool {
+    fn resolve_tracked_changes(
+        &mut self,
+        id: Option<&str>,
+        resolution: TrackedChangeResolution,
+    ) -> Result<bool, DocumentError> {
+        let joins = tracked_paragraphs::plan_joins(&self.sections, id, resolution)?;
         let mut changed = false;
-        for section in &mut self.sections {
-            changed |= resolve_all_tracked_changes_in_blocks(&mut section.blocks, resolution, 0);
+        for (section, joins) in self.sections.iter_mut().zip(joins) {
+            changed |= resolve_tracked_changes_in_blocks(&mut section.blocks, id, resolution, 0);
+            tracked_paragraphs::join_paragraphs(&mut section.blocks, joins);
         }
-        changed
+        Ok(changed)
     }
 
     fn touch(&mut self) {
@@ -720,6 +757,18 @@ pub struct TrackedChange {
 pub enum TrackedChangeKind {
     Insertion,
     Deletion,
+    /// One side of a paragraph boundary added by an insertion revision.
+    ParagraphBreak {
+        ordinal: u16,
+        side: ParagraphBreakSide,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParagraphBreakSide {
+    Before,
+    After,
 }
 
 impl TrackedChange {
@@ -1176,6 +1225,32 @@ impl Inline {
             note_reference: Some(reference),
             tracked_change: None,
         }
+    }
+
+    /// Creates a zero-width marker for one side of a recorded paragraph boundary.
+    pub fn tracked_paragraph_break(
+        mut change: TrackedChange,
+        ordinal: u16,
+        side: ParagraphBreakSide,
+    ) -> Self {
+        change.kind = TrackedChangeKind::ParagraphBreak { ordinal, side };
+        Self {
+            tracked_change: Some(change),
+            ..Self::text("")
+        }
+    }
+
+    pub fn paragraph_break_change(&self) -> Option<&TrackedChange> {
+        let change = self.tracked_change.as_ref()?;
+        (matches!(change.kind, TrackedChangeKind::ParagraphBreak { .. })
+            && self.text.is_empty()
+            && self.marks.is_empty()
+            && self.link.is_none()
+            && self.comment_ids.is_empty()
+            && self.style.is_default()
+            && self.field.is_none()
+            && self.note_reference.is_none())
+        .then_some(change)
     }
 
     fn push_text(&self, output: &mut String) {
@@ -1752,8 +1827,10 @@ impl UndoStack {
     where
         F: FnOnce(&mut Document) -> Result<(), DocumentError>,
     {
-        let before = document.clone();
-        mutation(document)?;
+        let mut candidate = document.clone();
+        mutation(&mut candidate)?;
+        candidate.validate_tracked_paragraph_boundaries()?;
+        let before = std::mem::replace(document, candidate);
         self.record_mutation(before, document, None);
         Ok(())
     }
@@ -1985,6 +2062,8 @@ pub enum DocumentError {
     InvalidTrackedChangeId,
     #[error("tracked change {id} was not found")]
     TrackedChangeNotFound { id: String },
+    #[error("could not resolve a recorded paragraph break: {reason}")]
+    InvalidTrackedParagraphBreak { reason: &'static str },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2640,9 +2719,9 @@ fn sanitize_inline_model_text(inlines: &mut Vec<Inline>) {
     });
 }
 
-fn resolve_tracked_change_in_blocks(
+fn resolve_tracked_changes_in_blocks(
     blocks: &mut [Block],
-    change_id: &str,
+    change_id: Option<&str>,
     resolution: TrackedChangeResolution,
     depth: usize,
 ) -> bool {
@@ -2653,7 +2732,7 @@ fn resolve_tracked_change_in_blocks(
     for block in blocks {
         match block {
             Block::Paragraph(paragraph) => {
-                changed |= resolve_tracked_change_in_inlines(
+                changed |= resolve_tracked_changes_in_inlines(
                     &mut paragraph.inlines,
                     change_id,
                     resolution,
@@ -2661,12 +2740,12 @@ fn resolve_tracked_change_in_blocks(
             }
             Block::Heading(heading) => {
                 changed |=
-                    resolve_tracked_change_in_inlines(&mut heading.inlines, change_id, resolution);
+                    resolve_tracked_changes_in_inlines(&mut heading.inlines, change_id, resolution);
             }
             Block::TableOfContents(_) => {}
             Block::List(list) => {
                 for item in &mut list.items {
-                    changed |= resolve_tracked_change_in_blocks(
+                    changed |= resolve_tracked_changes_in_blocks(
                         &mut item.blocks,
                         change_id,
                         resolution,
@@ -2677,7 +2756,7 @@ fn resolve_tracked_change_in_blocks(
             Block::Table(table) => {
                 for row in &mut table.rows {
                     for cell in &mut row.cells {
-                        changed |= resolve_tracked_change_in_blocks(
+                        changed |= resolve_tracked_changes_in_blocks(
                             &mut cell.blocks,
                             change_id,
                             resolution,
@@ -2692,96 +2771,34 @@ fn resolve_tracked_change_in_blocks(
     changed
 }
 
-fn resolve_all_tracked_changes_in_blocks(
-    blocks: &mut [Block],
-    resolution: TrackedChangeResolution,
-    depth: usize,
-) -> bool {
-    if depth > MAX_BLOCK_DEPTH {
-        return false;
-    }
-    let mut changed = false;
-    for block in blocks {
-        match block {
-            Block::Paragraph(paragraph) => {
-                changed |=
-                    resolve_all_tracked_changes_in_inlines(&mut paragraph.inlines, resolution);
-            }
-            Block::Heading(heading) => {
-                changed |= resolve_all_tracked_changes_in_inlines(&mut heading.inlines, resolution);
-            }
-            Block::TableOfContents(_) => {}
-            Block::List(list) => {
-                for item in &mut list.items {
-                    changed |= resolve_all_tracked_changes_in_blocks(
-                        &mut item.blocks,
-                        resolution,
-                        depth + 1,
-                    );
-                }
-            }
-            Block::Table(table) => {
-                for row in &mut table.rows {
-                    for cell in &mut row.cells {
-                        changed |= resolve_all_tracked_changes_in_blocks(
-                            &mut cell.blocks,
-                            resolution,
-                            depth + 1,
-                        );
-                    }
-                }
-            }
-            Block::Image(_) | Block::PageBreak => {}
-        }
-    }
-    changed
-}
-
-fn resolve_tracked_change_in_inlines(
+fn resolve_tracked_changes_in_inlines(
     inlines: &mut Vec<Inline>,
-    change_id: &str,
+    change_id: Option<&str>,
     resolution: TrackedChangeResolution,
 ) -> bool {
-    resolve_tracked_changes_in_inlines(inlines, resolution, |change| change.id == change_id)
-}
-
-fn resolve_all_tracked_changes_in_inlines(
-    inlines: &mut Vec<Inline>,
-    resolution: TrackedChangeResolution,
-) -> bool {
-    resolve_tracked_changes_in_inlines(inlines, resolution, |_| true)
-}
-
-fn resolve_tracked_changes_in_inlines<F>(
-    inlines: &mut Vec<Inline>,
-    resolution: TrackedChangeResolution,
-    mut matches_change: F,
-) -> bool
-where
-    F: FnMut(&TrackedChange) -> bool,
-{
     let mut changed = false;
     let mut next = Vec::with_capacity(inlines.len());
     for mut inline in std::mem::take(inlines) {
-        let Some(change) = inline.tracked_change.clone() else {
+        let Some(change) = inline.tracked_change.as_ref() else {
             next.push(inline);
             continue;
         };
-        if !matches_change(&change) {
+        if change_id.is_some_and(|id| change.id != id) {
             next.push(inline);
             continue;
         }
 
         changed = true;
-        let remove_text = matches!(
-            (resolution, change.kind),
-            (TrackedChangeResolution::Accept, TrackedChangeKind::Deletion)
-                | (
-                    TrackedChangeResolution::Reject,
-                    TrackedChangeKind::Insertion
-                )
-        );
-        if !remove_text {
+        let remove = inline.paragraph_break_change().is_some()
+            || matches!(
+                (resolution, change.kind),
+                (TrackedChangeResolution::Accept, TrackedChangeKind::Deletion)
+                    | (
+                        TrackedChangeResolution::Reject,
+                        TrackedChangeKind::Insertion
+                    )
+            );
+        if !remove {
             inline.tracked_change = None;
             next.push(inline);
         }

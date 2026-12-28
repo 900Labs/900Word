@@ -44,6 +44,42 @@ fn generated_writer_odt_retains_curated_contents() {
     check_curated_roundtrip(&curated_review_sample(), &imported);
 }
 
+#[test]
+#[ignore = "requires WRITER_UPDATED_ODT_COPY and WRITER_UPDATED_CURATED_ODT_COPY after Writer Update Index"]
+fn writer_update_index_rebuilds_both_outlines_and_keeps_review_edits() {
+    // Save As alone leaves the old cached row (or the curated subset) intact.
+    // Recalculation adds the renamed heading, even when it was previously omitted.
+    for (variable, mut expected) in [
+        ("WRITER_UPDATED_ODT_COPY", review_fidelity_sample()),
+        ("WRITER_UPDATED_CURATED_ODT_COPY", curated_review_sample()),
+    ] {
+        let Block::Heading(heading) = &mut expected.sections[0].blocks[SURVEY_HEADING] else {
+            panic!("missing survey heading");
+        };
+        heading.inlines = vec![Inline::text("Survey window for June")];
+        expected
+            .apply_command(DocumentCommand::InsertOrUpdateTableOfContents {
+                section_index: 0,
+                block_index: TOC_INDEX,
+            })
+            .expect("regenerate the expected rows from the new outline");
+
+        let imported = read_writer_copy(variable);
+        assert_eq!(toc(&imported).title, toc(&expected).title);
+        assert_eq!(toc(&imported).entries[1].text, "Survey window for June");
+        for &index in OUTLINE_TARGETS {
+            let Block::Heading(heading) = &imported.sections[0].blocks[index] else {
+                panic!("refreshed row lost its heading");
+            };
+            let Block::Heading(original) = &expected.sections[0].blocks[index] else {
+                unreachable!()
+            };
+            assert_eq!(heading.bookmark_id, original.bookmark_id);
+        }
+        check_review_roundtrip(&expected, &imported);
+    }
+}
+
 fn read_writer_copy(variable: &str) -> Document {
     let limits = PackageLimits::default();
     let bytes = support::generated_copy(variable, limits.max_package_size);

@@ -13,8 +13,8 @@ use quick_xml::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use word_core::{
-    normalize_comment_author, validate_tracked_change_id, Inline, InlineMark, InlineStyle,
-    TrackedChange, TrackedChangeKind, DEFAULT_TRACKED_CHANGE_AUTHOR,
+    normalize_comment_author, validate_tracked_change_id, Block, Inline, InlineMark, InlineStyle,
+    ParagraphBreakSide, TrackedChange, TrackedChangeKind, DEFAULT_TRACKED_CHANGE_AUTHOR,
 };
 
 const PART: &str = "content.xml";
@@ -25,6 +25,197 @@ const MAX_REGIONS: usize = 512;
 const MAX_DELETION_BYTES: usize = 64 * 1024;
 const MAX_DELETION_RUNS: usize = 512;
 const MAX_ID_BYTES: usize = 64;
+const MAX_BOUNDARY_METADATA_BYTES: usize = 1024;
+const BEFORE_ATTRIBUTE: &[u8] = b"paragraph-break-before";
+const AFTER_ATTRIBUTE: &[u8] = b"paragraph-break-after";
+
+#[derive(Debug, Default)]
+pub(super) struct ParagraphBoundaries {
+    before: Option<TrackedChange>,
+    after: Option<TrackedChange>,
+}
+
+impl ParagraphBoundaries {
+    pub(super) fn read(
+        start: &BytesStart<'_>,
+        resolver: &NamespaceResolver,
+        allowed: bool,
+    ) -> Result<(Self, bool), OdtError> {
+        let mut boundaries = Self::default();
+        let mut invalid = false;
+        for (attr, side, change) in [
+            (
+                BEFORE_ATTRIBUTE,
+                ParagraphBreakSide::Before,
+                &mut boundaries.before,
+            ),
+            (
+                AFTER_ATTRIBUTE,
+                ParagraphBreakSide::After,
+                &mut boundaries.after,
+            ),
+        ] {
+            if let Some(value) = style_attr(start, resolver, PRIVATE, attr)? {
+                if allowed && value.len() <= MAX_BOUNDARY_METADATA_BYTES {
+                    *change = serde_json::from_str::<TrackedChange>(&value)
+                        .ok()
+                        .filter(|change| {
+                            boundary_ordinal(change, side).is_some()
+                                && valid_change_identity(change)
+                        });
+                }
+                invalid |= change.is_none();
+            }
+        }
+        Ok((boundaries, invalid))
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.before.is_none() && self.after.is_none()
+    }
+
+    pub(super) fn append_to(self, inlines: &mut Vec<Inline>) {
+        if let Some(change) = self.before {
+            if let Some(ordinal) = boundary_ordinal(&change, ParagraphBreakSide::Before) {
+                inlines.insert(
+                    0,
+                    Inline::tracked_paragraph_break(change, ordinal, ParagraphBreakSide::Before),
+                );
+            }
+        }
+        if let Some(change) = self.after {
+            if let Some(ordinal) = boundary_ordinal(&change, ParagraphBreakSide::After) {
+                inlines.push(Inline::tracked_paragraph_break(
+                    change,
+                    ordinal,
+                    ParagraphBreakSide::After,
+                ));
+            }
+        }
+    }
+}
+
+pub(super) fn render_boundaries(
+    inlines: &[Inline],
+    standard: bool,
+) -> Result<(String, &[Inline]), OdtError> {
+    let before = paragraph_boundary(inlines, ParagraphBreakSide::Before);
+    let after = paragraph_boundary(inlines, ParagraphBreakSide::After);
+    if before.is_none() && after.is_none() {
+        return Ok((String::new(), inlines));
+    }
+    if standard {
+        return Err(OdtError::UnsupportedTrackedChange);
+    }
+    let mut attrs = String::new();
+    for (attr, change) in [
+        ("paragraph-break-before", before),
+        ("paragraph-break-after", after),
+    ] {
+        if let Some(change) = change {
+            let json = serde_json::to_string(change).map_err(|error| xml_error(PART, error))?;
+            if json.len() > MAX_BOUNDARY_METADATA_BYTES || !valid_change_identity(change) {
+                return Err(OdtError::UnsupportedTrackedChange);
+            }
+            attrs.push_str(&format!(
+                " word900:{attr}=\"{}\"",
+                escape_xml_attribute(&json)
+            ));
+        }
+    }
+    let start = usize::from(before.is_some());
+    let end = inlines.len() - usize::from(after.is_some());
+    Ok((attrs, &inlines[start..end]))
+}
+
+fn boundary_ordinal(change: &TrackedChange, expected: ParagraphBreakSide) -> Option<u16> {
+    match change.kind {
+        TrackedChangeKind::ParagraphBreak { ordinal, side } if side == expected => Some(ordinal),
+        _ => None,
+    }
+}
+
+fn valid_change_identity(change: &TrackedChange) -> bool {
+    validate_tracked_change_id(&change.id).is_ok_and(|id| id == change.id)
+        && normalize_comment_author(Some(&change.author))
+            .is_ok_and(|author| author == change.author)
+}
+
+fn paragraph_boundary(inlines: &[Inline], side: ParagraphBreakSide) -> Option<&TrackedChange> {
+    let edge = match side {
+        ParagraphBreakSide::Before => inlines.first(),
+        ParagraphBreakSide::After => inlines.last(),
+    }?;
+    let change = edge.paragraph_break_change()?;
+    boundary_ordinal(change, side)?;
+    Some(change)
+}
+
+fn paired_boundaries(blocks: &[Block]) -> BTreeSet<usize> {
+    let mut pairs = BTreeMap::new();
+    for (left_index, neighbors) in blocks.windows(2).enumerate() {
+        let [Block::Paragraph(left), Block::Paragraph(right)] = neighbors else {
+            continue;
+        };
+        let Some(after) = paragraph_boundary(&left.inlines, ParagraphBreakSide::After) else {
+            continue;
+        };
+        let Some(before) = paragraph_boundary(&right.inlines, ParagraphBreakSide::Before) else {
+            continue;
+        };
+        let Some(ordinal) = boundary_ordinal(after, ParagraphBreakSide::After) else {
+            continue;
+        };
+        if boundary_ordinal(before, ParagraphBreakSide::Before) == Some(ordinal)
+            && before.id == after.id
+            && before.author == after.author
+            && before.created_at == after.created_at
+        {
+            match pairs.entry((after.id.as_str(), ordinal)) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(Some(left_index));
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    entry.insert(None);
+                }
+            }
+        }
+    }
+    pairs.into_values().flatten().collect()
+}
+
+pub(super) fn drop_unpaired_boundaries(blocks: &mut [Block]) -> bool {
+    let pairs = paired_boundaries(blocks);
+    keep_native_boundary_pairs(blocks, &pairs)
+}
+
+pub(super) fn discard_native_boundaries(blocks: &mut [Block]) {
+    keep_native_boundary_pairs(blocks, &BTreeSet::new());
+}
+
+fn keep_native_boundary_pairs(blocks: &mut [Block], pairs: &BTreeSet<usize>) -> bool {
+    let mut dropped = false;
+    for (index, block) in blocks.iter_mut().enumerate() {
+        let Block::Paragraph(paragraph) = block else {
+            continue;
+        };
+        if paragraph_boundary(&paragraph.inlines, ParagraphBreakSide::After).is_some()
+            && !pairs.contains(&index)
+        {
+            paragraph.inlines.pop();
+            dropped = true;
+        }
+        if paragraph_boundary(&paragraph.inlines, ParagraphBreakSide::Before).is_some()
+            && !index
+                .checked_sub(1)
+                .is_some_and(|left| pairs.contains(&left))
+        {
+            paragraph.inlines.remove(0);
+            dropped = true;
+        }
+    }
+    dropped
+}
 
 #[derive(Default)]
 pub(super) struct Writer {
@@ -643,14 +834,7 @@ fn read_change_info(reader: &mut NsReader<&[u8]>) -> Result<Option<(String, Time
                     author = value.and_then(|value| normalize_comment_author(Some(&value)).ok());
                     valid &= author.is_some();
                 } else if timestamp && date.is_none() {
-                    date = value.filter(|value| value.len() <= 64).and_then(|value| {
-                        // Writer emits a timezone-free dateTime on Save As. Use UTC
-                        // consistently because the saved package has no original offset.
-                        value
-                            .parse::<Timestamp>()
-                            .ok()
-                            .or_else(|| format!("{value}Z").parse().ok())
-                    });
+                    date = value.as_deref().and_then(parse_revision_timestamp);
                     valid &= date.is_some();
                 } else {
                     valid = false;
@@ -672,6 +856,25 @@ fn read_change_info(reader: &mut NsReader<&[u8]>) -> Result<Option<(String, Time
             _ => valid = false,
         }
     }
+}
+
+fn parse_revision_timestamp(value: &str) -> Option<Timestamp> {
+    if value.len() > 64 {
+        return None;
+    }
+    if let Ok(timestamp) = value.parse::<Timestamp>() {
+        return Some(timestamp);
+    }
+    // Writer 7.4 saves midnight as a calendar date. Like Writer's offset-free
+    // date-times, interpret it in UTC because the file contains no offset.
+    if value.len() == 10 {
+        let day = value.parse::<Date>().ok()?;
+        if day.to_string() == value {
+            return Offset::UTC.to_timestamp(day.at(0, 0, 0, 0)).ok();
+        }
+        return None;
+    }
+    format!("{value}Z").parse().ok()
 }
 
 #[derive(Clone, Copy)]
@@ -851,4 +1054,30 @@ fn scope(
         }
         _ => Scope::Ignore,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn revision_timestamp_preserves_offsets_and_reads_writer_midnight_dates() {
+        let midnight = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
+        for value in [
+            "2026-01-01",
+            "2026-01-01T00:00:00",
+            "2025-12-31T23:00:00-01:00",
+        ] {
+            assert_eq!(parse_revision_timestamp(value), Some(midnight), "{value}");
+        }
+        for value in [
+            "2026-02-29",
+            "2026-13-01",
+            "2026-1-01",
+            "2026-01",
+            "2026-01-01Z",
+        ] {
+            assert_eq!(parse_revision_timestamp(value), None, "{value}");
+        }
+    }
 }

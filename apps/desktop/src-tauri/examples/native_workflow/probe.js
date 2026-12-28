@@ -18,6 +18,9 @@
   const contentsLabel = 'Agenda overview';
   const reviewBody = 'Check the folder.';
   const pendingDeletion = ' Draft reminder.';
+  const transferHeading = 'Transfer checklist';
+  const transferBody = 'Status: OLD. Keep the checklist.';
+  const pastedLines = ['Boxed', 'Counted', 'Ready'];
   const times = {};
   const minimumLayout = window.probeMinimumLayout ? {} : undefined;
   async function until(description, check, timeoutMs = 4500) {
@@ -569,6 +572,187 @@
     await until('History cancel did not dismiss the dialog', idle);
     return { contentsDraftRestored: true, sessionHistoryRestored: true, trackedChangeReviewed: true, oldestRevisionVisible: true };
   }
+  async function transferBlocks(expectedBody) {
+    const [heading, ...paragraphs] = editor()?.children ?? [];
+    if (heading?.tagName !== 'H1' || heading.textContent !== transferHeading || paragraphs.length !== expectedBody.length ||
+        !paragraphs.every((node, i) => node.tagName === 'P' && node.textContent === expectedBody[i])) return;
+    const [headingBlock, ...body] = (await documentState()).sections[0].blocks;
+    if (headingBlock?.type !== 'Heading' || headingBlock.value.level !== 1 ||
+        headingBlock.value.inlines.map(inline => inline.text).join('') !== transferHeading ||
+        headingBlock.value.inlines.some(inline => inline.tracked_change) || body.length !== expectedBody.length ||
+        !body.every((block, i) => paragraphText(block) === expectedBody[i])) return;
+    return body;
+  }
+  async function plainTransferMatches(expectedBody) {
+    const body = await transferBlocks(expectedBody);
+    return body && body.every(block => block.value.inlines.every(inline => !inline.tracked_change));
+  }
+  async function testPastePreview() {
+    caretAtEnd(editor().lastElementChild);
+    pressKey('Enter');
+    const blankBody = [transferBody, ''];
+    await until('could not make a blank paragraph for paste preview', () => plainTransferMatches(blankBody));
+    await clickControl('.history-tools button:last-child', 'Paste preview control missing');
+    const dialog = 'dialog.paste-dialog[open]';
+    const text = `${dialog} textarea`;
+    const apply = `${dialog} button.primary`;
+    await until('paste preview did not focus the empty field and disable confirmation', () =>
+      $(text)?.value === '' && document.activeElement === $(text) && $(apply)?.disabled);
+    const first = 'Preview first';
+    const last = 'Preview last';
+    inputValue($(text), `${first}\n\n${last}`);
+    await until('paste preview did not enable confirmation', () => $(apply) && !$(apply).disabled);
+    $(text).dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Enter', code: 'Enter', ctrlKey: true, bubbles: true, cancelable: true
+    }));
+    await until('paste preview lost the blank middle paragraph or editor focus', async () =>
+      idle() && document.activeElement === editor() && await plainTransferMatches([transferBody, first, '', last]));
+    shortcut('z');
+    await until('Undo did not reverse the preview paste in one step', async () =>
+      idle() && document.activeElement === editor() && await plainTransferMatches(blankBody));
+    shortcut('z');
+    await until('Undo did not remove the additional blank paragraph', () => plainTransferMatches([transferBody]));
+  }
+  function changeForText(block, text, kind) {
+    return block.value.inlines.find(inline => inline.text === text && inline.tracked_change?.kind === kind)?.tracked_change.id;
+  }
+  async function pendingPasteChanges() {
+    const body = await transferBlocks(['Status: OLDBoxed', 'Counted', 'Ready. Keep the checklist.']);
+    if (!body) return;
+    const insertion = changeForText(body[0], pastedLines[0], 'insertion');
+    const deletion = changeForText(body[0], 'OLD', 'deletion');
+    if (!insertion || !deletion || insertion === deletion || !body.every((block, i) =>
+      changeForText(block, pastedLines[i], 'insertion') === insertion)) return;
+    const ordinals = new Set();
+    for (let i = 1; i < body.length; i++) {
+      const after = body[i - 1].value.inlines.at(-1);
+      const before = body[i].value.inlines[0];
+      const left = after.tracked_change?.kind?.paragraph_break;
+      const right = before.tracked_change?.kind?.paragraph_break;
+      if (after.text !== '' || before.text !== '' || after.tracked_change?.id !== insertion ||
+          before.tracked_change?.id !== insertion || left?.side !== 'after' || right?.side !== 'before' ||
+          left.ordinal !== right.ordinal || ordinals.has(left.ordinal)) return;
+      ordinals.add(left.ordinal);
+    }
+    return { insertion, deletion };
+  }
+  async function testTrackedDrop() {
+    const body = editor().lastElementChild;
+    body.scrollIntoView({ block: 'nearest' });
+    const caret = document.createRange();
+    caret.setStart(body.firstChild, transferBody.length);
+    caret.collapse(true);
+    const bounds = caret.getBoundingClientRect();
+    const dropText = ' Dropped reminder.';
+    const dataTransfer = new DataTransfer();
+    dataTransfer.setData('text/plain', dropText);
+    dataTransfer.effectAllowed = 'copy';
+    const drop = new DragEvent('drop', {
+      dataTransfer, clientX: bounds.right + 2, clientY: bounds.top + bounds.height / 2,
+      bubbles: true, cancelable: true
+    });
+    body.dispatchEvent(drop);
+    const recordedDrop = async () => {
+      const current = await transferBlocks([transferBody + dropText]);
+      return current && changeForText(current[0], dropText, 'insertion');
+    };
+    await until('text copy-drop did not record an insertion at the target caret', async () => {
+      return await recordedDrop() && $('[data-tracked-change-kind="insertion"]')?.textContent === dropText;
+    });
+    const firstId = await recordedDrop();
+    const source = body.querySelector('[data-tracked-change-kind="insertion"]');
+    const sourceText = source.firstChild;
+    document.getSelection().setBaseAndExtent(sourceText, 0, sourceText, dropText.length);
+    document.dispatchEvent(new Event('selectionchange'));
+    const origin = source.getClientRects()[0];
+    const copyData = new DataTransfer();
+    source.dispatchEvent(new DragEvent('dragstart', {
+      dataTransfer: copyData, clientX: origin.left + origin.width / 2, clientY: origin.top + origin.height / 2,
+      bubbles: true, cancelable: true
+    }));
+    const destinationOffset = 'Status:'.length;
+    caret.setStart(body.firstChild, destinationOffset);
+    caret.collapse(true);
+    const destination = caret.getBoundingClientRect();
+    body.dispatchEvent(new DragEvent('drop', {
+      dataTransfer: copyData, clientX: destination.left, clientY: destination.top + destination.height / 2,
+      altKey: true, ctrlKey: true, bubbles: true, cancelable: true
+    }));
+    const copiedBody = transferBody.slice(0, destinationOffset) + dropText + transferBody.slice(destinationOffset) + dropText;
+    await until('copy-dropping a recorded run did not keep distinct insertion IDs', async () => {
+      const current = await transferBlocks([copiedBody]);
+      if (!current) return false;
+      const ids = current[0].value.inlines.filter(inline => inline.text === dropText && inline.tracked_change?.kind === 'insertion')
+        .map(inline => inline.tracked_change.id);
+      return ids.length === 2 && ids[1] === firstId && ids[0] !== firstId;
+    });
+    shortcut('z');
+    await until('Undo did not remove only the copied revision', async () => await recordedDrop() === firstId);
+    shortcut('z');
+    await until('Undo did not remove the tracked copy-drop', () => plainTransferMatches([transferBody]));
+  }
+  async function testTrackedTransfers() {
+    shortcut('o');
+    await waitForDraftDecision();
+    $('.draft-dialog[open] button[value="discard"]').click();
+    await until('generated transfer fixture did not open', async () => {
+      const file = await state();
+      return idle() && file.has_current_path && !file.dirty && await plainTransferMatches([transferBody]);
+    });
+    await testPastePreview();
+    await clickControl('#ribbon-review-tab', 'Review ribbon missing for tracked transfers');
+    const record = '.comment-tools .review-toggle input';
+    await clickControl(record, 'Record changes control missing for tracked transfers');
+    await until('recording did not turn on before transfers', async () => idle() && (await documentState()).track_changes?.recording);
+    await testTrackedDrop();
+
+    editor().focus();
+    const original = editor().lastElementChild.firstChild;
+    const from = transferBody.indexOf('OLD');
+    document.getSelection().setBaseAndExtent(original, from, original, from + 'OLD'.length);
+    document.dispatchEvent(new Event('selectionchange'));
+    const clipboardData = new DataTransfer();
+    clipboardData.setData('text/plain', pastedLines.join('\n'));
+    editor().dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+    await until('tracked paste did not record the replacement and both paragraph boundaries', pendingPasteChanges);
+    await clickControl(record, 'Could not stop recording before saving the transfer draft');
+    await until('stopping recording changed the pending paste', async () =>
+      idle() && !(await documentState()).track_changes?.recording && await pendingPasteChanges());
+
+    shortcut('s', true);
+    await until('tracked paste Save As did not persist', async () => {
+      const file = await state();
+      return idle() && file.has_current_path && !file.dirty;
+    });
+    shortcut('n');
+    await until('tracked paste draft did not clear before reopen', blankDraft);
+    shortcut('o');
+    await until('reopened ODT did not restore the pending paste and paragraph boundaries', async () => {
+      const file = await state();
+      return idle() && file.has_current_path && !file.dirty && await pendingPasteChanges();
+    });
+
+    await clickControl('#ribbon-review-tab', 'Review ribbon missing after reopening the tracked paste');
+    if (!$('.review-panel')) await clickControl('.comment-tools button[title="Review changes"]', 'Review changes control missing');
+    const changes = () => document.querySelectorAll('.review-panel .changes-list > li');
+    await until('Review did not list one insertion and one deletion for the pasted replacement', () =>
+      changes().length === 2 && $('.changes-list .review-insertion') && $('.changes-list .review-deletion'));
+    const imported = await pendingPasteChanges();
+    const pasteRestored = async () => {
+      const restored = await pendingPasteChanges();
+      return idle() && changes().length === 2 && restored?.insertion === imported.insertion && restored.deletion === imported.deletion;
+    };
+    await clickControl('.review-bulk-actions button:last-child', 'Reject all unavailable for the tracked paste');
+    await until('rejecting the paste did not restore the original paragraph and clear Review', async () =>
+      idle() && changes().length === 0 && await plainTransferMatches([transferBody]));
+    shortcut('z');
+    await until('Undo did not recover the pending paste after Reject all', pasteRestored);
+    await clickControl('.review-bulk-actions button:first-child', 'Accept all unavailable for the tracked paste');
+    await until('accepting the paste did not preserve the new paragraphs and clear Review', async () =>
+      idle() && changes().length === 0 && await plainTransferMatches(['Status: Boxed', 'Counted', 'Ready. Keep the checklist.']));
+    shortcut('z');
+    await until('Undo did not recover the pending paste after Accept all', pasteRestored);
+  }
   try {
     await until('initial mount', () => idle() && $('.primary-start-action') && editor());
     await checkMinimumWorkspace('start');
@@ -657,6 +841,7 @@
       await until('stale export warning or blocked dialog', idle);
     }
     let contentsReviewChecks;
+    let trackedTransferChecks;
     if (window.probePrintPreview) {
       // Opt-in macOS diagnostic. Ask for the sheet and exit without submitting a job.
       shortcut('o');
@@ -667,8 +852,10 @@
     } else {
       await testEverydayEditing();
       contentsReviewChecks = await testContentsReviewAndHistory();
+      await testTrackedTransfers();
+      trackedTransferChecks = { pastePreviewApplied: true, trackedPasteReviewed: true, trackedDropRecorded: true };
     }
-    await emit('probe-result', { ok: true, times, formattedFooterRestored: true, evenRegionsRestored: true, previewRequested: Boolean(window.probePrintPreview), everydayDraftRestored: !window.probePrintPreview, minimumLayout, ...contentsReviewChecks });
+    await emit('probe-result', { ok: true, times, formattedFooterRestored: true, evenRegionsRestored: true, previewRequested: Boolean(window.probePrintPreview), everydayDraftRestored: !window.probePrintPreview, minimumLayout, ...contentsReviewChecks, ...trackedTransferChecks });
   } catch (error) {
     await emit('probe-result', { ok: false, error: String(error), status: $('.document-status')?.textContent, minimumLayout });
   }

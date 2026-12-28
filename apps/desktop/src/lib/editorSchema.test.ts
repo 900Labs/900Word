@@ -52,6 +52,30 @@ describe('supportedSchema', () => {
     expect(supportedSchema.nodes.table_cell.validContent(content)).toBe(false);
   });
 
+  it('keeps bounded paragraph boundaries in editor JSON and out of clipboard HTML', () => {
+    const before = { id: 'chg-paste', author: 'Field Editor', createdAt: '2026-01-05T10:00:00Z', ordinal: 0 };
+    const after = { ...before, ordinal: 1 };
+    const paragraph = supportedSchema.nodeFromJSON({
+      type: 'paragraph', attrs: { insertedBreakBefore: before, insertedBreakAfter: after }
+    });
+    expect(paragraph.attrs.insertedBreakBefore).toEqual(before);
+    expect(paragraph.attrs.insertedBreakAfter).toEqual(after);
+    expect(paragraph.nodeSize).toBe(2);
+    expect(paragraph.type.spec.toDOM?.(paragraph)).toEqual(['p', { 'data-style': 'body' }, 0]);
+
+    const attrsFromDom = paragraph.type.spec.parseDOM?.[0]?.getAttrs?.({
+      getAttribute: (name: string) => name.startsWith('data-inserted-break') ? JSON.stringify(before) : null
+    } as HTMLElement);
+    expect(supportedSchema.nodes.paragraph.create(attrsFromDom || null).attrs.insertedBreakBefore).toBeNull();
+    expect(supportedSchema.nodes.paragraph.create(attrsFromDom || null).attrs.insertedBreakAfter).toBeNull();
+
+    for (const bad of [{ ...before, id: '../unsafe' }, { ...before, ordinal: 65536 }, { ...before, ordinal: 0.5 }]) {
+      expect(() => supportedSchema.nodeFromJSON({
+        type: 'paragraph', attrs: { insertedBreakBefore: bad }
+      })).toThrow('unsupported tracked paragraph boundary');
+    }
+  });
+
   it('contains only word-core inline mark projections', () => {
     expect(Object.keys(supportedSchema.marks).sort()).toEqual([
       'bold',

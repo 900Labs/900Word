@@ -2,6 +2,16 @@ import { describe, expect, it } from 'vitest';
 import { localeDirection, translate } from './i18n';
 
 describe('i18n', () => {
+  it('explains paste, review limits and Writer updates in each editor language', () => {
+    for (const locale of ['es-ES', 'ar']) {
+      for (const key of ['pastePlainText', 'pasteTitle', 'pasteLabel', 'pasteRecording', 'reviewPasteLimit',
+        'reviewDropLimit', 'reviewBoundaryLimit', 'writerIndexHint', 'acceptAll', 'rejectAll', 'recordChanges'] as const) {
+        expect(translate(locale, key)).not.toBe(translate('en-US', key));
+      }
+      expect(translate(locale, 'pasteHint', { shortcut: 'Ctrl+V' })).toContain('Ctrl+V');
+    }
+  });
+
   it('localizes contents and session history controls in both non-English locales', () => {
     expect(translate('es-ES', 'editContents')).toBe('Editar índice');
     expect(translate('es-ES', 'restoreRevision')).toBe('Restaurar');

@@ -1765,10 +1765,9 @@ fn import_image_into_session(
         alt_text: Some("Image".to_string()),
     });
 
-    let mut document = session.document.clone();
     session
         .undo
-        .apply_mutation(&mut document, move |document| {
+        .apply_mutation(&mut session.document, move |document| {
             let target_section = section_index.unwrap_or(0);
             let section_len = document
                 .sections
@@ -1804,8 +1803,10 @@ fn import_image_into_session(
                 block,
             })
         })
-        .map_err(|_| "image could not be inserted".to_string())?;
-    session.document = document;
+        .map_err(|error| match error {
+            DocumentError::InvalidTrackedParagraphBreak { .. } => error.to_string(),
+            _ => "image could not be inserted".to_string(),
+        })?;
     session.dirty = true;
     Ok(session.document.clone())
 }
@@ -3085,6 +3086,58 @@ mod tests {
         assert!(document.assets.is_empty());
         assert_eq!(document.sections[0].blocks.len(), 1);
         assert!(!matches!(document.sections[0].blocks[0], Block::Image(_)));
+    }
+
+    #[test]
+    fn image_and_contents_insertions_cannot_detach_a_pending_paragraph_break() {
+        use word_core::{ParagraphBreakSide, TrackedChange, TrackedChangeKind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let image_path = dir.path().join("generated.png");
+        fs::write(&image_path, tiny_png()).unwrap();
+
+        let mut session = DocumentSession::default();
+        let insertion = TrackedChange::new(TrackedChangeKind::Insertion);
+        let Block::Paragraph(mut left) = paragraph_block("First paragraph") else {
+            unreachable!();
+        };
+        left.inlines.push(Inline::tracked_paragraph_break(
+            insertion.clone(),
+            0,
+            ParagraphBreakSide::After,
+        ));
+        let Block::Paragraph(mut right) = paragraph_block("Second paragraph") else {
+            unreachable!();
+        };
+        right.inlines.insert(
+            0,
+            Inline::tracked_paragraph_break(insertion, 0, ParagraphBreakSide::Before),
+        );
+        session.document.sections[0].blocks = vec![Block::Paragraph(left), Block::Paragraph(right)];
+
+        let original = session.document.clone();
+        let contents_error = session
+            .apply_commands(vec![DocumentCommand::InsertOrUpdateTableOfContents {
+                section_index: 0,
+                block_index: 1,
+            }])
+            .unwrap_err();
+        assert!(contents_error.contains("recorded paragraph break"));
+        let image_error =
+            import_image_into_session(&mut session, &image_path, Some(0), Some(1)).unwrap_err();
+        assert!(image_error.contains("recorded paragraph break"));
+        assert_eq!(session.document, original);
+        assert!(!session.dirty);
+        assert!(session.list_history().is_empty());
+        let native_bytes = write_native_odt_bytes(&session.document).unwrap();
+        let reopened = word_odf::read_odt_bytes(&native_bytes).unwrap();
+        assert_eq!(reopened.sections[0].blocks, original.sections[0].blocks);
+
+        import_image_into_session(&mut session, &image_path, Some(0), Some(2)).unwrap();
+        assert!(session.dirty);
+        assert_eq!(session.document.assets.len(), 1);
+        session.undo.undo(&mut session.document).unwrap();
+        assert_eq!(session.document, original);
     }
 
     #[test]

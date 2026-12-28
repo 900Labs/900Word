@@ -25,6 +25,11 @@
       return bad;
     });
   });
+  let customRows = $derived(!refresh && (rows.length !== headings.length || rows.some((row, i) => {
+    const heading = headings[i];
+    return heading.target_block_index !== row.target_block_index || heading.level !== row.level ||
+      heading.text !== row.text.trim();
+  })));
   let invalidText = $derived(!validContentsText(title, 120) || rows.some(row => !validContentsText(row.text, 240)));
   let invalid = $derived(invalidText || broken.some(Boolean) || rows.length > contentsLimit);
 
@@ -74,13 +79,16 @@
 </script>
 
 <dialog bind:this={dialog} class="editing-dialog contents-dialog" class:large class:contrast
-  lang={locale} dir={localeDirection(locale)} aria-labelledby="contents-heading" aria-describedby="contents-help"
+  lang={locale} dir={localeDirection(locale)} aria-labelledby="contents-heading" aria-describedby={customRows ? 'contents-help writer-index-hint' : 'contents-help'}
   onclose={finish} onkeydown={navigateDialog}>
   <header>
     <h2 id="contents-heading">{translate(locale, refresh ? 'refreshContents' : 'editContents')}</h2>
     <p id="contents-help">{translate(locale, refresh ? 'refreshHint' : 'contentsHint')}</p>
   </header>
   <div class="draft-scroll">
+    {#if customRows}
+      <p class="privacy-note" id="writer-index-hint">{translate(locale, 'writerIndexHint')}</p>
+    {/if}
     <label for="contents-title">{translate(locale, 'contentsTitle')}</label>
     <input id="contents-title" dir="auto" bind:this={input} bind:value={title} aria-invalid={!validContentsText(title, 120)} />
     {#each rows as row, i (row)}

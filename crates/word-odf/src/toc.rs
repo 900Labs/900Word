@@ -1,16 +1,20 @@
 use super::{
     decode_general_ref, escape_xml, sanitize_bookmark_id, section_is_visible, xml_error, OdtError,
-    ParseState,
+    ParseState, OFFICE_NAMESPACE, STYLE_NAMESPACE,
 };
 use quick_xml::{
     events::{BytesStart, Event},
     name::{Namespace, NamespaceResolver, ResolveResult},
     NsReader, XmlVersion,
 };
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 use word_core::{
-    Block, Document, Heading, TableOfContents, TableOfContentsEntry, MAX_TABLE_OF_CONTENTS_ENTRIES,
-    MAX_TABLE_OF_CONTENTS_ENTRY_TEXT_CHARS, MAX_TABLE_OF_CONTENTS_TITLE_CHARS,
+    Block, Document, Heading, TableOfContents, TableOfContentsEntry, TrackedChangeKind,
+    MAX_TABLE_OF_CONTENTS_ENTRIES, MAX_TABLE_OF_CONTENTS_ENTRY_TEXT_CHARS,
+    MAX_TABLE_OF_CONTENTS_TITLE_CHARS,
 };
 
 const TEXT: Namespace<'static> = Namespace(b"urn:oasis:names:tc:opendocument:xmlns:text:1.0");
@@ -20,6 +24,40 @@ const ENTRY_STYLES: [&str; 3] = ["Word900TOCLevel1", "Word900TOCLevel2", "Word90
 const OUTLINE_NAME: &str = "Word900Contents";
 const MANUAL_NAME: &str = "Word900ManualContents";
 const MAX_INDEX_TEMPLATES: usize = 10;
+
+pub(super) fn writer_heading_alias(value: &str) -> bool {
+    let Some((index, reference)) = value
+        .strip_prefix("__RefHeading___Toc")
+        .and_then(|suffix| suffix.split_once('_'))
+    else {
+        return false;
+    };
+    [index, reference].into_iter().all(|number| {
+        !number.is_empty() && number.len() <= 20 && number.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+pub(super) fn is_writer_heading_marker(
+    start: &BytesStart<'_>,
+    resolver: &NamespaceResolver,
+) -> Result<bool, OdtError> {
+    Ok(text_name(start, resolver, b"bookmark-start")
+        && attribute(start, resolver, TEXT, b"name")?
+            .as_deref()
+            .is_some_and(writer_heading_alias))
+}
+
+pub(super) fn neutral_writer_index_tabs(
+    start: &BytesStart<'_>,
+    resolver: &NamespaceResolver,
+    parent: Option<&str>,
+) -> Result<bool, OdtError> {
+    let (namespace, local) = resolver.resolve_element(start.name());
+    Ok(parent.is_some_and(|parent| ENTRY_STYLES.contains(&parent))
+        && namespace == ResolveResult::Bound(STYLE_NAMESPACE)
+        && local.as_ref() == b"tab-stops"
+        && only_style_attributes(start, resolver, &[])?)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -122,6 +160,290 @@ struct Row {
     title: bool,
     style: String,
     link: Option<String>,
+}
+
+impl Row {
+    fn writer_alias(&self) -> Option<&str> {
+        self.link
+            .as_deref()?
+            .strip_prefix('#')
+            .filter(|value| writer_heading_alias(value))
+    }
+}
+
+#[derive(Debug, Default)]
+struct WriterAlias {
+    starts: usize,
+    ends: usize,
+    target: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct HeadingRange {
+    alias: Option<String>,
+    bookmark: Option<String>,
+    closed: bool,
+    invalid: bool,
+}
+
+impl HeadingRange {
+    fn marker(&mut self, kind: &[u8], name: &str, requested: bool) {
+        match (kind, requested) {
+            (b"bookmark", false) if sanitize_bookmark_id(name).as_deref() == Some(name) => {
+                self.invalid |= self.bookmark.replace(name.to_owned()).is_some();
+            }
+            (b"bookmark-start", true) => {
+                self.invalid |= self.alias.replace(name.to_owned()).is_some();
+            }
+            (b"bookmark-end", true) => {
+                self.invalid |= self.closed || self.alias.as_deref() != Some(name);
+                self.closed = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn mark_text(&mut self) {
+        // Generated Writer ranges enclose the visible heading text itself.
+        self.invalid |= self.alias.is_none() || self.closed;
+    }
+}
+
+#[derive(Default)]
+struct WriterRefresh {
+    aliases: BTreeMap<String, WriterAlias>,
+    styles: BTreeMap<String, Option<String>>,
+}
+
+impl WriterRefresh {
+    fn read(content: &str, rows: &[Row]) -> Result<Self, OdtError> {
+        let mut result = Self::default();
+        let row_styles: BTreeSet<_> = rows.iter().map(|row| row.style.as_str()).collect();
+        for alias in rows.iter().filter_map(Row::writer_alias) {
+            result.aliases.entry(alias.to_owned()).or_default();
+        }
+        let mut reader = NsReader::from_str(content);
+        let mut depth = 0_usize;
+        let mut body_scope = 0_usize;
+        let mut automatic_styles = false;
+        let mut heading: Option<HeadingRange> = None;
+        loop {
+            let event = next_event(&mut reader)?;
+            match event {
+                Event::Start(ref tag) | Event::Empty(ref tag) => {
+                    let empty = matches!(event, Event::Empty(_));
+                    let resolver = reader.resolver();
+                    let (ns, name) = resolver.resolve_element(tag.name());
+                    let local = name.as_ref();
+                    if !empty && ns == ResolveResult::Bound(OFFICE_NAMESPACE) {
+                        let expected: [&[u8]; 3] = [b"document-content", b"body", b"text"];
+                        if depth == body_scope && body_scope < 3 && local == expected[body_scope] {
+                            body_scope += 1;
+                        } else if depth == 1 && body_scope == 1 && local == b"automatic-styles" {
+                            automatic_styles = true;
+                        }
+                    }
+                    if automatic_styles
+                        && depth == 2
+                        && ns == ResolveResult::Bound(STYLE_NAMESPACE)
+                        && local == b"style"
+                    {
+                        if let Some(style) = attribute(tag, resolver, STYLE_NAMESPACE, b"name")?
+                            .filter(|value| row_styles.contains(value.as_str()))
+                        {
+                            let parent = if empty {
+                                None
+                            } else {
+                                writer_row_style(&mut reader, tag)?
+                            };
+                            let prior = result.styles.insert(style.clone(), parent);
+                            if prior.is_some() {
+                                result.styles.insert(style, None);
+                            }
+                            continue;
+                        }
+                    }
+                    if body_scope == 3
+                        && depth == 3
+                        && !empty
+                        && ns == ResolveResult::Bound(TEXT)
+                        && local == b"h"
+                        && section_is_visible(tag)?
+                    {
+                        heading = Some(HeadingRange::default());
+                    } else if ns == ResolveResult::Bound(TEXT)
+                        && matches!(local, b"bookmark" | b"bookmark-start" | b"bookmark-end")
+                    {
+                        if let Some(bookmark) = attribute(tag, resolver, TEXT, b"name")? {
+                            let requested = result.aliases.get_mut(&bookmark);
+                            if let Some(alias) = requested {
+                                match (local, empty) {
+                                    (b"bookmark-start", true) => alias.starts += 1,
+                                    (b"bookmark-end", true) => alias.ends += 1,
+                                    _ => {
+                                        // A point bookmark or malformed duplicate is ambiguous.
+                                        alias.starts += 2;
+                                    }
+                                }
+                            }
+                            if let Some(heading) = heading.as_mut().filter(|_| depth == 4 && empty)
+                            {
+                                heading.marker(local, &bookmark, writer_heading_alias(&bookmark));
+                            }
+                        }
+                    }
+                    if !empty {
+                        depth += 1;
+                    }
+                }
+                Event::End(_) => {
+                    depth = depth.saturating_sub(1);
+                    body_scope = body_scope.min(depth);
+                    if depth == 1 {
+                        automatic_styles = false;
+                    } else if depth == 3 {
+                        if let Some(heading) = heading.take() {
+                            if heading.closed && !heading.invalid {
+                                if let (Some(alias), Some(bookmark)) =
+                                    (heading.alias, heading.bookmark)
+                                {
+                                    if let Some(binding) = result.aliases.get_mut(&alias) {
+                                        binding.target = Some(bookmark);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Event::Text(text) if !text.iter().all(u8::is_ascii_whitespace) => {
+                    if let Some(heading) = heading.as_mut() {
+                        heading.mark_text();
+                    }
+                }
+                Event::GeneralRef(_) | Event::CData(_) => {
+                    if let Some(heading) = heading.as_mut() {
+                        heading.mark_text();
+                    }
+                }
+                Event::Eof => return Ok(result),
+                _ => {}
+            }
+        }
+    }
+
+    fn target(&self, alias: &str) -> Option<&str> {
+        self.aliases.get(alias).and_then(|binding| {
+            (binding.starts == 1 && binding.ends == 1)
+                .then_some(binding.target.as_deref())
+                .flatten()
+        })
+    }
+
+    fn keep_visible_links(&self, blocks: &mut [Block], range: Range<usize>, rows: &[Row]) {
+        let mut counts: BTreeMap<_, usize> = rows
+            .iter()
+            .filter_map(|row| self.target(row.writer_alias()?))
+            .map(|target| (target, 0))
+            .collect();
+        count_matching_bookmarks(blocks, &mut counts);
+        let headings: BTreeSet<_> = blocks
+            .iter()
+            .filter_map(|block| {
+                let Block::Heading(heading) = block else {
+                    return None;
+                };
+                let bookmark = heading.bookmark_id.as_deref()?;
+                let (&target, &count) = counts.get_key_value(bookmark)?;
+                (count == 1 && (1..=3).contains(&heading.level)).then_some(target)
+            })
+            .collect();
+        for (block, row) in blocks[range].iter_mut().zip(rows) {
+            let Some(target) = row.writer_alias().and_then(|alias| self.target(alias)) else {
+                continue;
+            };
+            if !headings.contains(target) || plain_row(block, None).is_none() {
+                continue;
+            }
+            if let Block::Paragraph(paragraph) = block {
+                let href = format!("#{target}");
+                for inline in &mut paragraph.inlines {
+                    inline.link = Some(href.clone());
+                }
+            }
+        }
+    }
+}
+
+fn writer_row_style(
+    reader: &mut NsReader<&[u8]>,
+    tag: &BytesStart<'_>,
+) -> Result<Option<String>, OdtError> {
+    let resolver = reader.resolver();
+    let mut valid = attribute(tag, resolver, STYLE_NAMESPACE, b"family")?.as_deref()
+        == Some("paragraph")
+        && only_style_attributes(tag, resolver, &[b"name", b"family", b"parent-style-name"])?;
+    let parent = attribute(tag, resolver, STYLE_NAMESPACE, b"parent-style-name")?;
+    let mut stage = 0;
+    let mut in_properties = false;
+    loop {
+        match next_event(reader)? {
+            Event::Start(tag) => {
+                let resolver = reader.resolver();
+                let (ns, local) = resolver.resolve_element(tag.name());
+                if stage == 0
+                    && ns == ResolveResult::Bound(STYLE_NAMESPACE)
+                    && local.as_ref() == b"paragraph-properties"
+                    && only_style_attributes(&tag, resolver, &[])?
+                {
+                    stage = 1;
+                    in_properties = true;
+                } else {
+                    valid = false;
+                    skip(reader, &tag)?;
+                }
+            }
+            Event::Empty(tag) => {
+                let resolver = reader.resolver();
+                let (ns, local) = resolver.resolve_element(tag.name());
+                if stage == 1
+                    && ns == ResolveResult::Bound(STYLE_NAMESPACE)
+                    && local.as_ref() == b"tab-stops"
+                    && only_style_attributes(&tag, resolver, &[])?
+                {
+                    stage = 2;
+                } else {
+                    valid = false;
+                }
+            }
+            Event::End(_) if in_properties => {
+                valid &= stage == 2;
+                stage = 3;
+                in_properties = false;
+            }
+            Event::End(_) => return Ok((valid && stage == 3).then_some(parent).flatten()),
+            Event::Text(text) if text.iter().all(u8::is_ascii_whitespace) => {}
+            Event::Eof => return Err(unexpected_eof()),
+            _ => valid = false,
+        }
+    }
+}
+
+fn only_style_attributes(
+    tag: &BytesStart<'_>,
+    resolver: &NamespaceResolver,
+    allowed: &[&[u8]],
+) -> Result<bool, OdtError> {
+    for attribute in tag.attributes().with_checks(true) {
+        let attribute = attribute.map_err(|error| xml_error("content.xml", error))?;
+        if attribute.key.as_namespace_binding().is_some() {
+            continue;
+        }
+        let (ns, local) = resolver.resolve_attribute(attribute.key);
+        if ns != ResolveResult::Bound(STYLE_NAMESPACE) || !allowed.contains(&local.as_ref()) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub(super) fn is_index(start: &BytesStart<'_>, resolver: &NamespaceResolver) -> bool {
@@ -375,6 +697,7 @@ fn read_body(
     let mut depth = 1;
     let mut in_title = false;
     let mut seen_title = false;
+    let mut in_link = false;
     let mut valid = true;
     let mut rows: Vec<Row> = Vec::new();
     loop {
@@ -418,8 +741,11 @@ fn read_body(
                         } else {
                             valid = false;
                         }
+                        in_link = !empty;
                     } else if !(depth > row_depth && empty && text_name(tag, resolver, b"s")) {
                         valid = false;
+                    } else {
+                        valid &= in_title || in_link;
                     }
                     if empty {
                         state.empty(tag, reader.buffer_position(), resolver)?;
@@ -439,6 +765,9 @@ fn read_body(
                 if depth == 1 && in_title {
                     in_title = false;
                 } else {
+                    if depth == 2 {
+                        in_link = false;
+                    }
                     state.end(end.name().as_ref())?;
                 }
             }
@@ -446,12 +775,14 @@ fn read_body(
                 let value = text
                     .xml10_content()
                     .map_err(|error| xml_error("content.xml", error))?;
+                valid &= state.active_text.is_none() || in_title || in_link || value.is_empty();
                 state.text(&value);
             }
             Event::CData(text) => {
                 let value = text
                     .xml10_content()
                     .map_err(|error| xml_error("content.xml", error))?;
+                valid &= state.active_text.is_none() || in_title || in_link || value.is_empty();
                 state.text(&value);
             }
             Event::GeneralRef(reference) => {
@@ -459,6 +790,7 @@ fn read_body(
                     .xml10_content()
                     .map_err(|error| xml_error("content.xml", error))?;
                 if let Some(value) = decode_general_ref(&decoded) {
+                    valid &= state.active_text.is_none() || in_title || in_link || value.is_empty();
                     state.text(&value);
                 } else {
                     valid = false;
@@ -471,23 +803,38 @@ fn read_body(
 }
 
 impl Candidate {
-    pub(super) fn promote(self, blocks: &mut Vec<Block>) -> bool {
+    pub(super) fn promote(self, blocks: &mut Vec<Block>, content: &str) -> Result<bool, OdtError> {
         if blocks
             .iter()
             .any(|block| matches!(block, Block::TableOfContents(_)))
         {
-            return false;
+            return Ok(false);
         }
-        let Some(entries) = self.visible_entries(blocks) else {
-            return false;
+        let rows = self.rows.get(1..).unwrap_or_default();
+        let has_writer_aliases = rows.iter().any(|row| row.writer_alias().is_some());
+        let refreshed = if has_writer_aliases {
+            Some(WriterRefresh::read(content, rows)?)
+        } else {
+            None
         };
-        let valid = match self.mode {
-            Mode::Outline => outline(blocks, self.source.depth).as_deref() == Some(&entries),
-            Mode::Manual => valid_targets(blocks, &entries),
+        let entries = self
+            .visible_entries(blocks, refreshed.as_ref())
+            .filter(|entries| match (self.mode, has_writer_aliases) {
+                (Mode::Manual, false) => valid_targets(blocks, entries),
+                _ => outline(blocks, self.source.depth).as_deref() == Some(entries.as_slice()),
+            });
+        let Some(entries) = entries else {
+            if let Some(refreshed) = refreshed {
+                if self.range.start < self.range.end {
+                    refreshed.keep_visible_links(
+                        blocks,
+                        self.range.start + 1..self.range.end,
+                        rows,
+                    );
+                }
+            }
+            return Ok(false);
         };
-        if !valid {
-            return false;
-        }
         blocks.splice(
             self.range,
             [Block::TableOfContents(TableOfContents {
@@ -495,10 +842,14 @@ impl Candidate {
                 entries,
             })],
         );
-        true
+        Ok(true)
     }
 
-    fn visible_entries(&self, blocks: &[Block]) -> Option<Vec<TableOfContentsEntry>> {
+    fn visible_entries(
+        &self,
+        blocks: &[Block],
+        refreshed: Option<&WriterRefresh>,
+    ) -> Option<Vec<TableOfContentsEntry>> {
         let visible = blocks.get(self.range.clone())?;
         let (title, rows) = visible.split_first()?;
         let (title_role, row_roles) = self.rows.split_first()?;
@@ -516,14 +867,24 @@ impl Candidate {
                     return None;
                 }
                 let href = role.link.as_deref()?;
-                let id = href.strip_prefix('#')?;
-                let target_bookmark_id =
-                    sanitize_bookmark_id(id).filter(|normalized| normalized == id)?;
+                let (target_bookmark_id, row_style, link) = if let Some(refreshed) = refreshed {
+                    let target = refreshed.target(role.writer_alias()?)?.to_owned();
+                    let style = match refreshed.styles.get(&role.style) {
+                        Some(parent) => parent.as_deref()?,
+                        None => &role.style,
+                    };
+                    (target, style, None)
+                } else {
+                    let id = href.strip_prefix('#')?;
+                    let bookmark =
+                        sanitize_bookmark_id(id).filter(|normalized| normalized == id)?;
+                    (bookmark, role.style.as_str(), Some(href))
+                };
                 let level = self.source.entry_styles[..usize::from(self.source.depth)]
                     .iter()
-                    .position(|style| style == &role.style)? as u8
+                    .position(|style| style == row_style)? as u8
                     + 1;
-                let text = plain_row(row, Some(href))?;
+                let text = plain_row(row, link)?;
                 bounded_text(&text, MAX_TABLE_OF_CONTENTS_ENTRY_TEXT_CHARS).then_some(
                     TableOfContentsEntry {
                         level,
@@ -583,7 +944,10 @@ fn outline(blocks: &[Block], depth: u8) -> Option<Vec<TableOfContentsEntry>> {
             || inlines.iter().any(|inline| {
                 inline.field.is_some()
                     || inline.note_reference.is_some()
-                    || inline.tracked_change.is_some()
+                    || inline
+                        .tracked_change
+                        .as_ref()
+                        .is_some_and(|change| change.kind != TrackedChangeKind::Insertion)
             })
         {
             return None;
