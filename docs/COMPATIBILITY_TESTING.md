@@ -119,3 +119,40 @@ After the automated Save As attempt timed out, Word’s native Save As dialog wr
 The subsequent native ODT reopen preserved the two revisions and plain separator without further warnings. It retained the losses already present after DOCX import. This checks one generated copy. Visual layout, repair prompts, PDF output and the full interactive matrix remain open.
 
 A separate control converted the original DOCX directly to ODT. It exposed a reader bug that marked a plain separator as inserted. Closing a body span now ends its revision context. A fresh conversion and reopen preserved both revisions with a plain separator and no warnings. Existing files that explicitly mark the wrong text still need review.
+
+## Sprint 083 DOCX save-back
+
+On 28 December 2026, two applications saved separate DOCX copies of the generated sample on macOS 27.3 arm64. The regenerated source at `2abc751c2c` matched the input byte for byte. The [fidelity tests](../crates/word-fixtures/tests/docx_fidelity.rs) compare the imported model, a native ODT save and reopen, and a DOCX re-export and reimport.
+
+| Check | Word 16.118.1 for Mac | LibreOfficeDev 26.8.0.0.alpha0 `2c87e51e` |
+| --- | --- | --- |
+| Save As | Opened read-only and saved a new copy in the updated format. Word warned that layout could change. No repair prompt appeared. The original stayed unchanged. | Headless Writer used a separate profile and the Office Open XML Text filter. Interactive dialogs were outside this check. |
+| Footer | Live page number, page count and date. | Live page number and page count. Writer added a date format switch. The displayed date survived as text. |
+| Contents | Title and three entries at levels 1, 2 and 2, each linked to its heading. | Same three links, levels and title. |
+| Picture | Centered with an attached caption, original PNG, alternative text and 125% scale. | Same result, with no duplicate caption paragraph. |
+| Table | All nine cells in order, matching presentation and 25% / 25% / 50% columns. | Same values and proportions. |
+| Comments and warnings | Body and anchor survived. No import warnings. | Body and anchor survived. Import reported `docx_even_page_regions_ignored` and `docx_field_degraded`. |
+
+Both files contained a `2268/2268/4536` grid in twips. The earlier [Sprint 082 copy](#sprint-082-word-diagnostic) already contained `656/1199/3217`. Its page number, contents and picture presentation now import correctly, but its saved proportions still map to `129/237/634` per mille. The importer cannot infer the previous dimensions.
+
+Word displayed one page with the header, contents, caption, table, review marks, footnote and footer. The second-level task lacked a visible number although the returned list retained levels 1, 2 and 1. Image placement was checked in the model because the sample uses a transparent pixel. The full interactive matrix, including visual layout, remains open.
+
+### Repeat these checks
+
+Run the following from the repository root. Use only the generated sample and save each copy under a new name in the ignored output directory.
+
+```sh
+cargo run --locked -p word-fixtures --example generate_compatibility_artifacts -- target/compatibility
+cargo test --locked -p word-fixtures --test docx_fidelity
+```
+
+Open `900word-compatibility-sample.docx` in Word and choose Save As to create `word-copy.docx` in the updated DOCX format. For Writer, open the same original, save `writer-copy.docx` as Office Open XML Text and substitute the displayed footer date below. The opt-in tests target the versions and outcomes above. Run either command independently.
+
+```sh
+WORD_GENERATED_DOCX_COPY=target/compatibility/word-copy.docx \
+  cargo test --locked -p word-fixtures --test docx_fidelity generated_word_save_as -- --ignored
+WRITER_GENERATED_DOCX_COPY=target/compatibility/writer-copy.docx WRITER_CACHED_DATE='12/28/26' \
+  cargo test --locked -p word-fixtures --test docx_fidelity generated_writer_save_as -- --ignored
+```
+
+Keep the copies local. If an application update changes a result, compare the emitted field instructions, style IDs and grid with the original before revising the expectations.

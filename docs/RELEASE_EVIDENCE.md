@@ -121,3 +121,17 @@ Three debug workflow runs used one CPU, 1 GiB RAM and no swap. Median time to re
 | 27 ms | 24 ms | 18 ms | 73 ms |
 
 Memory includes the display server, D-Bus and WebKit processes. Timings include polling and substitute picker responses on a small generated document. These checks cannot establish performance on an older physical machine. Signing for Windows and macOS, hands-on Windows checks and physical older hardware are deferred.
+
+## Sprint 083 document fidelity
+
+On 28 December 2026 the [document fidelity changes](sprints/sprint-083-document-fidelity.md) were checked at `2abc751c2c8f8e36cc2fc5d30164aed5741ca506`. The [compatibility diagnostic](COMPATIBILITY_TESTING.md#sprint-083-docx-save-back) records exactly which generated files and application versions were exercised.
+
+| Environment | Result |
+| --- | --- |
+| Clean macOS 27.3 arm64 clone, Rust 1.92.0, Node 22.22.3 | `npm run verify:release-candidate` passed 432 Rust tests and 223 frontend tests. The two opt-in external-copy tests were skipped by default and both passed separately. Strict workspace Clippy passed with all targets. |
+| macOS, Rust 1.88.0 | `cargo +1.88.0 test --offline --locked -p word-docx -p word-odf -p word-fixtures -- --include-ignored` passed 192 tests with both generated external copies supplied. |
+| Debian 12 arm64, Rust 1.94.0 | `cargo test --locked --offline -p word-docx -p word-odf -p word-fixtures` passed 190 tests without network access. The two external copies were omitted. |
+
+The first macOS verification stopped when npm aborted at the build step. The standalone build and a complete rerun with four build jobs and four test threads passed. Vite retained its large-chunk warning. Cargo audit reported nine allowed warnings, Cargo deny passed and npm audit found zero vulnerabilities.
+
+These are local source checks. They do not qualify a signed build, physical older hardware, Windows desktop behavior or a full office-suite compatibility matrix.

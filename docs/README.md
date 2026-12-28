@@ -9,6 +9,7 @@ Start with the root [README](../README.md) for product overview and source-build
 - [080 · Output and source qualification](sprints/sprint-080-output-qualification.md)
 - [081 · Native quit, printing and cross-platform acceptance](sprints/sprint-081-native-acceptance.md)
 - [082 · Windows runtime, file selection and keyboard access](sprints/sprint-082-windows-acceptance.md)
+- [083 · Document compatibility and round-trip fidelity](sprints/sprint-083-document-fidelity.md)
 
 ## Build, Release, And Validation
 

@@ -739,3 +739,7 @@ Merged after v0.1.0. See the [hardening record](sprints/sprint-077-security-hard
 ## Sprint 082 — Windows runtime, file selection and keyboard access
 
 [Platform acceptance](sprints/sprint-082-windows-acceptance.md) covers Windows startup, Ctrl+P routing, print cancellation and failed saves, plus AppKit and GTK file selection, native keyboard accessibility and a [Word save-back diagnostic](COMPATIBILITY_TESTING.md#sprint-082-word-diagnostic). Development continues with hosted Windows checks and repeatable Linux resource limits. Hands-on Windows testing, older physical hardware and Windows and macOS signing are deferred.
+
+## Sprint 083 — Document compatibility and round-trip fidelity
+
+[DOCX round trips](sprints/sprint-083-document-fidelity.md) cover live page fields, generated contents, picture captions and alignment, and explicit column proportions after an office application saves a copy. [The sample checks](COMPATIBILITY_TESTING.md#sprint-083-docx-save-back) also cover conversion to native ODT and back to DOCX. Follow-up work includes visible nested numbering and formatted dates.
