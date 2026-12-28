@@ -17,9 +17,19 @@ permissions:
 
 jobs:
   native-workflow:
-    name: Native editing workflow / macOS
-    runs-on: macos-latest
+    name: Native editing workflow / ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macOS
+            runner: macos-latest
+          - platform: Linux
+            runner: ubuntu-22.04
+          - platform: Windows
+            runner: windows-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v6
@@ -27,10 +37,40 @@ jobs:
           node-version: 24
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux dependencies for Tauri and Xvfb
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            dbus \
+            xauth \
+            xdotool \
+            xvfb
       - run: npm ci
       - run: npm run build
       - name: Edit, protect, save and reopen generated documents
+        if: runner.os != 'Linux'
         run: cargo run --locked -p nine-hundred-word --features tauri/custom-protocol --example native_workflow
+      - name: Edit, protect, save and reopen generated documents under Xvfb
+        if: runner.os == 'Linux'
+        run: dbus-run-session -- xvfb-run -a cargo run --locked -p nine-hundred-word --features tauri/custom-protocol --example native_workflow
+      - name: Protect drafts during AppKit termination
+        if: runner.os == 'macOS'
+        run: cargo run --locked -p nine-hundred-word --features tauri/custom-protocol --example native_workflow -- --quit-test
+      - name: Check and cancel native print sheets
+        if: runner.os == 'macOS'
+        run: cargo run --locked -p nine-hundred-word --features tauri/custom-protocol --example native_print
+      - name: Check and cancel GTK print dialogs
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked -p nine-hundred-word --features tauri/custom-protocol --example native_print
+          python3 scripts/check-linux-print.py target/debug/examples/native_print
 
   quality-gate:
     name: Quality Gate
