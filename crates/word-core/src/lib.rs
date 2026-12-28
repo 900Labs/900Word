@@ -2,7 +2,44 @@ use jiff::{civil::Date, tz::Offset, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
+use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
+
+/// Reads the dimensions from a JPEG frame header before the first scan.
+pub fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut remaining = bytes.strip_prefix(&[0xFF, 0xD8])?;
+    loop {
+        remaining = remaining.strip_prefix(&[0xFF])?;
+        // A marker may be preceded by any number of FF fill bytes.
+        while let Some(rest) = remaining.strip_prefix(&[0xFF]) {
+            remaining = rest;
+        }
+        let (&marker, rest) = remaining.split_first()?;
+        remaining = rest;
+        match marker {
+            0x00 | 0xD8..=0xDA => return None,
+            0x01 | 0xD0..=0xD7 => continue,
+            _ => {}
+        }
+        let length = usize::from(u16::from_be_bytes(remaining.first_chunk::<2>().copied()?));
+        if length < 2 {
+            return None;
+        }
+        let segment = remaining.get(..length)?;
+        if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
+            let &[_, _, _, y_high, y_low, x_high, x_low, components, ..] = segment else {
+                return None;
+            };
+            if components == 0 || length != 8 + 3 * usize::from(components) {
+                return None;
+            }
+            let width = u32::from(u16::from_be_bytes([x_high, x_low]));
+            let height = u32::from(u16::from_be_bytes([y_high, y_low]));
+            return (width != 0 && height != 0).then_some((width, height));
+        }
+        remaining = &remaining[length..];
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Document {
@@ -55,7 +92,7 @@ impl Document {
             }
         }
 
-        let word_count = text.split_whitespace().count();
+        let word_count = count_words(&text);
         let character_count = text.chars().filter(|ch| !ch.is_control()).count();
 
         DocumentStats {
@@ -82,8 +119,62 @@ impl Document {
     }
 
     pub fn apply_command(&mut self, command: DocumentCommand) -> Result<(), DocumentError> {
+        self.apply_command_batch([command])
+    }
+
+    /// Applies a logical edit atomically, returning whether it changed the document.
+    pub fn apply_commands(
+        &mut self,
+        commands: Vec<DocumentCommand>,
+    ) -> Result<bool, DocumentError> {
+        let Some(candidate) = self.stage_commands(commands)? else {
+            return Ok(false);
+        };
+        *self = candidate;
+        Ok(true)
+    }
+
+    fn stage_commands(
+        &self,
+        commands: Vec<DocumentCommand>,
+    ) -> Result<Option<Self>, DocumentError> {
+        if commands.is_empty() {
+            return Ok(None);
+        }
+        let mut candidate = self.clone();
+        candidate.apply_command_batch(commands)?;
+        candidate.meta.modified_at = self.meta.modified_at;
+        if candidate == *self {
+            return Ok(None);
+        }
+        candidate.touch();
+        Ok(Some(candidate))
+    }
+
+    fn apply_command_batch(
+        &mut self,
+        commands: impl IntoIterator<Item = DocumentCommand>,
+    ) -> Result<(), DocumentError> {
+        // A later command in the same edit may restore an anchor removed earlier.
+        let mut prune_references = false;
+        for command in commands {
+            self.apply_unpruned_command(command, &mut prune_references)?;
+        }
+        if prune_references {
+            self.prune_unanchored_comments();
+            self.prune_unreferenced_notes();
+        }
+        Ok(())
+    }
+
+    fn apply_unpruned_command(
+        &mut self,
+        command: DocumentCommand,
+        prune_references: &mut bool,
+    ) -> Result<(), DocumentError> {
         match command {
             DocumentCommand::UpdateTitle { title } => {
+                let title = sanitize_model_text(&title);
                 validate_non_empty("title", &title)?;
                 self.meta.title = title;
                 self.touch();
@@ -102,9 +193,9 @@ impl Document {
                     return Err(DocumentError::BlockOutOfBounds { block_index });
                 }
                 normalize_comment_anchors_in_block(&mut block, 0);
+                sanitize_block_model_text(&mut block, 0);
                 section.blocks.insert(block_index, block);
-                self.prune_unanchored_comments();
-                self.prune_unreferenced_notes();
+                *prune_references = true;
                 self.touch();
                 Ok(())
             }
@@ -122,9 +213,9 @@ impl Document {
                     .get_mut(block_index)
                     .ok_or(DocumentError::BlockOutOfBounds { block_index })?;
                 normalize_comment_anchors_in_block(&mut block, 0);
+                sanitize_block_model_text(&mut block, 0);
                 *slot = block;
-                self.prune_unanchored_comments();
-                self.prune_unreferenced_notes();
+                *prune_references = true;
                 self.touch();
                 Ok(())
             }
@@ -140,8 +231,7 @@ impl Document {
                     return Err(DocumentError::BlockOutOfBounds { block_index });
                 }
                 section.blocks.remove(block_index);
-                self.prune_unanchored_comments();
-                self.prune_unreferenced_notes();
+                *prune_references = true;
                 self.touch();
                 Ok(())
             }
@@ -198,8 +288,11 @@ impl Document {
             DocumentCommand::UpdatePageRegion {
                 section_index,
                 region,
-                blocks,
+                mut blocks,
             } => {
+                for block in &mut blocks {
+                    sanitize_page_region_block_model_text(block);
+                }
                 let section = self
                     .sections
                     .get_mut(section_index)
@@ -231,19 +324,25 @@ impl Document {
                 Ok(())
             }
             DocumentCommand::AcceptTrackedChange { id } => {
-                self.resolve_tracked_change(&id, TrackedChangeResolution::Accept)
+                self.resolve_tracked_change(&id, TrackedChangeResolution::Accept)?;
+                *prune_references = true;
+                Ok(())
             }
             DocumentCommand::RejectTrackedChange { id } => {
-                self.resolve_tracked_change(&id, TrackedChangeResolution::Reject)
+                self.resolve_tracked_change(&id, TrackedChangeResolution::Reject)?;
+                *prune_references = true;
+                Ok(())
             }
             DocumentCommand::AcceptAllTrackedChanges => {
                 if self.resolve_all_tracked_changes(TrackedChangeResolution::Accept) {
+                    *prune_references = true;
                     self.touch();
                 }
                 Ok(())
             }
             DocumentCommand::RejectAllTrackedChanges => {
                 if self.resolve_all_tracked_changes(TrackedChangeResolution::Reject) {
+                    *prune_references = true;
                     self.touch();
                 }
                 Ok(())
@@ -264,9 +363,9 @@ impl Document {
                 if self.notes.len() >= MAX_NOTES {
                     return Err(DocumentError::TooManyNotes { max: MAX_NOTES });
                 }
-                let body = validate_note_body(&body)?;
+                let body = validate_note_body(&sanitize_model_text(&body))?;
                 let label = match label {
-                    Some(label) => validate_note_label(&label)?,
+                    Some(label) => validate_note_label(&sanitize_model_text(&label))?,
                     None => self.next_note_label(kind),
                 };
                 self.insert_note_reference(
@@ -294,14 +393,14 @@ impl Document {
                 if !note_is_referenced_with_kind(&self.sections, &id, kind) {
                     return Err(DocumentError::NoteNotReferenced { id });
                 }
-                let body = validate_note_body(&body)?;
+                let body = validate_note_body(&sanitize_model_text(&body))?;
                 self.notes.insert(id.clone(), Note { id, kind, body });
                 self.touch();
                 Ok(())
             }
             DocumentCommand::UpdateNote { id, body } => {
                 let id = validate_note_id(&id)?;
-                let body = validate_note_body(&body)?;
+                let body = validate_note_body(&sanitize_model_text(&body))?;
                 let note = self
                     .notes
                     .get_mut(&id)
@@ -324,7 +423,8 @@ impl Document {
                 if self.comments.contains_key(&id) {
                     return Err(DocumentError::CommentAlreadyExists { id });
                 }
-                let body = validate_comment_body(&body)?;
+                let body = validate_comment_body(&sanitize_model_text(&body))?;
+                let author = author.map(|value| sanitize_model_text(&value));
                 let author = normalize_comment_author(author.as_deref())?;
                 if !collect_comment_anchor_ids(&self.sections).contains(&id) {
                     return Err(DocumentError::CommentNotAnchored { id });
@@ -380,8 +480,6 @@ impl Document {
         if !changed {
             return Err(DocumentError::TrackedChangeNotFound { id });
         }
-        self.prune_unanchored_comments();
-        self.prune_unreferenced_notes();
         self.touch();
         Ok(())
     }
@@ -390,10 +488,6 @@ impl Document {
         let mut changed = false;
         for section in &mut self.sections {
             changed |= resolve_all_tracked_changes_in_blocks(&mut section.blocks, resolution, 0);
-        }
-        if changed {
-            self.prune_unanchored_comments();
-            self.prune_unreferenced_notes();
         }
         changed
     }
@@ -955,7 +1049,7 @@ pub struct Inline {
 impl Inline {
     pub fn text(text: impl Into<String>) -> Self {
         Self {
-            text: text.into(),
+            text: sanitize_model_text(&text.into()),
             marks: Vec::new(),
             link: None,
             comment_ids: Vec::new(),
@@ -1439,7 +1533,21 @@ impl UndoStack {
         document: &mut Document,
         command: DocumentCommand,
     ) -> Result<(), DocumentError> {
-        self.apply_mutation(document, |document| document.apply_command(command))
+        self.apply_commands(document, vec![command]).map(|_| ())
+    }
+
+    /// Commits a logical edit as one undo step if it changes the document.
+    pub fn apply_commands(
+        &mut self,
+        document: &mut Document,
+        commands: Vec<DocumentCommand>,
+    ) -> Result<bool, DocumentError> {
+        let Some(candidate) = document.stage_commands(commands)? else {
+            return Ok(false);
+        };
+        let before = std::mem::replace(document, candidate);
+        self.record_mutation(before);
+        Ok(true)
     }
 
     pub fn apply_mutation<F>(
@@ -1452,12 +1560,16 @@ impl UndoStack {
     {
         let before = document.clone();
         mutation(document)?;
+        self.record_mutation(before);
+        Ok(())
+    }
+
+    fn record_mutation(&mut self, before: Document) {
         self.past.push(before);
         if self.past.len() > MAX_UNDO_ENTRIES {
             self.past.remove(0);
         }
         self.future.clear();
-        Ok(())
     }
 
     pub fn undo(&mut self, document: &mut Document) -> Result<(), DocumentError> {
@@ -1566,6 +1678,71 @@ fn validate_non_empty(field: &'static str, value: &str) -> Result<(), DocumentEr
     } else {
         Ok(())
     }
+}
+
+fn count_words(text: &str) -> usize {
+    let mut count = 0;
+    let mut in_word_run = false;
+    // Keep in sync with the desktop selection count. NFC makes decomposed syllables equivalent.
+    for ch in text.nfc() {
+        if is_thai_combining_mark(ch) {
+            continue;
+        }
+        if is_unspaced_script_word_char(ch) {
+            count += 1;
+            in_word_run = false;
+        } else if ch.is_whitespace() {
+            in_word_run = false;
+        } else if !in_word_run {
+            count += 1;
+            in_word_run = true;
+        }
+    }
+    count
+}
+
+fn is_unspaced_script_word_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{1100}'..='\u{11FF}'
+            | '\u{3040}'..='\u{309F}'
+            | '\u{30A0}'..='\u{30FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7AF}'
+    ) || is_thai_base_char(ch)
+}
+
+fn is_thai_base_char(ch: char) -> bool {
+    ('\u{0E00}'..='\u{0E7F}').contains(&ch) && !is_thai_combining_mark(ch)
+}
+
+fn is_thai_combining_mark(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0E31}' | '\u{0E34}'..='\u{0E3A}' | '\u{0E47}'..='\u{0E4E}'
+    )
+}
+
+fn sanitize_model_text(text: &str) -> String {
+    if !text.chars().any(is_disallowed_model_text_char) {
+        return text.to_string();
+    }
+    text.chars()
+        .filter(|ch| !is_disallowed_model_text_char(*ch))
+        .collect()
+}
+
+fn is_disallowed_model_text_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0}'..='\u{8}'
+            | '\u{B}'..='\u{C}'
+            | '\u{E}'..='\u{1F}'
+            | '\u{7F}'
+            | '\u{FFFE}'
+            | '\u{FFFF}'
+    )
 }
 
 pub fn sanitize_bookmark_id(value: &str) -> Option<String> {
@@ -1951,6 +2128,67 @@ fn normalize_inline_metadata(inlines: &mut [Inline]) {
                 .unwrap_or_else(|_| DEFAULT_TRACKED_CHANGE_AUTHOR.to_string());
         }
     }
+}
+
+fn sanitize_block_model_text(block: &mut Block, depth: usize) {
+    if depth > MAX_BLOCK_DEPTH {
+        return;
+    }
+    match block {
+        Block::Paragraph(paragraph) => sanitize_inline_model_text(&mut paragraph.inlines),
+        Block::Heading(heading) => sanitize_inline_model_text(&mut heading.inlines),
+        Block::TableOfContents(table_of_contents) => {
+            table_of_contents.title = sanitize_model_text(&table_of_contents.title);
+            for entry in &mut table_of_contents.entries {
+                entry.text = sanitize_model_text(&entry.text);
+            }
+        }
+        Block::List(list) => {
+            for item in &mut list.items {
+                for block in &mut item.blocks {
+                    sanitize_block_model_text(block, depth + 1);
+                }
+            }
+        }
+        Block::Table(table) => {
+            for row in &mut table.rows {
+                for cell in &mut row.cells {
+                    for block in &mut cell.blocks {
+                        sanitize_block_model_text(block, depth + 1);
+                    }
+                }
+            }
+        }
+        Block::Image(image) => {
+            if let Some(alt_text) = &mut image.alt_text {
+                *alt_text = sanitize_model_text(alt_text);
+            }
+            if let Some(caption) = &mut image.presentation.caption {
+                *caption = sanitize_model_text(caption);
+            }
+        }
+        Block::PageBreak => {}
+    }
+}
+
+fn sanitize_page_region_block_model_text(block: &mut PageRegionBlock) {
+    match block {
+        PageRegionBlock::Paragraph(paragraph) => sanitize_inline_model_text(&mut paragraph.inlines),
+    }
+}
+
+fn sanitize_inline_model_text(inlines: &mut Vec<Inline>) {
+    inlines.retain_mut(|inline| {
+        if inline.text.is_empty() {
+            return true;
+        }
+        inline.text.retain(|ch| !is_disallowed_model_text_char(ch));
+        !inline.text.is_empty()
+            || inline.note_reference.is_some()
+            || inline.field.is_some()
+            || inline.tracked_change.is_some()
+            || !inline.comment_ids.is_empty()
+    });
 }
 
 fn resolve_tracked_change_in_blocks(
@@ -2402,6 +2640,28 @@ mod tests {
     }
 
     #[test]
+    fn jpeg_dimensions_accepts_marker_fill_and_rejects_truncation() {
+        let frame = [
+            0xC0, 0x00, 0x0B, 0x08, 0x00, 0x0C, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00,
+        ];
+        let app = [0xE0, 0x00, 0x04, 0xFF, 0xC0];
+        for fill in [&[0xFF][..], &[0xFF, 0xFF, 0xFF][..]] {
+            let bytes = [&[0xFF, 0xD8], fill, &app, fill, &frame].concat();
+            assert_eq!(jpeg_dimensions(&bytes), Some((16, 12)));
+            for end in 0..bytes.len() {
+                assert_eq!(jpeg_dimensions(&bytes[..end]), None);
+            }
+        }
+
+        let mut malformed = [&[0xFF, 0xD8, 0xFF][..], &frame].concat();
+        malformed[5] = 0x0A;
+        assert_eq!(jpeg_dimensions(&malformed), None);
+
+        let after_end = [&[0xFF, 0xD8, 0xFF, 0xD9, 0xFF][..], &frame].concat();
+        assert_eq!(jpeg_dimensions(&after_end), None);
+    }
+
+    #[test]
     fn new_document_starts_with_empty_body_paragraph() {
         let document = Document::new_untitled();
 
@@ -2661,6 +2921,162 @@ mod tests {
 
         undo.redo(&mut document).expect("redo should reapply title");
         assert_eq!(document.meta.title, "Draft");
+    }
+
+    #[test]
+    fn command_batches_preserve_moved_annotations_and_one_step_history() {
+        let mut document = Document::new_untitled();
+        let mut marked = Inline::text("reviewed claim");
+        marked.comment_ids.push("cmt-claim".to_string());
+        let Block::Paragraph(original_paragraph) = &mut document.sections[0].blocks[0] else {
+            panic!("initial paragraph expected");
+        };
+        original_paragraph.inlines = vec![Inline::text("Unmarked "), marked];
+        document
+            .apply_commands(vec![
+                DocumentCommand::AddComment {
+                    id: "cmt-claim".to_string(),
+                    author: None,
+                    body: "Check the wording".to_string(),
+                },
+                DocumentCommand::InsertNote {
+                    section_index: 0,
+                    block_index: 0,
+                    inline_index: 2,
+                    id: "note-source".to_string(),
+                    kind: NoteKind::Footnote,
+                    label: None,
+                    body: "Source for the claim".to_string(),
+                },
+            ])
+            .expect("annotations should be added");
+        let original = document.clone();
+        let joined = original.sections[0].blocks[0].clone();
+        let Block::Paragraph(mut last) = joined.clone() else {
+            panic!("annotated paragraph expected");
+        };
+        last.inlines.remove(0);
+
+        let mut undo = UndoStack::default();
+        assert!(undo
+            .apply_commands(
+                &mut document,
+                vec![
+                    DocumentCommand::ReplaceBlock {
+                        section_index: 0,
+                        block_index: 0,
+                        block: body_paragraph("Unmarked "),
+                    },
+                    DocumentCommand::InsertBlock {
+                        section_index: 0,
+                        block_index: 1,
+                        block: Block::Paragraph(last),
+                    },
+                ],
+            )
+            .expect("split should apply"));
+        assert_eq!(document.sections[0].blocks.len(), 2);
+        assert_eq!(document.comments, original.comments);
+        assert_eq!(document.notes, original.notes);
+        let split = document.clone();
+        undo.undo(&mut document).expect("one undo should join");
+        assert_eq!(document, original);
+        assert_eq!(undo.undo(&mut document), Err(DocumentError::NothingToUndo));
+        undo.redo(&mut document).expect("one redo should split");
+        assert_eq!(document, split);
+
+        assert!(undo
+            .apply_commands(
+                &mut document,
+                vec![
+                    DocumentCommand::DeleteBlock {
+                        section_index: 0,
+                        block_index: 1,
+                    },
+                    DocumentCommand::ReplaceBlock {
+                        section_index: 0,
+                        block_index: 0,
+                        block: joined,
+                    },
+                ],
+            )
+            .expect("join should apply"));
+        assert_eq!(document.sections[0].blocks, original.sections[0].blocks);
+        assert_eq!(document.comments, original.comments);
+        assert_eq!(document.notes, original.notes);
+        undo.undo(&mut document).expect("one undo should split");
+        assert_eq!(document, split);
+        undo.redo(&mut document).expect("one redo should join");
+
+        undo.apply_commands(
+            &mut document,
+            vec![DocumentCommand::ReplaceBlock {
+                section_index: 0,
+                block_index: 0,
+                block: body_paragraph("Unmarked"),
+            }],
+        )
+        .expect("removing the annotated text should apply");
+        assert!(document.comments.is_empty());
+        assert!(document.notes.is_empty());
+    }
+
+    #[test]
+    fn failed_and_sanitized_noop_batches_preserve_state_and_redo() {
+        let mut document = Document::new_untitled();
+        let before = document.clone();
+        let mut undo = UndoStack::default();
+        undo.apply(
+            &mut document,
+            DocumentCommand::UpdateTitle {
+                title: "Draft".to_string(),
+            },
+        )
+        .expect("title should update");
+        let after = document.clone();
+        undo.undo(&mut document).expect("title should revert");
+
+        let invalid_batch = vec![
+            DocumentCommand::UpdateTitle {
+                title: "Invalid batch".to_string(),
+            },
+            DocumentCommand::DeleteBlock {
+                section_index: 0,
+                block_index: 1,
+            },
+        ];
+        let invalid_error = Err(DocumentError::BlockOutOfBounds { block_index: 1 });
+        assert_eq!(
+            document.apply_commands(invalid_batch.clone()),
+            invalid_error
+        );
+        assert_eq!(
+            undo.apply_commands(&mut document, invalid_batch),
+            invalid_error
+        );
+
+        let mut block = document.sections[0].blocks[0].clone();
+        let Block::Paragraph(paragraph) = &mut block else {
+            panic!("initial paragraph expected");
+        };
+        let mut inline = Inline::text("");
+        inline.text.push_str("\u{0C}\u{7F}\u{FFFF}");
+        paragraph.inlines.push(inline);
+        assert!(!undo
+            .apply_commands(
+                &mut document,
+                vec![DocumentCommand::ReplaceBlock {
+                    section_index: 0,
+                    block_index: 0,
+                    block,
+                }],
+            )
+            .expect("stripped text should leave the document untouched"));
+        assert_eq!(document, before);
+        assert_eq!(undo.undo(&mut document), Err(DocumentError::NothingToUndo));
+        undo.redo(&mut document)
+            .expect("redo should remain available");
+        assert_eq!(document, after);
     }
 
     #[test]
@@ -3042,6 +3458,185 @@ mod tests {
 
         assert_eq!(stats.word_count, 4);
         assert_eq!(stats.character_count, "Chart altVisible caption".len());
+    }
+
+    #[test]
+    fn stats_count_unspaced_script_characters_as_words() {
+        let mut document = Document::new_untitled();
+        document.sections[0].blocks = vec![
+            body_paragraph("你好"),
+            body_paragraph("こんにちは"),
+            body_paragraph("안녕"),
+        ];
+
+        let stats = document.stats();
+
+        assert_eq!(stats.word_count, 2 + 5 + 2);
+        assert_eq!(stats.character_count, 9);
+    }
+
+    #[test]
+    fn stats_count_mixed_script_runs_per_word_and_per_character() {
+        let mut document = Document::new_untitled();
+        document.sections[0].blocks =
+            vec![body_paragraph("hello 你好"), body_paragraph("abc你好def")];
+
+        let stats = document.stats();
+
+        assert_eq!(stats.word_count, 3 + 4);
+    }
+
+    #[test]
+    fn stats_count_canonically_equivalent_hangul_the_same() {
+        let mut document = Document::new_untitled();
+        document.sections[0].blocks = vec![body_paragraph("abc안녕 def\u{85}words")];
+        let composed = document.stats();
+        document.sections[0].blocks = vec![body_paragraph("abc안녕 def\u{85}words")];
+        let decomposed = document.stats();
+
+        assert_eq!(composed.word_count, 5);
+        assert_eq!(decomposed.word_count, composed.word_count);
+        assert_eq!(decomposed.character_count, composed.character_count + 4);
+    }
+
+    #[test]
+    fn stats_count_thai_base_characters_and_skip_combining_marks() {
+        let mut document = Document::new_untitled();
+        document.sections[0].blocks = vec![body_paragraph("สวัสดีครับ")];
+
+        let stats = document.stats();
+
+        assert_eq!(stats.word_count, 7);
+        assert_eq!(stats.character_count, 10);
+    }
+
+    #[test]
+    fn inline_text_strips_characters_forbidden_in_xml() {
+        assert_eq!(
+            Inline::text("paste\u{0C}and\u{7F}\u{FFFE}\u{FFFF}").text,
+            "pasteand"
+        );
+        assert_eq!(
+            Inline::text("tab\tnewline\nreturn\r").text,
+            "tab\tnewline\nreturn\r"
+        );
+    }
+
+    #[test]
+    fn block_commands_strip_characters_forbidden_in_xml() {
+        let mut document = Document::new_untitled();
+        let inline = |text: &str| Inline {
+            text: text.to_string(),
+            marks: Vec::new(),
+            link: None,
+            comment_ids: Vec::new(),
+            style: InlineStyle::default(),
+            field: None,
+            note_reference: None,
+            tracked_change: None,
+        };
+
+        document
+            .apply_command(DocumentCommand::ReplaceBlock {
+                section_index: 0,
+                block_index: 0,
+                block: Block::Table(Table {
+                    column_widths: Vec::new(),
+                    rows: vec![TableRow {
+                        cells: vec![TableCell {
+                            presentation: Default::default(),
+                            blocks: vec![Block::Paragraph(Paragraph {
+                                bookmark_id: None,
+                                style: StyleId::from("body"),
+                                format: Default::default(),
+                                inlines: vec![inline("cell\u{0C}text\u{7F}")],
+                            })],
+                        }],
+                    }],
+                }),
+            })
+            .expect("table should replace");
+
+        document
+            .apply_command(DocumentCommand::InsertBlock {
+                section_index: 0,
+                block_index: 0,
+                block: Block::Image(ImageBlock {
+                    asset_id: "image-1.png".to_string(),
+                    presentation: ImagePresentation {
+                        caption: Some("caption\u{0C}".to_string()),
+                        ..Default::default()
+                    },
+                    alt_text: Some("alt\u{7F}".to_string()),
+                }),
+            })
+            .expect("image should insert");
+
+        let Block::Table(table) = &document.sections[0].blocks[1] else {
+            panic!("table block should be preserved");
+        };
+        let Block::Paragraph(paragraph) = &table.rows[0].cells[0].blocks[0] else {
+            panic!("cell block should be a paragraph");
+        };
+        assert_eq!(paragraph.inlines[0].text, "celltext");
+        let Block::Image(image) = &document.sections[0].blocks[0] else {
+            panic!("image block should be first");
+        };
+        assert_eq!(image.alt_text.as_deref(), Some("alt"));
+        assert_eq!(image.presentation.caption.as_deref(), Some("caption"));
+    }
+
+    #[test]
+    fn note_comment_and_title_commands_strip_characters_forbidden_in_xml() {
+        let mut document = Document::new_untitled();
+        document.sections[0].blocks = vec![Block::Paragraph(Paragraph {
+            bookmark_id: None,
+            style: StyleId::from("body"),
+            format: Default::default(),
+            inlines: vec![Inline {
+                text: "Claim".to_string(),
+                marks: Vec::new(),
+                link: None,
+                comment_ids: vec!["cmt-claim".to_string()],
+                style: Default::default(),
+                field: None,
+                note_reference: None,
+                tracked_change: None,
+            }],
+        })];
+
+        document
+            .apply_command(DocumentCommand::UpdateTitle {
+                title: "Report\u{0C}".to_string(),
+            })
+            .expect("title should update");
+        document
+            .apply_command(DocumentCommand::InsertNote {
+                section_index: 0,
+                block_index: 0,
+                inline_index: 1,
+                id: "note-source".to_string(),
+                kind: NoteKind::Footnote,
+                body: "Source\u{FFFF}".to_string(),
+                label: Some("1\u{0C}".to_string()),
+            })
+            .expect("note should insert");
+        document
+            .apply_command(DocumentCommand::AddComment {
+                id: "cmt-claim".to_string(),
+                author: Some("Local\u{0C}User".to_string()),
+                body: "Check\u{7F}wording".to_string(),
+            })
+            .expect("comment should add");
+
+        assert_eq!(document.meta.title, "Report");
+        assert_eq!(document.notes["note-source"].body, "Source");
+        let Block::Paragraph(paragraph) = &document.sections[0].blocks[0] else {
+            panic!("block should remain a paragraph");
+        };
+        assert_eq!(paragraph.inlines[1].text, "1");
+        assert_eq!(document.comments["cmt-claim"].body, "Checkwording");
+        assert_eq!(document.comments["cmt-claim"].author, "LocalUser");
     }
 
     #[test]
