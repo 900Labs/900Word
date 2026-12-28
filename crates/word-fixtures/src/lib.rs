@@ -95,9 +95,9 @@ pub fn compatibility_sample() -> Document {
     );
 
     document.comments = BTreeMap::from([(
-        "comment-compat-1".to_string(),
+        "cmt-compat-1".to_string(),
         CommentThread {
-            id: "comment-compat-1".to_string(),
+            id: "cmt-compat-1".to_string(),
             author: "Local User".to_string(),
             body: "Generated review note for compatibility testing.".to_string(),
             created_at: timestamp,
@@ -198,7 +198,7 @@ pub fn compatibility_sample() -> Document {
         }),
         heading_block_with_bookmark(2, "Review Features", "compat-review"),
         paragraph_block_with_inlines(vec![
-            comment_inline("This sentence has a generated comment.", "comment-compat-1"),
+            comment_inline("This sentence has a generated comment.", "cmt-compat-1"),
             Inline::text(" "),
             Inline::note_reference(InlineNoteReference {
                 id: "note-compat-1".to_string(),
@@ -362,6 +362,34 @@ mod tests {
         assert_eq!(document.meta.title, "Generated multilingual sample");
         assert_eq!(document.sections[0].blocks.len(), 4);
         assert_eq!(generated, checked_in);
+    }
+
+    #[test]
+    fn compatibility_fixture_actually_carries_anchored_review_content() {
+        let doc = compatibility_sample();
+        let odt = word_odf::write_odt_bytes(&doc).unwrap();
+        let docx = word_docx::write_docx_bytes(&doc).unwrap();
+        for reopened in [
+            word_odf::read_odt_bytes(&odt).unwrap(),
+            word_docx::read_docx_bytes(&docx).unwrap(),
+        ] {
+            assert_eq!(reopened.comments.len(), 1);
+            let comment = reopened.comments.values().next().unwrap();
+            assert_eq!(comment.body, doc.comments["cmt-compat-1"].body);
+            assert!(reopened.sections[0].blocks.iter().any(|block| {
+                matches!(block, Block::Paragraph(para) if para.inlines.iter().any(|inline|
+                    inline.text.contains("generated comment") && inline.comment_ids.contains(&comment.id)))
+            }));
+            assert_eq!(reopened.notes.len(), 1);
+        }
+        // Keep the sharing prompt grounded in what recipients can actually read.
+        for output in [
+            word_export::export_html(&doc).unwrap(),
+            word_export::export_print_html(&doc).unwrap(),
+            word_export::export_txt(&doc).unwrap(),
+        ] {
+            assert!(output.contains("Generated deleted text."));
+        }
     }
 
     #[test]

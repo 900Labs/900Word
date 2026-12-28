@@ -50,6 +50,8 @@ const DOCX_TOC_ENTRY_STYLE_PREFIX: &str = "Word900TocEntry";
 const DOCX_IMAGE_CAPTION_STYLE_ID: &str = "Word900ImageCaption";
 const MAX_DOCX_IMAGE_PARTS: usize = 64;
 const MAX_DOCX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_DOCX_IMAGE_DIMENSION: u32 = 16384;
+const MAX_DOCX_IMAGE_PIXELS: u64 = 64_000_000;
 const DOCX_IMAGE_BASE_EXTENT_EMU: u64 = 914_400;
 const MIN_DOCX_IMAGE_SCALE_PERCENT: u16 = 25;
 const MAX_DOCX_IMAGE_SCALE_PERCENT: u16 = 200;
@@ -812,6 +814,7 @@ struct DocxRenderContext<'a> {
     comments: &'a DocxCommentExports,
     notes: &'a DocxNoteExports,
     revisions: &'a DocxRevisionExports,
+    next_drawing_id: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -1007,16 +1010,17 @@ pub fn write_docx_bytes(document: &Document) -> Result<Vec<u8>, DocxError> {
     writer.write_all(render_root_rels_xml().as_bytes())?;
 
     writer.start_file(DOCUMENT_XML, compressed)?;
-    let render_context = DocxRenderContext {
+    let mut render_context = DocxRenderContext {
         hyperlinks: &hyperlink_ids,
         bookmarks: &bookmark_exports,
         images: &image_exports,
         comments: &comment_exports,
         notes: &note_exports,
         revisions: &revision_exports,
+        next_drawing_id: 1,
     };
     writer.write_all(
-        render_document_xml(document, &render_context, &page_region_exports).as_bytes(),
+        render_document_xml(document, &mut render_context, &page_region_exports).as_bytes(),
     )?;
 
     writer.start_file(DOCUMENT_RELS, compressed)?;
@@ -1962,7 +1966,7 @@ fn read_docx_image_parts<R: Read + std::io::Seek>(
                     }
                     Err(err) => return Err(err),
                 };
-                let Some(media_type) = detect_image_media_type(&bytes) else {
+                let Some(media_type) = validate_image_media_type(&bytes) else {
                     warnings.warn(
                         "docx_image_part_ignored",
                         "Unsupported DOCX image payloads were ignored during import",
@@ -2089,12 +2093,10 @@ fn parse_document_xml(
             revisions: &mut revision_state,
             notes: &mut note_state,
         };
+        let mut wrappers = Vec::new();
 
         loop {
-            match reader
-                .read_event()
-                .map_err(|err| xml_error(DOCUMENT_XML, err))?
-            {
+            match read_unwrapped_event(&mut reader, &mut wrappers, DOCUMENT_XML)? {
                 Event::Start(start) if local_name(start.name().as_ref()) == b"body" => {
                     in_body = true;
                 }
@@ -2105,6 +2107,12 @@ fn parse_document_xml(
                     for block in blocks {
                         push_parsed_block(&mut parsed, block);
                     }
+                }
+                Event::Empty(start) if in_body && local_name(start.name().as_ref()) == b"p" => {
+                    parsed.extend(paragraph_content_to_blocks(
+                        Vec::new(),
+                        &ParagraphProperties::default(),
+                    ));
                 }
                 Event::Start(start) if in_body && local_name(start.name().as_ref()) == b"tbl" => {
                     let table = parse_table(&mut reader, context, numbering, &mut state)?;
@@ -2440,11 +2448,9 @@ fn parse_table(
     let mut grid_widths = None;
     let mut seen_grid = false;
     let mut unsupported_width_shape = false;
+    let mut wrappers = Vec::new();
     loop {
-        match reader
-            .read_event()
-            .map_err(|err| xml_error(DOCUMENT_XML, err))?
-        {
+        match read_unwrapped_event(reader, &mut wrappers, DOCUMENT_XML)? {
             Event::Start(start) if local_name(start.name().as_ref()) == b"tblGrid" => {
                 if !seen_grid {
                     seen_grid = true;
@@ -2813,11 +2819,9 @@ fn parse_table_row(
     unsupported_width_shape: &mut bool,
 ) -> Result<TableRow, DocxError> {
     let mut cells = Vec::new();
+    let mut wrappers = Vec::new();
     loop {
-        match reader
-            .read_event()
-            .map_err(|err| xml_error(DOCUMENT_XML, err))?
-        {
+        match read_unwrapped_event(reader, &mut wrappers, DOCUMENT_XML)? {
             Event::Start(start) if local_name(start.name().as_ref()) == b"tc" => {
                 cells.push(parse_table_cell(
                     reader,
@@ -2853,16 +2857,20 @@ fn parse_table_cell(
 ) -> Result<TableCell, DocxError> {
     let mut parsed = Vec::new();
     let mut presentation = TableCellPresentation::default();
+    let mut wrappers = Vec::new();
     loop {
-        match reader
-            .read_event()
-            .map_err(|err| xml_error(DOCUMENT_XML, err))?
-        {
+        match read_unwrapped_event(reader, &mut wrappers, DOCUMENT_XML)? {
             Event::Start(start) if local_name(start.name().as_ref()) == b"p" => {
                 let blocks = parse_paragraph(reader, context, numbering, state, false)?;
                 for block in blocks {
                     push_parsed_block(&mut parsed, block);
                 }
+            }
+            Event::Empty(start) if local_name(start.name().as_ref()) == b"p" => {
+                parsed.extend(paragraph_content_to_blocks(
+                    Vec::new(),
+                    &ParagraphProperties::default(),
+                ));
             }
             Event::Start(start) if local_name(start.name().as_ref()) == b"tbl" => {
                 *unsupported_width_shape = true;
@@ -3028,17 +3036,20 @@ fn parse_page_region_xml(xml: &str, warnings: &mut WarningSink) -> Result<PageRe
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut blocks = Vec::new();
+    let mut wrappers = Vec::new();
 
     loop {
-        match reader
-            .read_event()
-            .map_err(|err| xml_error(PAGE_REGION_XML, err))?
-        {
+        match read_unwrapped_event(&mut reader, &mut wrappers, PAGE_REGION_XML)? {
             Event::Start(start) if local_name(start.name().as_ref()) == b"p" => {
                 blocks.push(PageRegionBlock::Paragraph(parse_page_region_paragraph(
                     &mut reader,
                     warnings,
                 )?));
+            }
+            Event::Empty(start) if local_name(start.name().as_ref()) == b"p" => {
+                blocks.push(PageRegionBlock::Paragraph(PageRegionParagraph {
+                    inlines: Vec::new(),
+                }));
             }
             Event::Start(start) if matches!(local_name(start.name().as_ref()), b"hdr" | b"ftr") => {
             }
@@ -3067,11 +3078,9 @@ fn parse_page_region_paragraph(
     warnings: &mut WarningSink,
 ) -> Result<PageRegionParagraph, DocxError> {
     let mut inlines = Vec::new();
+    let mut wrappers = Vec::new();
     loop {
-        match reader
-            .read_event()
-            .map_err(|err| xml_error(PAGE_REGION_XML, err))?
-        {
+        match read_unwrapped_event(reader, &mut wrappers, PAGE_REGION_XML)? {
             Event::Start(start) if local_name(start.name().as_ref()) == b"pPr" => {
                 skip_element(reader, b"pPr", PAGE_REGION_XML)?;
             }
@@ -3130,12 +3139,10 @@ fn parse_paragraph(
     let mut properties = ParagraphProperties::default();
     let mut content = Vec::new();
     let mut comment_state = CommentImportState::default();
+    let mut wrappers = Vec::new();
 
     loop {
-        match reader
-            .read_event()
-            .map_err(|err| xml_error(DOCUMENT_XML, err))?
-        {
+        match read_unwrapped_event(reader, &mut wrappers, DOCUMENT_XML)? {
             Event::Start(start) if local_name(start.name().as_ref()) == b"pPr" => {
                 properties = parse_paragraph_properties(reader, numbering, state.warnings)?;
             }
@@ -3620,11 +3627,9 @@ fn parse_hyperlink(
     parse_context: ParagraphRunParseContext<'_>,
 ) -> Result<Vec<ParagraphContent>, DocxError> {
     let mut content = Vec::new();
+    let mut wrappers = Vec::new();
     loop {
-        match reader
-            .read_event()
-            .map_err(|err| xml_error(parse_context.name, err))?
-        {
+        match read_unwrapped_event(reader, &mut wrappers, parse_context.name)? {
             Event::Start(start) if local_name(start.name().as_ref()) == b"r" => {
                 let run = parse_paragraph_run(
                     reader,
@@ -5059,7 +5064,11 @@ fn read_text_element(
                 b"amp" => value.push('&'),
                 b"quot" => value.push('"'),
                 b"apos" => value.push('\''),
-                _ => {}
+                reference => {
+                    if let Some(ch) = decode_xml_char_ref(reference) {
+                        value.push(ch);
+                    }
+                }
             },
             Event::End(end) if local_name(end.name().as_ref()) == end_name => break,
             Event::Start(start) => {
@@ -5071,6 +5080,25 @@ fn read_text_element(
         }
     }
     Ok(value)
+}
+
+fn decode_xml_char_ref(reference: &[u8]) -> Option<char> {
+    let text = std::str::from_utf8(reference).ok()?;
+    let code_point = if let Some(hex) = text.strip_prefix("#x") {
+        u32::from_str_radix(hex, 16).ok()?
+    } else if let Some(decimal) = text.strip_prefix('#') {
+        decimal.parse::<u32>().ok()?
+    } else {
+        return None;
+    };
+    char::from_u32(code_point).filter(|ch| is_legal_xml_char(*ch))
+}
+
+fn is_legal_xml_char(ch: char) -> bool {
+    matches!(ch, '\t' | '\n' | '\r')
+        || ('\u{20}'..='\u{D7FF}').contains(&ch)
+        || ('\u{E000}'..='\u{FFFD}').contains(&ch)
+        || ('\u{10000}'..='\u{10FFFF}').contains(&ch)
 }
 
 fn read_visible_text_fallback(
@@ -5131,6 +5159,98 @@ fn skip_element(reader: &mut Reader<&[u8]>, _end_name: &[u8], name: &str) -> Res
         }
     }
     Ok(())
+}
+
+enum UnwrappedEventFrame {
+    SdtAwaitingContent,
+    SdtInsideContent,
+    SdtTrailing,
+    SmartTag,
+}
+
+fn read_unwrapped_event<'a>(
+    reader: &mut Reader<&'a [u8]>,
+    wrappers: &mut Vec<UnwrappedEventFrame>,
+    name: &str,
+) -> Result<Event<'a>, DocxError> {
+    loop {
+        if matches!(
+            wrappers.last(),
+            Some(UnwrappedEventFrame::SdtAwaitingContent)
+        ) {
+            match reader.read_event().map_err(|err| xml_error(name, err))? {
+                Event::Start(start) if local_name(start.name().as_ref()) == b"sdtContent" => {
+                    *wrappers.last_mut().expect("sdt frame checked above") =
+                        UnwrappedEventFrame::SdtInsideContent;
+                }
+                Event::End(end) if local_name(end.name().as_ref()) == b"sdt" => {
+                    let _ = wrappers.pop();
+                }
+                Event::Start(start) => {
+                    let end = local_name(start.name().as_ref()).to_vec();
+                    skip_element(reader, &end, name)?;
+                }
+                Event::Eof => {
+                    wrappers.clear();
+                    return Ok(Event::Eof);
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if matches!(wrappers.last(), Some(UnwrappedEventFrame::SdtTrailing)) {
+            let _ = wrappers.pop();
+            let mut depth = 1_usize;
+            loop {
+                match reader.read_event().map_err(|err| xml_error(name, err))? {
+                    Event::Start(_) => depth += 1,
+                    Event::End(_) => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    Event::Eof => {
+                        wrappers.clear();
+                        return Ok(Event::Eof);
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        let event = reader.read_event().map_err(|err| xml_error(name, err))?;
+        match &event {
+            Event::Start(start) => match local_name(start.name().as_ref()) {
+                b"sdt" => wrappers.push(UnwrappedEventFrame::SdtAwaitingContent),
+                b"smartTag" => wrappers.push(UnwrappedEventFrame::SmartTag),
+                _ => return Ok(event),
+            },
+            Event::End(end) => {
+                let name = end.name();
+                let local = local_name(name.as_ref());
+                let closes_smart_tag = matches!(
+                    wrappers.last(),
+                    Some(UnwrappedEventFrame::SmartTag) if local == b"smartTag"
+                );
+                if closes_smart_tag {
+                    let _ = wrappers.pop();
+                } else if local == b"sdtContent"
+                    && matches!(wrappers.last(), Some(UnwrappedEventFrame::SdtInsideContent))
+                {
+                    *wrappers.last_mut().expect("sdt frame checked above") =
+                        UnwrappedEventFrame::SdtTrailing;
+                } else {
+                    return Ok(event);
+                }
+            }
+            Event::Eof => {
+                wrappers.clear();
+                return Ok(event);
+            }
+            _ => return Ok(event),
+        }
+    }
 }
 
 fn skip_table_row_properties(
@@ -5709,7 +5829,7 @@ fn render_document_rels_xml(
 
 fn render_document_xml(
     document: &Document,
-    context: &DocxRenderContext<'_>,
+    context: &mut DocxRenderContext<'_>,
     page_regions: &DocxPageRegionExports,
 ) -> String {
     let mut output = String::from(
@@ -5833,7 +5953,7 @@ fn render_page_region_block_xml(block: &PageRegionBlock, output: &mut String) {
     }
 }
 
-fn render_block_xml(block: &Block, context: &DocxRenderContext<'_>, output: &mut String) {
+fn render_block_xml(block: &Block, context: &mut DocxRenderContext<'_>, output: &mut String) {
     match block {
         Block::Paragraph(paragraph) => render_paragraph_xml(paragraph, None, context, output),
         Block::Heading(heading) => render_heading_xml(heading, None, context, output),
@@ -5842,45 +5962,53 @@ fn render_block_xml(block: &Block, context: &DocxRenderContext<'_>, output: &mut
         Block::TableOfContents(table_of_contents) => {
             render_table_of_contents_xml(table_of_contents, context, output)
         }
-        Block::Image(image) => {
-            if let Some(export) = docx_image_export_for(context.images, &image.asset_id) {
-                render_image_xml(image, export, output);
-                if let Some(caption) = image
-                    .presentation
-                    .caption
-                    .as_deref()
-                    .filter(|value| !value.trim().is_empty())
-                {
-                    render_styled_paragraph_xml(
-                        DOCX_IMAGE_CAPTION_STYLE_ID,
-                        vec![Inline::text(caption.trim().to_string())],
-                        context,
-                        output,
-                    );
-                }
-            } else {
-                render_fallback_paragraph(&image_fallback_text(image), context, output);
-            }
-        }
+        Block::Image(image) => render_image_block_xml(image, context, output),
         Block::PageBreak => {
             output.push_str("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>");
         }
     }
 }
 
-fn docx_image_export_for<'a>(
-    images: &'a DocxImageExports,
-    asset_id: &str,
-) -> Option<&'a DocxImageExport> {
-    images.parts.iter().find(|part| part.asset_id == asset_id)
+fn render_image_block_xml(
+    image: &ImageBlock,
+    context: &mut DocxRenderContext<'_>,
+    output: &mut String,
+) {
+    let Some(export) = context
+        .images
+        .parts
+        .iter()
+        .find(|part| part.asset_id == image.asset_id)
+    else {
+        render_fallback_paragraph(&image_fallback_text(image), context, output);
+        return;
+    };
+
+    render_image_xml(image, export, context.next_drawing_id, output);
+    context.next_drawing_id += 1;
+
+    if let Some(caption) = image
+        .presentation
+        .caption
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        render_styled_paragraph_xml(
+            DOCX_IMAGE_CAPTION_STYLE_ID,
+            vec![Inline::text(caption.to_string())],
+            context,
+            output,
+        );
+    }
 }
 
-fn render_image_xml(image: &ImageBlock, export: &DocxImageExport, output: &mut String) {
-    let doc_pr_id = export
-        .rel_id
-        .trim_start_matches("rId")
-        .parse::<u32>()
-        .unwrap_or(1);
+fn render_image_xml(
+    image: &ImageBlock,
+    export: &DocxImageExport,
+    drawing_id: u32,
+    output: &mut String,
+) {
     let extent = image_extent_emu(image);
     output.push_str("<w:p>");
     if let Some(alignment) = image_alignment_to_paragraph_alignment(image.presentation.alignment) {
@@ -5893,11 +6021,11 @@ fn render_image_xml(image: &ImageBlock, export: &DocxImageExport, output: &mut S
     output.push_str("\" cy=\"");
     output.push_str(&extent.to_string());
     output.push_str("\"/><wp:docPr id=\"");
-    output.push_str(&doc_pr_id.to_string());
+    output.push_str(&drawing_id.to_string());
     output.push_str("\" name=\"900Word image\"");
     render_image_alt_description_attr(image, output);
     output.push_str("/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect=\"1\"/></wp:cNvGraphicFramePr><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:pic><pic:nvPicPr><pic:cNvPr id=\"");
-    output.push_str(&doc_pr_id.to_string());
+    output.push_str(&drawing_id.to_string());
     output.push_str("\" name=\"900Word image\"");
     render_image_alt_description_attr(image, output);
     output.push_str("/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed=\"");
@@ -6196,7 +6324,7 @@ fn docx_alignment_value(alignment: ParagraphAlignment) -> &'static str {
 fn render_list_xml(
     list: &ListBlock,
     alignment_override: Option<ParagraphAlignment>,
-    context: &DocxRenderContext<'_>,
+    context: &mut DocxRenderContext<'_>,
     output: &mut String,
 ) {
     let ordered = list.definition_id == "900w-ordered";
@@ -6231,16 +6359,14 @@ fn render_list_xml(
                         output,
                     );
                 }
-                Block::Image(image) => {
-                    render_block_xml(&Block::Image(image.clone()), context, output)
-                }
+                Block::Image(image) => render_image_block_xml(image, context, output),
                 _ => render_fallback_paragraph(&block_text(block), context, output),
             }
         }
     }
 }
 
-fn render_table_xml(table: &Table, context: &DocxRenderContext<'_>, output: &mut String) {
+fn render_table_xml(table: &Table, context: &mut DocxRenderContext<'_>, output: &mut String) {
     output.push_str("<w:tbl><w:tblPr><w:tblW w:w=\"0\" w:type=\"auto\"/></w:tblPr>");
     render_table_grid_xml(table, output);
     for row in &table.rows {
@@ -6270,9 +6396,7 @@ fn render_table_xml(table: &Table, context: &DocxRenderContext<'_>, output: &mut
                         Block::List(list) => {
                             render_list_xml(list, cell.presentation.text_alignment, context, output)
                         }
-                        Block::Image(image) => {
-                            render_block_xml(&Block::Image(image.clone()), context, output)
-                        }
+                        Block::Image(image) => render_image_block_xml(image, context, output),
                         _ => render_fallback_paragraph(&block_text(block), context, output),
                     }
                 }
@@ -7531,6 +7655,92 @@ fn detect_image_media_type(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
+fn validate_image_media_type(bytes: &[u8]) -> Option<&'static str> {
+    let media_type = detect_image_media_type(bytes)?;
+    match image_pixel_dimensions(bytes) {
+        Some((width, height)) => {
+            if width > MAX_DOCX_IMAGE_DIMENSION
+                || height > MAX_DOCX_IMAGE_DIMENSION
+                || u64::from(width) * u64::from(height) > MAX_DOCX_IMAGE_PIXELS
+            {
+                return None;
+            }
+            Some(media_type)
+        }
+        None if media_type == "image/jpeg" => None,
+        None => Some(media_type),
+    }
+}
+
+fn image_pixel_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return png_pixel_dimensions(bytes);
+    }
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return word_core::jpeg_dimensions(bytes);
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return gif_pixel_dimensions(bytes);
+    }
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return webp_pixel_dimensions(bytes);
+    }
+    None
+}
+
+fn png_pixel_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    Some((width, height))
+}
+
+fn gif_pixel_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 10 {
+        return None;
+    }
+    let width = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+    let height = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+    Some((width, height))
+}
+
+fn webp_pixel_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 30 {
+        return None;
+    }
+    match &bytes[12..16] {
+        b"VP8X" => {
+            let width =
+                (u32::from(bytes[24]) | (u32::from(bytes[25]) << 8) | (u32::from(bytes[26]) << 16))
+                    + 1;
+            let height =
+                (u32::from(bytes[27]) | (u32::from(bytes[28]) << 8) | (u32::from(bytes[29]) << 16))
+                    + 1;
+            Some((width, height))
+        }
+        b"VP8 " => {
+            if bytes[23..26] != [0x9D, 0x01, 0x2A] {
+                return None;
+            }
+            let width = u32::from(u16::from_le_bytes([bytes[26], bytes[27]])) & 0x3FFF;
+            let height = u32::from(u16::from_le_bytes([bytes[28], bytes[29]])) & 0x3FFF;
+            Some((width, height))
+        }
+        b"VP8L" => {
+            if bytes[20] != 0x2F {
+                return None;
+            }
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            let width = (bits & 0x3FFF) + 1;
+            let height = ((bits >> 14) & 0x3FFF) + 1;
+            Some((width, height))
+        }
+        _ => None,
+    }
+}
+
 fn image_extension(media_type: &str) -> &'static str {
     match media_type {
         "image/png" => "png",
@@ -7732,12 +7942,22 @@ fn xml_error(name: &str, error: impl std::fmt::Display) -> DocxError {
 }
 
 fn escape_xml(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            _ => {
+                if is_legal_xml_char(ch) {
+                    escaped.push(ch);
+                }
+            }
+        }
+    }
+    escaped
 }
 
 #[cfg(test)]
@@ -10665,6 +10885,317 @@ mod tests {
     }
 
     #[test]
+    fn imports_numeric_xml_character_references_in_run_text() {
+        let bytes = synthetic_docx(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>caf&#233; x&#x4e2d; &#8212;</w:t></w:r></w:p></w:body></w:document>"#,
+            None,
+            None,
+        );
+
+        let document = read_docx_bytes(&bytes).expect("docx should import");
+
+        assert!(document.warnings.is_empty(), "{:?}", document.warnings);
+        let Block::Paragraph(paragraph) = &document.sections[0].blocks[0] else {
+            panic!("paragraph expected");
+        };
+        assert_eq!(paragraph.inlines[0].text, "caf\u{e9} x\u{4e2d} \u{2014}");
+    }
+
+    #[test]
+    fn imports_text_inside_structured_document_tags_and_smart_tags() {
+        let bytes = synthetic_docx(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+<w:sdt><w:sdtPr><w:alias w:val="Cover"/></w:sdtPr><w:sdtContent><w:p><w:r><w:t>Cover text</w:t></w:r></w:p></w:sdtContent></w:sdt>
+<w:p><w:smartTag w:element="city"><w:r><w:t>Plain </w:t></w:r><w:smartTag w:element="name"><w:r><w:t>nested</w:t></w:r></w:smartTag><w:r><w:t> run</w:t></w:r></w:smartTag></w:p>
+</w:body></w:document>"#,
+            None,
+            None,
+        );
+
+        let document = read_docx_bytes(&bytes).expect("docx should import");
+
+        assert!(document.warnings.is_empty(), "{:?}", document.warnings);
+        assert_eq!(document.sections[0].blocks.len(), 2);
+        let Block::Paragraph(cover) = &document.sections[0].blocks[0] else {
+            panic!("structured document tag paragraph expected");
+        };
+        assert_eq!(cover.inlines[0].text, "Cover text");
+        let Block::Paragraph(wrapped) = &document.sections[0].blocks[1] else {
+            panic!("smart tag paragraph expected");
+        };
+        let text = wrapped
+            .inlines
+            .iter()
+            .map(|inline| inline.text.as_str())
+            .collect::<String>();
+        assert_eq!(text, "Plain nested run");
+    }
+
+    #[test]
+    fn preserves_visible_control_content_in_table_and_page_regions() {
+        let bytes = synthetic_docx_with_parts(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>
+<w:tbl>
+  <w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="6000"/></w:tblGrid>
+  <w:sdt><w:sdtContent><w:tr>
+    <w:sdt><w:sdtPr><w:alias w:val="Customer reference"/></w:sdtPr><w:sdtContent>
+      <w:tc><w:p><w:r><w:t>Customer reference</w:t></w:r></w:p></w:tc>
+    </w:sdtContent></w:sdt>
+    <w:tc><w:p><w:r><w:t>Untouched cell</w:t></w:r></w:p></w:tc>
+  </w:tr></w:sdtContent></w:sdt>
+  <w:tr>
+    <w:tc><w:sdt><w:sdtContent>
+      <w:p><w:r><w:t>Project amount</w:t></w:r></w:p>
+    </w:sdtContent></w:sdt><w:p><w:r><w:t>Cell outside</w:t></w:r></w:p></w:tc>
+    <w:tc><w:p><w:r><w:t>Normal row</w:t></w:r></w:p></w:tc>
+  </w:tr>
+</w:tbl>
+<w:sectPr><w:headerReference w:type="default" r:id="rHdr1"/><w:footerReference w:type="default" r:id="rFtr1"/></w:sectPr>
+</w:body></w:document>"#,
+            Some(
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rHdr1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>
+<Relationship Id="rFtr1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>
+</Relationships>"#,
+            ),
+            None,
+            &[
+                (
+                    "word/header1.xml",
+                    r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:sdt><w:sdtPr><w:alias w:val="Cover"/></w:sdtPr><w:sdtContent>
+<w:p><w:r><w:t>Confidential cover header</w:t></w:r></w:p>
+</w:sdtContent></w:sdt><w:p><w:r><w:t>Header outside</w:t></w:r></w:p></w:hdr>"#,
+                ),
+                (
+                    "word/footer1.xml",
+                    r#"<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:p><w:r><w:t>Page </w:t></w:r><w:sdt><w:sdtContent>
+<w:fldSimple w:instr=" PAGE "/>
+</w:sdtContent></w:sdt></w:p></w:ftr>"#,
+                ),
+            ],
+        );
+
+        let document = read_docx_bytes(&bytes).expect("docx should import");
+        assert!(document.warnings.is_empty(), "{:?}", document.warnings);
+        let section = &document.sections[0];
+        let [Block::Table(table)] = section.blocks.as_slice() else {
+            panic!("one table expected");
+        };
+        assert_eq!(table.column_widths, [250, 750]);
+        let cells = table
+            .rows
+            .iter()
+            .map(|row| {
+                row.cells
+                    .iter()
+                    .map(|cell| blocks_text(&cell.blocks))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            cells,
+            [
+                ["Customer reference", "Untouched cell"],
+                ["Project amount\nCell outside", "Normal row"],
+            ]
+        );
+
+        let regions = &section.page_regions;
+        assert!(!regions.header.read_only);
+        let header_text = regions
+            .header
+            .blocks
+            .iter()
+            .map(|PageRegionBlock::Paragraph(paragraph)| inline_text(&paragraph.inlines))
+            .collect::<Vec<_>>();
+        assert_eq!(header_text, ["Confidential cover header", "Header outside"]);
+        let [PageRegionBlock::Paragraph(footer)] = regions.footer.blocks.as_slice() else {
+            panic!("one footer paragraph expected");
+        };
+        assert!(!regions.footer.read_only);
+        assert_eq!(footer.inlines[0].text, "Page ");
+        assert_eq!(footer.inlines[1].field, Some(PageField::PageNumber));
+
+        let exported = write_docx_bytes(&document).expect("docx should export");
+        let reopened = read_docx_bytes(&exported).expect("docx export should reopen");
+        assert!(reopened.warnings.is_empty(), "{:?}", reopened.warnings);
+        assert_eq!(reopened.sections[0].blocks, section.blocks);
+        assert_eq!(reopened.sections[0].page_regions, *regions);
+    }
+
+    #[test]
+    fn preserves_self_closing_and_paired_blank_paragraphs() {
+        let bytes = synthetic_docx_with_parts(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>
+<w:p><w:r><w:t>Alpha</w:t></w:r></w:p><w:p/><w:p></w:p><w:p><w:r><w:t>Omega</w:t></w:r></w:p>
+<w:tbl><w:tr><w:tc><w:p/><w:p></w:p></w:tc></w:tr></w:tbl>
+<w:sectPr><w:headerReference w:type="default" r:id="rHdr1"/></w:sectPr>
+</w:body></w:document>"#,
+            Some(
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rHdr1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>
+</Relationships>"#,
+            ),
+            None,
+            &[(
+                "word/header1.xml",
+                r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p/><w:p></w:p></w:hdr>"#,
+            )],
+        );
+
+        let document = read_docx_bytes(&bytes).expect("docx should import");
+        assert!(document.warnings.is_empty(), "{:?}", document.warnings);
+        let section = &document.sections[0];
+        let [alpha, blank_one, blank_two, omega, Block::Table(table)] = section.blocks.as_slice()
+        else {
+            panic!("expected four paragraphs and one table");
+        };
+        assert_eq!(block_text(alpha), "Alpha");
+        assert_eq!(block_text(omega), "Omega");
+        assert_eq!(*blank_one, empty_paragraph_block());
+        assert_eq!(blank_one, blank_two);
+        assert_eq!(
+            table.rows[0].cells[0].blocks,
+            [empty_paragraph_block(), empty_paragraph_block()]
+        );
+        let blank_header_paragraph = PageRegionBlock::Paragraph(PageRegionParagraph {
+            inlines: Vec::new(),
+        });
+        assert_eq!(
+            section.page_regions.header.blocks,
+            [blank_header_paragraph.clone(), blank_header_paragraph]
+        );
+
+        let exported = write_docx_bytes(&document).expect("docx should export");
+        let reopened = read_docx_bytes(&exported).expect("docx export should reopen");
+        assert!(reopened.warnings.is_empty(), "{:?}", reopened.warnings);
+        assert_eq!(reopened.sections[0].blocks, section.blocks);
+        assert_eq!(reopened.sections[0].page_regions, section.page_regions);
+    }
+
+    #[test]
+    fn escape_xml_drops_characters_forbidden_in_xml_1_0() {
+        let escaped = escape_xml("a\x0Cb\u{7F}c\u{FFFE}d\u{FFFF}e&f<g");
+        assert_eq!(escaped, "ab\u{7F}cde&amp;f&lt;g");
+        for ch in escaped.chars() {
+            assert!(is_legal_xml_char(ch));
+        }
+    }
+
+    #[test]
+    fn imports_jpeg_with_and_without_marker_padding() {
+        // A 16 × 12 grayscale JPEG generated from a single gray color.
+        let jpeg = [
+            0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00,
+            0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x08, 0x06, 0x06,
+            0x07, 0x06, 0x05, 0x08, 0x07, 0x07, 0x07, 0x09, 0x09, 0x08, 0x0a, 0x0c, 0x14, 0x0d,
+            0x0c, 0x0b, 0x0b, 0x0c, 0x19, 0x12, 0x13, 0x0f, 0x14, 0x1d, 0x1a, 0x1f, 0x1e, 0x1d,
+            0x1a, 0x1c, 0x1c, 0x20, 0x24, 0x2e, 0x27, 0x20, 0x22, 0x2c, 0x23, 0x1c, 0x1c, 0x28,
+            0x37, 0x29, 0x2c, 0x30, 0x31, 0x34, 0x34, 0x34, 0x1f, 0x27, 0x39, 0x3d, 0x38, 0x32,
+            0x3c, 0x2e, 0x33, 0x34, 0x32, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x0c, 0x00, 0x10,
+            0x01, 0x01, 0x11, 0x00, 0xff, 0xc4, 0x00, 0x15, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0xff,
+            0xc4, 0x00, 0x14, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00,
+            0x00, 0x3f, 0x00, 0x90, 0x03, 0xff, 0xd9,
+        ];
+        let mut padded = jpeg.to_vec();
+        padded.insert(2, 0xff);
+        let document_xml = synthetic_docx_image_document(&[r#"<a:blip r:embed="rImg1"/>"#]);
+        let relationships = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/sample.jpeg"/>
+</Relationships>"#;
+
+        for payload in [jpeg.as_slice(), padded.as_slice()] {
+            let bytes = synthetic_docx_with_binary_parts(
+                &document_xml,
+                Some(relationships),
+                None,
+                &[],
+                &[("word/media/sample.jpeg", payload)],
+            );
+            let document = read_docx_bytes(&bytes).expect("docx with JPEG should import");
+            assert!(document.warnings.is_empty(), "{:?}", document.warnings);
+            assert_eq!(image_block_count(&document), 1);
+            assert_eq!(document.assets.len(), 1);
+            let asset = document.assets.values().next().expect("JPEG asset");
+            assert_eq!(asset.media_type, "image/jpeg");
+            assert_eq!(asset.bytes, payload);
+        }
+    }
+
+    #[test]
+    fn rejects_docx_images_with_excessive_pixel_dimensions() {
+        let huge_dimension_png: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 1, 0, 0, 0, 1, 0, 0,
+            8, 6, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let huge_dimension_jpeg: &[u8] = &[
+            0xFF, 0xD8, 0xFF, 0xFF, 0xE0, 0x00, 0x04, 0x41, 0x42, 0xFF, 0xC0, 0x00, 0x11, 0x08,
+            0xFF, 0xFF, 0xFF, 0xFF, 0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01,
+        ];
+        let huge_dimension_webp: &[u8] = &[
+            b'R', b'I', b'F', b'F', 0x1E, 0, 0, 0, b'W', b'E', b'B', b'P', b'V', b'P', b'8', b'X',
+            10, 0, 0, 0, 0x02, 0, 0, 0, 0xFF, 0xFF, 0x7F, 0xFF, 0xFF, 0x7F,
+        ];
+        let malformed_jpeg_without_frame: &[u8] = &[0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02, 0x00, 0x00];
+        let small_webp: &[u8] = &[
+            b'R', b'I', b'F', b'F', 0x14, 0, 0, 0, b'W', b'E', b'B', b'P', b'V', b'P', b'8', b'L',
+            5, 0, 0, 0, 0x2F, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+
+        let cases: &[(&str, &[u8], bool)] = &[
+            ("media/image1.png", huge_dimension_png, false),
+            ("media/image2.jpg", huge_dimension_jpeg, false),
+            ("media/image3.webp", huge_dimension_webp, false),
+            ("media/image4.jpg", malformed_jpeg_without_frame, false),
+            ("media/image5.png", SAMPLE_PNG, true),
+            ("media/image6.webp", small_webp, true),
+        ];
+
+        let doc_xml = synthetic_docx_image_document(&[r#"<a:blip r:embed="rImg1"/>"#]);
+        for &(target, payload, should_import) in cases {
+            let rels_xml = format!(
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="{target}"/>
+</Relationships>"#
+            );
+            let bytes = synthetic_docx_with_binary_parts(
+                &doc_xml,
+                Some(&rels_xml),
+                None,
+                &[],
+                &[(&format!("word/{target}"), payload)],
+            );
+
+            let document = read_docx_bytes(&bytes).expect("image package should import");
+
+            if should_import {
+                assert_eq!(document.assets.len(), 1, "{target}");
+                assert!(
+                    !document
+                        .warnings
+                        .iter()
+                        .any(|warning| warning.code == "docx_image_part_ignored"),
+                    "{target}"
+                );
+            } else {
+                assert!(document.assets.is_empty(), "{target}");
+                assert!(
+                    document
+                        .warnings
+                        .iter()
+                        .any(|warning| warning.code == "docx_image_part_ignored"),
+                    "{target}"
+                );
+                assert_docx_image_warnings_are_generic(&document);
+            }
+        }
+    }
+
+    #[test]
     fn imports_docx_image_without_dropping_adjacent_text() {
         let bytes = synthetic_docx_with_binary_parts(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
@@ -10929,6 +11460,87 @@ mod tests {
         assert_eq!(asset.media_type, "image/png");
         assert_eq!(asset.bytes, SAMPLE_PNG);
         assert_eq!(asset.original_name, None);
+    }
+
+    #[test]
+    fn reused_docx_media_has_distinct_drawing_ids() {
+        let mut document = Document::new_untitled();
+        let asset_id = "image-1.png".to_string();
+        document.assets.insert(
+            asset_id.clone(),
+            AssetRef {
+                id: asset_id.clone(),
+                media_type: "image/png".to_string(),
+                byte_len: SAMPLE_PNG.len(),
+                bytes: SAMPLE_PNG.to_vec(),
+                original_name: None,
+            },
+        );
+        let image = Block::Image(ImageBlock {
+            asset_id,
+            presentation: ImagePresentation::default(),
+            alt_text: None,
+        });
+        document.sections[0].blocks = vec![
+            image.clone(),
+            Block::List(ListBlock {
+                definition_id: "900w-unordered".to_string(),
+                items: vec![ListItem {
+                    level: 1,
+                    blocks: vec![image.clone()],
+                }],
+            }),
+            Block::Table(Table {
+                column_widths: Vec::new(),
+                rows: vec![TableRow {
+                    cells: vec![TableCell {
+                        presentation: TableCellPresentation::default(),
+                        blocks: vec![image],
+                    }],
+                }],
+            }),
+        ];
+
+        let bytes = write_docx_bytes(&document).expect("docx should export");
+        let archive = ZipArchive::new(Cursor::new(&bytes)).expect("docx should open");
+        assert_eq!(
+            archive
+                .file_names()
+                .map(|name| name.expect("generated part name should decode"))
+                .filter(|name| name.starts_with("word/media/"))
+                .count(),
+            1
+        );
+        let document_xml = read_zip_text_part(&bytes, DOCUMENT_XML);
+        let mut reader = Reader::from_str(&document_xml);
+        let mut drawing_ids = Vec::new();
+        let mut picture_ids = Vec::new();
+        let mut image_relationships = Vec::new();
+        loop {
+            match reader.read_event().expect("generated XML should parse") {
+                Event::Empty(start) => match local_name(start.name().as_ref()) {
+                    b"docPr" => drawing_ids.push(attr_value(&start, b"id", DOCUMENT_XML).unwrap()),
+                    b"cNvPr" => picture_ids.push(attr_value(&start, b"id", DOCUMENT_XML).unwrap()),
+                    b"blip" => image_relationships
+                        .push(attr_value(&start, b"embed", DOCUMENT_XML).unwrap().unwrap()),
+                    _ => {}
+                },
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        assert_eq!(drawing_ids, ["1", "2", "3"].map(|id| Some(id.to_string())));
+        assert_eq!(picture_ids, drawing_ids);
+        assert_eq!(image_relationships.len(), 3);
+        assert!(image_relationships
+            .windows(2)
+            .all(|pair| pair[0] == pair[1]));
+        assert_eq!(
+            read_zip_text_part(&bytes, DOCUMENT_RELS)
+                .matches(REL_TYPE_IMAGE)
+                .count(),
+            1
+        );
     }
 
     #[test]
