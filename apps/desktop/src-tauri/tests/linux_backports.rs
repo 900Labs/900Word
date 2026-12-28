@@ -65,42 +65,57 @@ fn glib_boxed_value_copy_outlives_the_original() {
 // Run the registration, conversion and borrow checks as a consumer. Cargo
 // does not run the dependency's own unit tests in this workspace.
 mod boxed_registration {
-    use glib::prelude::*;
+    use glib::subclass::{prelude::BoxedType, register_boxed_type};
     use glib::translate::{FromGlibPtrBorrow, FromGlibPtrFull, IntoGlibPtr};
+    use glib::{Error, FileError, StaticType, ToValue, Type};
+    use std::sync::OnceLock;
 
-    #[derive(Clone, Debug, PartialEq, Eq, glib::Boxed)]
-    #[boxed_type(name = "MyBoxed")]
-    struct MyBoxed(String);
+    #[derive(Clone)]
+    struct RegisteredBox;
 
-    #[test]
-    fn test_register() {
-        assert!(MyBoxed::static_type().is_valid());
+    impl BoxedType for RegisteredBox {
+        const NAME: &'static str = "Word900TestRegisteredBox";
+    }
+
+    impl StaticType for RegisteredBox {
+        fn static_type() -> Type {
+            static TYPE: OnceLock<Type> = OnceLock::new();
+            *TYPE.get_or_init(register_boxed_type::<Self>)
+        }
     }
 
     #[test]
-    fn test_value() {
-        assert!(MyBoxed::static_type().is_valid());
-
-        let b = MyBoxed(String::from("abc"));
-        let v = b.to_value();
-        let b2 = v.get::<&MyBoxed>().unwrap();
-        assert_eq!(&b, b2);
+    fn registers_a_unique_boxed_type_once() {
+        let registered = RegisteredBox::static_type();
+        assert!(registered.is_a(Type::BOXED));
+        assert_eq!(Type::from_name(RegisteredBox::NAME), Some(registered));
+        assert_eq!(registered, RegisteredBox::static_type());
     }
 
     #[test]
-    fn test_from_glib_borrow() {
-        assert!(MyBoxed::static_type().is_valid());
+    fn boxed_error_value_retains_domain_code_and_message() {
+        let error = Error::new(FileError::Noent, "Missing sample");
+        let value = error.to_value();
+        drop(error);
+        let recovered = value.get::<&Error>().unwrap();
+        assert!(recovered.matches(FileError::Noent));
+        assert_eq!(recovered.message(), "Missing sample");
+    }
 
-        let b = MyBoxed(String::from("abc"));
-        // SAFETY: Each pointer originates from this owned MyBoxed. The borrow
-        // ends before we transfer ownership back exactly once.
-        let raw_ptr = unsafe { MyBoxed::into_glib_ptr(b) };
-
-        // test that the from_glib_borrow does not take ownership of the raw_ptr
-        let _ = unsafe { MyBoxed::from_glib_borrow(raw_ptr) };
-
-        let new_b = unsafe { MyBoxed::from_glib_full(raw_ptr) };
-
-        assert_eq!(new_b.0, "abc".to_string());
+    #[test]
+    fn borrowing_a_boxed_error_leaves_ownership_available_for_transfer() {
+        let error = Error::new(FileError::Failed, "Sample failure");
+        // SAFETY: Transfer the live allocation to its exact GLib pointer type.
+        let ptr: *mut glib::ffi::GError = unsafe { error.into_glib_ptr() };
+        assert!(!ptr.is_null());
+        {
+            // SAFETY: The pointer remains live until ownership is reclaimed below.
+            let borrowed = unsafe { Error::from_glib_borrow(ptr) };
+            assert_eq!(borrowed.message(), "Sample failure");
+        }
+        // SAFETY: The borrow ended, and this is the only owning conversion.
+        let owned = unsafe { Error::from_glib_full(ptr) };
+        assert!(owned.matches(FileError::Failed));
+        assert_eq!(owned.message(), "Sample failure");
     }
 }

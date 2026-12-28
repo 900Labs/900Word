@@ -13,7 +13,7 @@ The glib review also covers five files under `src/`.
 - `object.rs` checks transfer pointers before constructing the reference and avoids reading GLib’s internal reference counter in these conversions. Floating references still use `g_object_ref_sink`.
 - `value.rs` checks the source and destination for copies and handles null or empty values during cleanup. The caller still owns the live-pointer and alignment contract.
 - `log.rs` omits the numeric input when reporting an unknown log level.
-- The three boxed registration, value and ownership tests from `subclass/boxed.rs` run as [Linux consumer tests](../apps/desktop/src-tauri/tests/linux_backports.rs) because the workspace skips library-internal tests. The production boxed implementation is unchanged.
+- The three boxed checks from `subclass/boxed.rs` are adapted as [Linux consumer tests](../apps/desktop/src-tauri/tests/linux_backports.rs) because the workspace skips library-internal tests. They exercise explicit type registration and GLib’s concrete boxed `GError` value, borrow and ownership conversions. The production boxed implementation is unchanged.
 
 In Tao's `src/platform_impl/linux`, `window.rs` and `event_loop.rs` check display pointers before using them. The 0.6 handle API returns `HandleError::Unavailable` on a missing X11 connection via `checked_display.rs` declared in `mod.rs`. The 0.5 path leaves the X11 handle empty on failure. The device thread in `device.rs` exits before requesting a root window on a failed connection.
 
