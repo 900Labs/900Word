@@ -124,7 +124,7 @@ fn read_geometry(
     Ok(page.validate().is_ok().then_some(page))
 }
 
-fn millimetres(length: &str) -> Option<u16> {
+pub(super) fn millimetres(length: &str) -> Option<u16> {
     let length = length.trim();
     let (value, factor) = [("mm", 1.0), ("cm", 10.0), ("in", 25.4), ("pt", 25.4 / 72.0)]
         .iter()

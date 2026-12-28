@@ -22,7 +22,12 @@ use word_core::{
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
+mod image_styles;
+use image_styles::{ImageStyles, CAPTION_STYLES};
+
 mod page_layout;
+mod table_widths;
+mod text_styles;
 
 const ODT_MIME_TYPE: &str = "application/vnd.oasis.opendocument.text";
 const TEXT_STYLE_PREFIX: &str = "900w";
@@ -31,6 +36,14 @@ const ORDERED_LIST_STYLE: &str = "900w-ordered";
 const UNORDERED_LIST_STYLE: &str = "900w-unordered";
 const MAX_LIST_LEVEL: u8 = 8;
 const IMAGE_PARAGRAPH_STYLE: &str = "900w-image";
+const MAX_WRITER_IMAGE_CAPTION_BYTES: usize = 16 * 1024;
+const IMAGE_TEXT_NAMESPACE: Namespace<'static> =
+    Namespace(b"urn:oasis:names:tc:opendocument:xmlns:text:1.0");
+const DRAW_NAMESPACE: Namespace<'static> =
+    Namespace(b"urn:oasis:names:tc:opendocument:xmlns:drawing:1.0");
+const SVG_NAMESPACE: Namespace<'static> =
+    Namespace(b"urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0");
+const XLINK_NAMESPACE: Namespace<'static> = Namespace(b"http://www.w3.org/1999/xlink");
 const IMAGE_ALIGNMENT_STYLES: [(ImageAlignment, ParagraphAlignment, &str); 3] = [
     (
         ImageAlignment::Left,
@@ -243,6 +256,7 @@ struct AssetPayload {
     id: String,
     media_type: String,
     bytes: Vec<u8>,
+    dimensions: Option<(u32, u32)>,
 }
 
 pub fn write_odt_bytes(document: &Document) -> Result<Vec<u8>, OdtError> {
@@ -366,7 +380,7 @@ pub fn read_odt_bytes_with_limits(
             _ if name.starts_with("Pictures/") => {
                 let bytes = read_entry_bytes(&mut file, entry_byte_limit, &name)?;
                 entry_len = bytes.len() as u64;
-                let media_type = validate_image_payload(&bytes)
+                let (media_type, dimensions) = validated_image_type_and_size(&bytes)
                     .ok_or_else(|| OdtError::UnsupportedImageType { name: name.clone() })?;
                 let id = generic_imported_image_id(asset_payloads.len() + 1, media_type);
                 asset_payloads.insert(
@@ -375,6 +389,7 @@ pub fn read_odt_bytes_with_limits(
                         id,
                         media_type: media_type.to_string(),
                         bytes,
+                        dimensions,
                     },
                 );
             }
@@ -397,12 +412,24 @@ pub fn read_odt_bytes_with_limits(
     collect_page_break_styles(&styles, "styles.xml", &mut page_break_styles)?;
     collect_page_break_styles(&content, "content.xml", &mut page_break_styles)?;
     let shared_date_styles = scan_date_styles(&styles, "styles.xml")?;
+    let mut image_styles = ImageStyles::default();
+    if !asset_payloads.is_empty() {
+        image_styles.collect(&styles, "styles.xml")?;
+        image_styles.collect(&content, "content.xml")?;
+    }
+    let table_column_styles = table_widths::ColumnStyles::read(&content, &styles)?;
+    let text_styles = text_styles::TextStyles::read(&content, &styles)?;
     let mut document = parse_content_xml(
         &content,
         &asset_payloads,
         page_break_styles,
         legacy_soft_page_breaks,
         &shared_date_styles,
+        ContentStyleIndexes {
+            image_styles,
+            table_column_styles,
+            text_styles,
+        },
     )?;
     if let Some(title) = title {
         document.meta.title = title;
@@ -736,17 +763,7 @@ fn render_automatic_styles(document: &Document) -> String {
     render_date_styles(&mut output);
     render_list_style(UNORDERED_LIST_STYLE, false, &mut output);
     render_list_style(ORDERED_LIST_STYLE, true, &mut output);
-    output.push_str(
-        "<style:style style:name=\"900w-image\" style:family=\"paragraph\"/>\
-         <style:style style:name=\"900w-toc\" style:family=\"paragraph\"/>",
-    );
-    for (_, alignment, name) in IMAGE_ALIGNMENT_STYLES {
-        let format = ParagraphFormat {
-            alignment: Some(alignment),
-            ..ParagraphFormat::default()
-        };
-        output.push_str(&render_paragraph_style(name, None, Some(&format)));
-    }
+    output.push_str("<style:style style:name=\"900w-toc\" style:family=\"paragraph\"/>");
 
     for style in document.styles.values() {
         if style.kind == StyleKind::Paragraph
@@ -1242,27 +1259,38 @@ fn render_image(
         .map(|_| " word900:visible-caption=\"true\"")
         .unwrap_or_default();
     let scale = image.presentation.scale_percent.clamp(25, 200);
-    let style_name = IMAGE_ALIGNMENT_STYLES
-        .iter()
-        .find(|(alignment, _, _)| *alignment == image.presentation.alignment)
-        .map_or(IMAGE_PARAGRAPH_STYLE, |(_, _, name)| *name);
+    let style_name = if caption.is_some() {
+        CAPTION_STYLES
+            .iter()
+            .find(|(alignment, _, _)| *alignment == image.presentation.alignment)
+            .map_or(IMAGE_PARAGRAPH_STYLE, |(_, name, _)| *name)
+    } else {
+        IMAGE_ALIGNMENT_STYLES
+            .iter()
+            .find(|(alignment, _, _)| *alignment == image.presentation.alignment)
+            .map_or(IMAGE_PARAGRAPH_STYLE, |(_, _, name)| *name)
+    };
     let (width, height) = scaled_image_extents_emu(dimensions, scale);
     let width_inches = f64::from(width) / 914_400.0;
     let height_inches = f64::from(height) / 914_400.0;
     output.push_str(&format!(
         "<text:p text:style-name=\"{style_name}\"{visible_caption_attr}>\
-         <draw:frame draw:name=\"{}\" svg:title=\"{}\" text:anchor-type=\"as-char\" \
+         <draw:frame draw:name=\"{}\" text:anchor-type=\"as-char\" \
          svg:width=\"{width_inches:.6}in\" svg:height=\"{height_inches:.6}in\" \
          word900:alignment=\"{}\" word900:scale-percent=\"{}\"{}>\
-         <draw:image xlink:href=\"{}\" xlink:type=\"simple\" xlink:show=\"embed\" xlink:actuate=\"onLoad\"/>\
-         </draw:frame>",
+         <draw:image xlink:href=\"{}\" xlink:type=\"simple\" xlink:show=\"embed\" xlink:actuate=\"onLoad\"/>",
         escape_xml(&image.asset_id),
-        escape_xml_attribute(alt),
         image_alignment_name(image.presentation.alignment),
         scale,
         caption_attr,
         escape_xml(&href)
     ));
+    if image.alt_text.is_some() {
+        output.push_str("<svg:desc>");
+        output.push_str(&escape_xml(alt).replace('\r', "&#13;"));
+        output.push_str("</svg:desc>");
+    }
+    output.push_str("</draw:frame>");
     if let Some(caption) = caption {
         for line in caption.split('\n') {
             output.push_str("<text:line-break/>");
@@ -1295,6 +1323,7 @@ fn is_image_paragraph_style(name: &str) -> bool {
         || IMAGE_ALIGNMENT_STYLES
             .iter()
             .any(|(_, _, style)| *style == name)
+        || CAPTION_STYLES.iter().any(|(_, style, _)| *style == name)
 }
 
 fn render_inlines(
@@ -1322,7 +1351,15 @@ fn render_inlines(
             }
             rendered
         } else {
-            escape_xml(&inline.text)
+            let mut text = escape_xml(&inline.text);
+            if text.contains('\r') {
+                text = text.replace("\r\n", "\n");
+            }
+            if text.contains(['\n', '\r']) {
+                // ODF readers collapse literal XML line endings in paragraph text.
+                text = text.replace(['\n', '\r'], "<text:line-break/>");
+            }
+            text
         };
         let style_name = text_style_name(&inline.marks, &inline.style);
         let span_attrs = inline_span_attrs(style_name.as_deref(), inline.tracked_change.as_ref());
@@ -1350,18 +1387,58 @@ fn render_note(reference: &InlineNoteReference, document: Option<&Document>) -> 
     if note.kind != reference.kind {
         return escape_xml(&reference.label);
     }
+    let citation = escape_xml(&reference.label);
+    let custom_label = if reference.label.bytes().all(|byte| byte.is_ascii_digit()) {
+        String::new()
+    } else {
+        format!(" text:label=\"{citation}\"")
+    };
     format!(
         "<text:note text:id=\"{}\" text:note-class=\"{}\" word900:note-id=\"{}\" word900:note-kind=\"{}\">\
-         <text:note-citation>{}</text:note-citation>\
+         <text:note-citation{custom_label}>{citation}</text:note-citation>\
          <text:note-body><text:p>{}</text:p></text:note-body>\
          </text:note>",
         escape_xml(&reference.id),
         note_kind_name(reference.kind),
         escape_xml(&reference.id),
         note_kind_name(reference.kind),
-        escape_xml(&reference.label),
-        escape_xml(&note.body)
+        render_note_body(&note.body),
     )
+}
+
+fn render_note_body(body: &str) -> String {
+    let escaped = escape_xml(body);
+    let mut output = String::new();
+    let mut chars = escaped.char_indices().peekable();
+    let mut plain_start = 0;
+    while let Some((index, ch)) = chars.next() {
+        let markup = match ch {
+            '\n' => "<text:line-break/>".to_string(),
+            '\t' => "<text:tab/>".to_string(),
+            ' ' => {
+                let mut spaces = 1;
+                while chars.next_if(|(_, next)| *next == ' ').is_some() {
+                    spaces += 1;
+                }
+                let end = index + spaces;
+                if spaces == 1
+                    && index != 0
+                    && end != escaped.len()
+                    && !escaped[..index].ends_with(['\n', '\t'])
+                    && !escaped[end..].starts_with(['\n', '\t'])
+                {
+                    continue;
+                }
+                format!("<text:s text:c=\"{spaces}\"/>")
+            }
+            _ => continue,
+        };
+        output.push_str(&escaped[plain_start..index]);
+        output.push_str(&markup);
+        plain_start = chars.peek().map_or(escaped.len(), |(next, _)| *next);
+    }
+    output.push_str(&escaped[plain_start..]);
+    output
 }
 
 fn note_kind_name(kind: NoteKind) -> &'static str {
@@ -1861,7 +1938,7 @@ fn render_styles_xml(document: &Document) -> String {
          xmlns:xlink=\"http://www.w3.org/1999/xlink\" \
          xmlns:word900=\"urn:900labs:900word:metadata\" \
          office:version=\"1.3\">\
-         <office:styles>{}{}</office:styles>\
+         <office:styles>{}{}{}</office:styles>\
          <office:automatic-styles>{}",
         render_page_break_style(),
         if starts_with_page_break(document) {
@@ -1869,6 +1946,7 @@ fn render_styles_xml(document: &Document) -> String {
         } else {
             String::new()
         },
+        render_image_paragraph_styles(),
         render_page_layout_style(page)
     );
     render_date_styles(&mut output);
@@ -1945,6 +2023,30 @@ fn render_styles_xml(document: &Document) -> String {
     }
     output.push_str("</style:master-page></office:master-styles></office:document-styles>");
     output
+}
+
+fn render_image_paragraph_styles() -> String {
+    let mut xml =
+        format!("<style:style style:name=\"{IMAGE_PARAGRAPH_STYLE}\" style:family=\"paragraph\"/>");
+    for (_, alignment, name) in IMAGE_ALIGNMENT_STYLES {
+        let format = ParagraphFormat {
+            alignment: Some(alignment),
+            ..ParagraphFormat::default()
+        };
+        xml.push_str(&render_paragraph_style(name, None, Some(&format)));
+    }
+    for (_, name, alignment) in CAPTION_STYLES {
+        xml.push_str(&format!(
+            "<style:style style:name=\"{name}\" style:family=\"paragraph\">"
+        ));
+        if let Some(alignment) = alignment {
+            xml.push_str(&format!(
+                "<style:paragraph-properties fo:text-align=\"{alignment}\"/>"
+            ));
+        }
+        xml.push_str("</style:style>");
+    }
+    xml
 }
 
 fn render_page_region(
@@ -2245,14 +2347,21 @@ fn collect_page_break_styles(
     Ok(())
 }
 
+struct ContentStyleIndexes {
+    image_styles: ImageStyles,
+    table_column_styles: table_widths::ColumnStyles,
+    text_styles: text_styles::TextStyles,
+}
+
 fn parse_content_xml(
     content: &str,
     asset_payloads: &BTreeMap<String, AssetPayload>,
     page_break_styles: BTreeMap<String, PageBreakStyle>,
     legacy_soft_page_breaks: bool,
     shared_date_styles: &DateStyleMatches,
+    style_indexes: ContentStyleIndexes,
 ) -> Result<Document, OdtError> {
-    let mut reader = Reader::from_str(content);
+    let mut reader = NsReader::from_str(content);
     reader.config_mut().trim_text(false);
 
     let annotations = scan_annotation_ids(content)?;
@@ -2266,14 +2375,19 @@ fn parse_content_xml(
         date_styles,
         page_break_styles,
         legacy_soft_page_breaks,
+        style_indexes,
     );
     loop {
         match reader
             .read_event()
             .map_err(|err| xml_error("content.xml", err))?
         {
-            Event::Start(start) => state.start(&start, reader.buffer_position())?,
-            Event::Empty(start) => state.empty(&start, reader.buffer_position())?,
+            Event::Start(start) => {
+                state.start(&start, reader.buffer_position(), reader.resolver())?
+            }
+            Event::Empty(start) => {
+                state.empty(&start, reader.buffer_position(), reader.resolver())?
+            }
             Event::End(end) => state.end(end.name().as_ref())?,
             Event::Text(text) => {
                 state.text(
@@ -2315,6 +2429,7 @@ fn parse_content_xml(
 struct AnnotationIds {
     reserved: BTreeSet<String>,
     range_markers: BTreeSet<u64>,
+    reserved_note_ids: BTreeSet<String>,
 }
 
 fn scan_annotation_ids(content: &str) -> Result<AnnotationIds, OdtError> {
@@ -2348,6 +2463,14 @@ fn scan_annotation_ids(content: &str) -> Result<AnnotationIds, OdtError> {
         let visible = hidden_depth == 0;
         let position = reader.buffer_position();
         match local_name(start.name().as_ref()) {
+            b"note" if visible && ids.reserved_note_ids.len() < word_core::MAX_NOTES => {
+                if let Some(id) = attr_value_exact(&start, b"word900:note-id")?
+                    .and_then(|value| validate_note_id(&value).ok())
+                    .filter(|id| id.starts_with("note-writer-"))
+                {
+                    ids.reserved_note_ids.insert(id);
+                }
+            }
             b"annotation" => {
                 let name = attr_value(&start, b"name")?;
                 if let Some(name) = &name {
@@ -3029,12 +3152,16 @@ struct ParseState<'a> {
     contexts: Vec<ParseContext>,
     active_text: Option<ActiveText>,
     active_frame: Option<ImageFrame>,
+    image_styles: ImageStyles,
     active_style_name: Option<String>,
+    active_table_style: bool,
     styles: BTreeMap<StyleId, Style>,
     assets: BTreeMap<String, AssetRef>,
     asset_payloads: &'a BTreeMap<String, AssetPayload>,
     comments: BTreeMap<String, CommentThread>,
     lists: BTreeMap<String, ListDefinition>,
+    table_column_styles: table_widths::ColumnStyles,
+    text_styles: text_styles::TextStyles,
     page: PageSetup,
     track_changes: TrackChangesState,
     notes: BTreeMap<String, Note>,
@@ -3055,6 +3182,7 @@ struct ParseState<'a> {
     annotation_ranges: Vec<(String, String)>,
     active_note: Option<NoteParse>,
     note_depth: usize,
+    writer_note_ids: BTreeSet<String>,
 }
 
 impl<'a> ParseState<'a> {
@@ -3064,18 +3192,23 @@ impl<'a> ParseState<'a> {
         date_styles: DateStyleMatches,
         page_break_styles: BTreeMap<String, PageBreakStyle>,
         legacy_soft_page_breaks: bool,
+        style_indexes: ContentStyleIndexes,
     ) -> Self {
         Self {
             blocks: Vec::new(),
             contexts: Vec::new(),
             active_text: None,
             active_frame: None,
+            image_styles: style_indexes.image_styles,
             active_style_name: None,
+            active_table_style: false,
             styles: Document::new_untitled().styles,
             assets: BTreeMap::new(),
             asset_payloads,
             comments: BTreeMap::new(),
             lists: Document::new_untitled().lists,
+            table_column_styles: style_indexes.table_column_styles,
+            text_styles: style_indexes.text_styles,
             page: PageSetup::default(),
             track_changes: TrackChangesState::default(),
             notes: BTreeMap::new(),
@@ -3096,24 +3229,30 @@ impl<'a> ParseState<'a> {
             annotation_ranges: Vec::new(),
             active_note: None,
             note_depth: 0,
+            writer_note_ids: BTreeSet::new(),
         }
     }
 
-    fn start(&mut self, start: &BytesStart<'_>, position: u64) -> Result<(), OdtError> {
+    fn start(
+        &mut self,
+        start: &BytesStart<'_>,
+        position: u64,
+        resolver: &quick_xml::name::NamespaceResolver,
+    ) -> Result<(), OdtError> {
         if self.unsupported_depth > 0 {
             self.unsupported_depth += 1;
             return Ok(());
         }
-        if self.omit_hidden_section(start)? {
-            self.unsupported_depth = 1;
+        if let Some(note) = self.active_note.as_mut() {
+            self.note_depth += 1;
+            note.element(start, resolver, self.note_depth, false)?;
             return Ok(());
         }
-
-        if self.active_note.is_some() {
-            self.note_depth += 1;
-            if let Some(note) = self.active_note.as_mut() {
-                note.start(local_name(start.name().as_ref()));
-            }
+        if self.active_frame.is_some() {
+            return self.read_frame_child(start, resolver, false);
+        }
+        if self.omit_hidden_section(start)? {
+            self.unsupported_depth = 1;
             return Ok(());
         }
 
@@ -3129,15 +3268,15 @@ impl<'a> ParseState<'a> {
             b"text" => self.read_track_changes_state(start)?,
             b"document-content" | b"automatic-styles" | b"body" => {}
             b"section" => self.flatten_section(),
-            b"p" => self.start_paragraph(start)?,
+            b"p" => self.start_paragraph(start, resolver)?,
             b"h" => self.start_heading(start)?,
             b"soft-page-break" => {
                 self.read_soft_page_break();
                 self.unsupported_depth = 1;
             }
-            b"span" => self.start_span(start)?,
+            b"span" => self.start_span(start, resolver)?,
             b"a" => self.start_link(start)?,
-            b"note" => self.start_note(start)?,
+            b"note" if is_odf_note_markup(start, resolver) => self.start_note(start, resolver)?,
             b"annotation" => self.start_annotation(start, position)?,
             b"annotation-end" => self.end_annotation_anchor(start, position)?,
             b"page-number" => self.start_page_field(PageField::PageNumber),
@@ -3172,18 +3311,19 @@ impl<'a> ParseState<'a> {
                 };
                 self.contexts.push(ParseContext::Table {
                     column_widths,
+                    declarations: table_widths::ColumnDeclarations::default(),
                     rows: Vec::new(),
                 });
             }
-            b"table-row" => self
-                .contexts
-                .push(ParseContext::TableRow { cells: Vec::new() }),
-            b"table-cell" => self.contexts.push(ParseContext::TableCell {
-                presentation: parse_table_cell_presentation(start)?,
-                blocks: Vec::new(),
-            }),
+            b"table-row" => self.start_table_row(start)?,
+            b"table-cell" => self.start_table_cell(start)?,
             b"table-column" => self.read_table_column(start)?,
-            b"style" => self.start_style(start)?,
+            name if unsupported_table_structure(name) => {
+                self.mark_table_columns_complex();
+                self.warn_unsupported_element(name);
+                self.unsupported_depth = 1;
+            }
+            b"style" => self.start_style(start, resolver)?,
             b"page-layout" => {}
             b"page-layout-properties" => self.read_page_layout_properties(start)?,
             b"paragraph-properties" => self.read_paragraph_style_properties(start)?,
@@ -3194,8 +3334,7 @@ impl<'a> ParseState<'a> {
                 self.record_writer_list_level(start, false)?;
             }
             b"list-level-properties" => self.unsupported_depth = 1,
-            b"frame" => self.start_frame(start)?,
-            b"image" => self.start_image(start)?,
+            b"frame" => self.start_frame(start, resolver)?,
             unknown => {
                 self.warn_unsupported_element(unknown);
                 self.unsupported_depth = 1;
@@ -3204,15 +3343,23 @@ impl<'a> ParseState<'a> {
         Ok(())
     }
 
-    fn empty(&mut self, start: &BytesStart<'_>, position: u64) -> Result<(), OdtError> {
-        if self.unsupported_depth > 0 || self.omit_hidden_section(start)? {
+    fn empty(
+        &mut self,
+        start: &BytesStart<'_>,
+        position: u64,
+        resolver: &quick_xml::name::NamespaceResolver,
+    ) -> Result<(), OdtError> {
+        if self.unsupported_depth > 0 {
             return Ok(());
         }
-
-        if self.active_note.is_some() {
-            if let Some(note) = self.active_note.as_mut() {
-                note.empty(local_name(start.name().as_ref()));
-            }
+        if let Some(note) = self.active_note.as_mut() {
+            note.element(start, resolver, self.note_depth + 1, true)?;
+            return Ok(());
+        }
+        if self.active_frame.is_some() {
+            return self.read_frame_child(start, resolver, true);
+        }
+        if self.omit_hidden_section(start)? {
             return Ok(());
         }
 
@@ -3232,13 +3379,21 @@ impl<'a> ParseState<'a> {
             }
             b"line-break" => {
                 if let Some(active) = self.active_text.as_mut() {
+                    if active.text.is_empty()
+                        && active.inlines.is_empty()
+                        && active.embedded_blocks.len() == 1
+                        && resolver.resolve_element(start.name()).0
+                            == ResolveResult::Bound(IMAGE_TEXT_NAMESPACE)
+                    {
+                        active.image_caption_follows_frame = true;
+                    }
                     active.text.push('\n');
                 }
             }
             b"bookmark" | b"bookmark-start" => self.read_inline_bookmark_id(start)?,
             b"bookmark-end" => {}
             b"p" if self.active_text.is_none() => {
-                self.start_paragraph(start)?;
+                self.start_paragraph(start, resolver)?;
                 self.finish_text_block();
             }
             b"h" if self.active_text.is_none() => {
@@ -3246,7 +3401,10 @@ impl<'a> ParseState<'a> {
                 self.finish_text_block();
             }
             b"section" => self.flatten_section(),
-            b"note" => self.start_and_finish_empty_note(start)?,
+            b"note" if is_odf_note_markup(start, resolver) => {
+                self.start_note(start, resolver)?;
+                self.finish_note();
+            }
             b"annotation" => self.start_and_finish_empty_annotation(start, position)?,
             b"annotation-end" => self.end_annotation_anchor(start, position)?,
             b"soft-page-break" => self.read_soft_page_break(),
@@ -3259,14 +3417,13 @@ impl<'a> ParseState<'a> {
                 }
             }
             b"date-style" if is_native_date_style(start)? => {}
-            b"image" => self.start_image(start)?,
             b"frame" => {
-                self.start_frame(start)?;
+                self.start_frame(start, resolver)?;
                 self.finish_frame();
             }
             b"style" => {
-                self.start_style(start)?;
-                self.active_style_name = None;
+                self.start_style(start, resolver)?;
+                self.finish_style();
             }
             b"page-layout" => {}
             b"page-layout-properties" => self.read_page_layout_properties(start)?,
@@ -3284,8 +3441,20 @@ impl<'a> ParseState<'a> {
                 self.record_writer_list_level(start, false)?;
             }
             b"paragraph-properties" => self.read_paragraph_style_properties(start)?,
+            b"graphic-properties"
+                if self.active_text.is_none()
+                    && image_styles::neutral_graphic_properties(start, resolver)? => {}
             b"table-column-properties" => {}
+            b"table-properties"
+                if self.active_table_style
+                    && table_widths::is_neutral_table_properties(start, resolver)? => {}
             b"table-column" => self.read_table_column(start)?,
+            name if unsupported_table_structure(name)
+                || matches!(name, b"table-row" | b"table-cell") =>
+            {
+                self.mark_table_columns_complex();
+                self.warn_unsupported_element(name);
+            }
             b"text" => self.read_track_changes_state(start)?,
             unknown => self.warn_unsupported_element(unknown),
         }
@@ -3298,15 +3467,23 @@ impl<'a> ParseState<'a> {
             return Ok(());
         }
 
-        if self.active_note.is_some() {
-            let local = local_name(name);
-            if let Some(note) = self.active_note.as_mut() {
-                note.end(local);
-            }
-            if local == b"note" && self.note_depth == 1 {
+        if let Some(note) = self.active_note.as_mut() {
+            if self.note_depth == 1 {
                 self.finish_note();
             } else {
-                self.note_depth = self.note_depth.saturating_sub(1);
+                note.end(self.note_depth);
+                self.note_depth -= 1;
+            }
+            return Ok(());
+        }
+        if let Some(frame) = self.active_frame.as_mut() {
+            if frame.depth == 0 {
+                self.finish_frame();
+            } else {
+                frame.depth -= 1;
+                if frame.depth == 0 {
+                    frame.capture_alt = None;
+                }
             }
             return Ok(());
         }
@@ -3347,18 +3524,27 @@ impl<'a> ParseState<'a> {
             b"table-cell" => self.finish_table_cell(),
             b"table-row" => self.finish_table_row(),
             b"table" => self.finish_table(),
-            b"frame" => self.finish_frame(),
-            b"style" => self.active_style_name = None,
+            b"style" => self.finish_style(),
             _ => {}
         }
         Ok(())
     }
 
-    fn start_style(&mut self, start: &BytesStart<'_>) -> Result<(), OdtError> {
-        self.active_style_name = None;
+    fn start_style(
+        &mut self,
+        start: &BytesStart<'_>,
+        resolver: &quick_xml::name::NamespaceResolver,
+    ) -> Result<(), OdtError> {
+        self.finish_style();
         let Some(family) = attr_value(start, b"family")? else {
             return Ok(());
         };
+        if family == "table" {
+            self.active_table_style = resolver.resolve_element(start.name()).0
+                == ResolveResult::Bound(STYLE_NAMESPACE)
+                && style_xml_attribute(start, resolver, STYLE_NAMESPACE, b"family")?.as_deref()
+                    == Some("table");
+        }
         if family != "paragraph" {
             return Ok(());
         }
@@ -3393,16 +3579,74 @@ impl<'a> ParseState<'a> {
         Ok(())
     }
 
+    fn finish_style(&mut self) {
+        self.active_style_name = None;
+        self.active_table_style = false;
+    }
+
     fn read_table_column(&mut self, start: &BytesStart<'_>) -> Result<(), OdtError> {
-        if attr_value(start, b"style-name")?.is_some()
-            && !matches!(self.contexts.last(), Some(ParseContext::Table { column_widths, .. }) if !column_widths.is_empty())
+        let style_name = attr_value(start, b"style-name")?;
+        if let Some(ParseContext::Table {
+            declarations, rows, ..
+        }) = self.contexts.last_mut()
         {
-            self.warn_once(
-                "odt_table_column_formatting_flattened",
-                "External table column formatting was omitted during import",
+            let repeated = attr_value(start, b"number-columns-repeated")?;
+            declarations.record(
+                &self.table_column_styles,
+                style_name.as_deref(),
+                repeated.as_deref(),
             );
+            if !rows.is_empty()
+                || !matches!(
+                    attr_value(start, b"visibility")?.as_deref(),
+                    None | Some("visible")
+                )
+            {
+                declarations.set_complex();
+            }
+        } else if style_name.is_some() {
+            self.warn_unsupported_table_columns();
         }
         Ok(())
+    }
+
+    fn start_table_row(&mut self, start: &BytesStart<'_>) -> Result<(), OdtError> {
+        if !single_table_count(start, b"number-rows-repeated")? {
+            self.mark_table_columns_complex();
+        }
+        self.contexts
+            .push(ParseContext::TableRow { cells: Vec::new() });
+        Ok(())
+    }
+
+    fn start_table_cell(&mut self, start: &BytesStart<'_>) -> Result<(), OdtError> {
+        if !single_table_count(start, b"number-columns-repeated")?
+            || !single_table_count(start, b"number-columns-spanned")?
+            || !single_table_count(start, b"number-rows-spanned")?
+        {
+            self.mark_table_columns_complex();
+        }
+        self.contexts.push(ParseContext::TableCell {
+            presentation: parse_table_cell_presentation(start)?,
+            blocks: Vec::new(),
+        });
+        Ok(())
+    }
+
+    fn mark_table_columns_complex(&mut self) {
+        for context in self.contexts.iter_mut().rev() {
+            if let ParseContext::Table { declarations, .. } = context {
+                declarations.set_complex();
+                break;
+            }
+        }
+    }
+
+    fn warn_unsupported_table_columns(&mut self) {
+        self.warn_once(
+            "odt_table_column_formatting_flattened",
+            "External table column formatting was omitted during import",
+        );
     }
 
     fn read_paragraph_style_properties(&mut self, start: &BytesStart<'_>) -> Result<(), OdtError> {
@@ -3431,22 +3675,22 @@ impl<'a> ParseState<'a> {
             }
         }
         if let Some(value) = attr_value(start, b"margin-top")? {
-            if let Some(mm) = parse_mm_attr(&value) {
+            if let Some(mm) = parse_paragraph_mm_attr(&value) {
                 format.spacing_before_mm = Some(mm);
             }
         }
         if let Some(value) = attr_value(start, b"margin-bottom")? {
-            if let Some(mm) = parse_mm_attr(&value) {
+            if let Some(mm) = parse_paragraph_mm_attr(&value) {
                 format.spacing_after_mm = Some(mm);
             }
         }
         if let Some(value) = attr_value(start, b"margin-left")? {
-            if let Some(mm) = parse_mm_attr(&value) {
+            if let Some(mm) = parse_paragraph_mm_attr(&value) {
                 format.indent_start_mm = Some(mm);
             }
         }
         if let Some(value) = attr_value(start, b"margin-right")? {
-            if let Some(mm) = parse_mm_attr(&value) {
+            if let Some(mm) = parse_paragraph_mm_attr(&value) {
                 format.indent_end_mm = Some(mm);
             }
         }
@@ -3558,7 +3802,11 @@ impl<'a> ParseState<'a> {
         }
     }
 
-    fn start_paragraph(&mut self, start: &BytesStart<'_>) -> Result<(), OdtError> {
+    fn start_paragraph(
+        &mut self,
+        start: &BytesStart<'_>,
+        resolver: &quick_xml::name::NamespaceResolver,
+    ) -> Result<(), OdtError> {
         if self.active_text.is_some() {
             self.warn(
                 "odt_nested_paragraph",
@@ -3598,6 +3846,14 @@ impl<'a> ParseState<'a> {
         let mut active = ActiveText::paragraph(StyleId::from(display_style), format, bookmark_id);
         active.visible_image_caption = is_image_paragraph_style(&style)
             && attr_value_exact(start, b"word900:visible-caption")?.as_deref() == Some("true");
+        if resolver.resolve_element(start.name()).0 == ResolveResult::Bound(IMAGE_TEXT_NAMESPACE) {
+            let image_style =
+                style_xml_attribute(start, resolver, IMAGE_TEXT_NAMESPACE, b"style-name")?;
+            if let Some(name) = image_style.as_deref() {
+                active.named_image_caption = self.image_styles.is_caption_style(name);
+                active.image_alignment = self.image_styles.alignment(name);
+            }
+        }
         active.page_breaks = page_breaks;
         self.set_active_text(active);
         Ok(())
@@ -3658,22 +3914,60 @@ impl<'a> ParseState<'a> {
         Ok(())
     }
 
-    fn start_span(&mut self, start: &BytesStart<'_>) -> Result<(), OdtError> {
+    fn start_span(
+        &mut self,
+        start: &BytesStart<'_>,
+        resolver: &quick_xml::name::NamespaceResolver,
+    ) -> Result<(), OdtError> {
         let style_name = attr_value(start, b"style-name")?;
         let tracked_change = self.read_tracked_change(start)?;
+        let writer_name = if style_name.is_some()
+            && resolver.resolve_element(start.name()).0
+                == ResolveResult::Bound(IMAGE_TEXT_NAMESPACE)
+        {
+            style_xml_attribute(start, resolver, IMAGE_TEXT_NAMESPACE, b"style-name")?
+        } else {
+            None
+        };
+        let writer_style = writer_name
+            .as_deref()
+            .and_then(|name| self.text_styles.get(name));
+        let unsupported = self.active_text.is_some()
+            && writer_style.is_none()
+            && writer_name
+                .as_deref()
+                .and_then(text_styles::writer_text_style_id)
+                .is_some();
         if let Some(active) = self.active_text.as_mut() {
             active.flush();
-            let marks = style_name
-                .as_deref()
-                .map(marks_from_text_style)
-                .unwrap_or_default();
-            let inline_style = style_name
-                .as_deref()
-                .map(inline_style_from_text_style)
-                .unwrap_or_default();
+            let (marks, inline_style) = if let Some(style) = writer_style {
+                let marks = if style.bold {
+                    vec![InlineMark::Bold]
+                } else {
+                    Vec::new()
+                };
+                (marks, style.inline.clone())
+            } else {
+                (
+                    style_name
+                        .as_deref()
+                        .map(marks_from_text_style)
+                        .unwrap_or_default(),
+                    style_name
+                        .as_deref()
+                        .map(inline_style_from_text_style)
+                        .unwrap_or_default(),
+                )
+            };
             active.mark_stack.push(marks);
             active.style_stack.push(inline_style);
             active.tracked_change_stack.push(tracked_change);
+        }
+        if unsupported {
+            self.warn_once(
+                "odt_unsupported_text_style",
+                "An unsupported Writer character style was imported as visible text",
+            );
         }
         Ok(())
     }
@@ -3761,26 +4055,32 @@ impl<'a> ParseState<'a> {
         }
     }
 
-    fn start_note(&mut self, start: &BytesStart<'_>) -> Result<(), OdtError> {
-        let odf_kind = attr_value(start, b"note-class")?.and_then(|value| parse_note_kind(&value));
-        let word900_kind = attr_value_exact(start, b"word900:note-kind")?
-            .and_then(|value| parse_note_kind(&value));
-        let word900_id = attr_value_exact(start, b"word900:note-id")?
-            .and_then(|value| validate_note_id(&value).ok());
-        let kind = match (word900_kind, odf_kind) {
-            (Some(word900_kind), Some(odf_kind)) if word900_kind == odf_kind => Some(word900_kind),
-            _ => None,
+    fn start_note(
+        &mut self,
+        start: &BytesStart<'_>,
+        resolver: &quick_xml::name::NamespaceResolver,
+    ) -> Result<(), OdtError> {
+        let odf_kind = odf_note_attribute(start, resolver, b"note-class")?
+            .as_deref()
+            .and_then(parse_note_kind);
+        let word900_kind = attr_value_exact(start, b"word900:note-kind")?;
+        let word900_id = attr_value_exact(start, b"word900:note-id")?;
+        let (kind, identity) = if word900_kind.is_none() && word900_id.is_none() {
+            let writer_id =
+                odf_note_attribute(start, resolver, b"id")?.filter(|id| writer_note_id(id));
+            let kind = odf_kind.filter(|_| writer_id.is_some());
+            (kind, writer_id.map(NoteIdentity::Writer))
+        } else {
+            let kind = odf_kind
+                .filter(|kind| word900_kind.as_deref().and_then(parse_note_kind) == Some(*kind));
+            let identity = word900_id
+                .as_deref()
+                .and_then(|id| validate_note_id(id).ok())
+                .map(NoteIdentity::Native);
+            (kind, identity)
         };
-        self.active_note = Some(NoteParse::new(word900_id, kind));
+        self.active_note = Some(NoteParse::new(identity, kind, odf_kind));
         self.note_depth = 1;
-        Ok(())
-    }
-
-    fn start_and_finish_empty_note(&mut self, start: &BytesStart<'_>) -> Result<(), OdtError> {
-        self.start_note(start)?;
-        if self.active_note.is_some() {
-            self.finish_note();
-        }
         Ok(())
     }
 
@@ -3790,58 +4090,49 @@ impl<'a> ParseState<'a> {
         };
         self.note_depth = 0;
         let Some(kind) = note.kind else {
-            self.warn(
+            self.warn_once(
                 "odt_unsupported_note",
                 "Unsupported note type was imported as visible text",
             );
             self.push_visible_note_fallback(&note);
             return;
         };
-        let Some(id) = note
-            .id
-            .as_deref()
-            .and_then(|value| validate_note_id(value).ok())
-        else {
-            self.warn(
+        let Some(identity) = note.identity.as_ref() else {
+            self.warn_once(
                 "odt_unsafe_note",
                 "Unsafe note metadata was imported as visible text",
             );
             self.push_visible_note_fallback(&note);
             return;
         };
-        let label = match validate_note_label(&note.citation) {
+        if note.unsupported_content
+            || !note.seen_body
+            || (matches!(identity, NoteIdentity::Writer(_)) && !note.seen_citation)
+        {
+            self.warn_once(
+                "odt_unsupported_note_content",
+                "Unsupported note content was imported as visible text",
+            );
+            self.push_visible_note_fallback(&note);
+            return;
+        }
+        let label = match validate_note_label(&note.citation.value) {
             Ok(label) => label,
             Err(_) => (self.notes.len() + 1).to_string(),
         };
-        let body = match validate_note_body(&note.body) {
-            Ok(body) => body,
-            Err(_) => {
-                self.warn(
-                    "odt_invalid_note",
-                    "Invalid note body was imported as visible text",
-                );
-                self.push_visible_note_fallback(&note);
-                return;
-            }
-        };
-        if note.overflowed {
-            self.warn(
+        let Some(body) = validate_note_body(&note.body.value)
+            .ok()
+            .filter(|_| !note.overflowed)
+        else {
+            self.warn_once(
                 "odt_invalid_note",
                 "Invalid note body was imported as visible text",
             );
             self.push_visible_note_fallback(&note);
             return;
-        }
-        if self.notes.contains_key(&id) {
-            self.warn(
-                "odt_duplicate_note",
-                "Duplicate note metadata was imported as visible text",
-            );
-            self.push_visible_note_fallback(&note);
-            return;
-        }
+        };
         if self.notes.len() >= word_core::MAX_NOTES {
-            self.warn(
+            self.warn_once(
                 "odt_too_many_notes",
                 "Excess ODT note metadata was imported as visible text",
             );
@@ -3849,13 +4140,29 @@ impl<'a> ParseState<'a> {
             return;
         }
         if self.active_text.is_none() {
-            self.warn(
+            self.warn_once(
                 "odt_unanchored_note",
                 "Note outside editable text was imported as visible text",
             );
             self.push_visible_note_fallback(&note);
             return;
         }
+        let duplicate = match identity {
+            NoteIdentity::Native(id) => self.notes.contains_key(id),
+            NoteIdentity::Writer(id) => !self.writer_note_ids.insert(id.clone()),
+        };
+        if duplicate {
+            self.warn_once(
+                "odt_duplicate_note",
+                "Duplicate note metadata was imported as visible text",
+            );
+            self.push_visible_note_fallback(&note);
+            return;
+        }
+        let id = match identity {
+            NoteIdentity::Native(id) => id.clone(),
+            NoteIdentity::Writer(id) => self.writer_model_note_id(id),
+        };
         self.notes.insert(
             id.clone(),
             Note {
@@ -3869,17 +4176,35 @@ impl<'a> ParseState<'a> {
         }
     }
 
+    fn writer_model_note_id(&self, source_id: &str) -> String {
+        let preferred = format!("note-writer-{source_id}");
+        let reserved = |id: &str| {
+            self.annotation_ids.reserved_note_ids.contains(id) || self.notes.contains_key(id)
+        };
+        if !reserved(&preferred) {
+            return preferred;
+        }
+        let mut suffix = 2;
+        loop {
+            let candidate = format!("{preferred}-{suffix}");
+            if !reserved(&candidate) {
+                return candidate;
+            }
+            suffix += 1;
+        }
+    }
+
     fn push_visible_note_fallback(&mut self, note: &NoteParse) {
         let mut text = String::new();
-        let kind = note.kind.unwrap_or(NoteKind::Footnote);
+        let kind = note.display_kind.unwrap_or(NoteKind::Footnote);
         text.push('[');
         text.push_str(note_kind_name(kind));
-        let citation = note.citation.trim();
+        let citation = note.citation.value.trim();
         if !citation.is_empty() {
             text.push(' ');
             text.push_str(citation);
         }
-        let body = note.body.trim();
+        let body = note.body.value.trim();
         if !body.is_empty() {
             text.push_str(": ");
             text.push_str(body);
@@ -4016,6 +4341,19 @@ impl<'a> ParseState<'a> {
 
     fn text(&mut self, value: &str) {
         if self.unsupported_depth > 0 {
+            return;
+        }
+        if let Some(frame) = self.active_frame.as_mut() {
+            if frame.depth == 1 {
+                let destination = match frame.capture_alt {
+                    Some(ImageAltElement::Description) => frame.description.as_mut(),
+                    Some(ImageAltElement::Title) => frame.title.as_mut(),
+                    None => None,
+                };
+                if let Some(destination) = destination {
+                    destination.push_str(value);
+                }
+            }
             return;
         }
         if let Some(note) = self.active_note.as_mut() {
@@ -4258,35 +4596,86 @@ impl<'a> ParseState<'a> {
         );
     }
 
-    fn start_frame(&mut self, start: &BytesStart<'_>) -> Result<(), OdtError> {
-        let name = attr_value(start, b"name")?;
-        let alt_text = attr_value(start, b"title")?;
-        let alignment = attr_value(start, b"alignment")?
+    fn start_frame(
+        &mut self,
+        start: &BytesStart<'_>,
+        resolver: &quick_xml::name::NamespaceResolver,
+    ) -> Result<(), OdtError> {
+        let alt_text = style_xml_attribute(start, resolver, SVG_NAMESPACE, b"title")?;
+        let alignment = attr_value_exact(start, b"word900:alignment")?
             .as_deref()
-            .and_then(parse_image_alignment)
-            .unwrap_or_default();
-        let scale_percent = attr_value(start, b"scale-percent")?
+            .and_then(parse_image_alignment);
+        let scale_percent = attr_value_exact(start, b"word900:scale-percent")?
             .and_then(|value| value.parse::<u16>().ok())
-            .map(|value| value.clamp(25, 200))
-            .unwrap_or(100);
-        let caption = attr_value(start, b"caption")?.filter(|value| !value.trim().is_empty());
+            .map(|value| value.clamp(25, 200));
+        let caption =
+            attr_value_exact(start, b"word900:caption")?.filter(|value| !value.trim().is_empty());
+        let graphic_style = style_xml_attribute(start, resolver, DRAW_NAMESPACE, b"style-name")?;
+        let as_char = style_xml_attribute(start, resolver, IMAGE_TEXT_NAMESPACE, b"anchor-type")?
+            .as_deref()
+            == Some("as-char");
+        let standard_geometry = as_char
+            && resolver.resolve_element(start.name()).0 == ResolveResult::Bound(DRAW_NAMESPACE)
+            && style_xml_attribute(start, resolver, DRAW_NAMESPACE, b"transform")?.is_none()
+            && self
+                .image_styles
+                .allows_native_geometry(graphic_style.as_deref());
+        let dimensions = if standard_geometry {
+            let width = style_xml_attribute(start, resolver, SVG_NAMESPACE, b"width")?;
+            let height = style_xml_attribute(start, resolver, SVG_NAMESPACE, b"height")?;
+            width
+                .as_deref()
+                .and_then(image_styles::length_emu)
+                .zip(height.as_deref().and_then(image_styles::length_emu))
+        } else {
+            None
+        };
         self.active_frame = Some(ImageFrame {
-            _name: name,
             alt_text,
+            description: None,
+            title: None,
             href: None,
-            presentation: ImagePresentation {
-                alignment,
-                scale_percent,
-                caption,
-            },
+            alignment,
+            scale_percent,
+            caption,
+            dimensions,
+            capture_alt: None,
+            depth: 0,
         });
         Ok(())
     }
 
-    fn start_image(&mut self, start: &BytesStart<'_>) -> Result<(), OdtError> {
-        let href = attr_value(start, b"href")?;
-        if let Some(frame) = self.active_frame.as_mut() {
-            frame.href = href;
+    fn read_frame_child(
+        &mut self,
+        start: &BytesStart<'_>,
+        resolver: &quick_xml::name::NamespaceResolver,
+        empty: bool,
+    ) -> Result<(), OdtError> {
+        let frame = self.active_frame.as_mut().expect("frame is open");
+        let direct = frame.depth == 0;
+        frame.depth += usize::from(!empty);
+        let (namespace, local) = resolver.resolve_element(start.name());
+        match (direct, namespace, local.as_ref()) {
+            (true, ResolveResult::Bound(DRAW_NAMESPACE), b"image") if frame.href.is_none() => {
+                frame.href = style_xml_attribute(start, resolver, XLINK_NAMESPACE, b"href")?;
+            }
+            (true, ResolveResult::Bound(SVG_NAMESPACE), b"desc") if frame.description.is_none() => {
+                frame.description = Some(String::new());
+                frame.capture_alt = (!empty).then_some(ImageAltElement::Description);
+            }
+            (true, ResolveResult::Bound(SVG_NAMESPACE), b"title") if frame.title.is_none() => {
+                frame.title = Some(String::new());
+                frame.capture_alt = (!empty).then_some(ImageAltElement::Title);
+            }
+            _ => {
+                frame.dimensions = None;
+                match frame.capture_alt.take() {
+                    Some(ImageAltElement::Description) => frame.description = None,
+                    Some(ImageAltElement::Title) => frame.title = None,
+                    None => {}
+                }
+                self.warn_unsupported_element(local.as_ref());
+            }
         }
         Ok(())
     }
@@ -4326,49 +4715,90 @@ impl<'a> ParseState<'a> {
     }
 
     fn finish_text_block_contents(&mut self, mut active: ActiveText) {
-        let embedded = std::mem::take(&mut active.embedded_blocks);
-        let is_image_paragraph = matches!(
-            &active.kind,
-            ActiveTextKind::Paragraph { style, .. } if is_image_paragraph_style(style.as_str())
-        );
-        if active.visible_image_caption {
-            if let ([Block::Image(image)], [inline]) =
-                (embedded.as_slice(), active.inlines.as_slice())
-            {
-                if image
-                    .presentation
-                    .caption
-                    .as_deref()
-                    .is_some_and(|caption| *inline == Inline::text(format!("\n{caption}")))
-                {
-                    active.inlines.clear();
-                }
-            }
-        }
-        if is_image_paragraph {
-            active
-                .inlines
-                .retain(|inline| !inline.text.trim().is_empty());
-        }
-        if active.inlines.is_empty() && embedded.len() == 1 && is_image_paragraph {
-            self.push_block(embedded.into_iter().next().expect("checked length"));
-            return;
-        }
-        if active.inlines.is_empty() && embedded.is_empty() && is_image_paragraph {
-            return;
-        }
-
+        let mut embedded = std::mem::take(&mut active.embedded_blocks);
         let block = match active.kind {
             ActiveTextKind::Paragraph {
-                bookmark_id,
+                mut bookmark_id,
                 style,
                 format,
-            } => Block::Paragraph(Paragraph {
-                bookmark_id,
-                style,
-                format,
-                inlines: active.inlines,
-            }),
+            } => {
+                if let [picture] = embedded.as_mut_slice() {
+                    if bookmark_id.is_none() && picture.inline_offset == 0 {
+                        let label = active
+                            .image_caption_follows_frame
+                            .then(|| plain_image_caption(&active.inlines))
+                            .flatten();
+                        if let Some(label) = label {
+                            let caption = &mut picture.image.presentation.caption;
+                            if active.visible_image_caption && caption.as_deref() == Some(label) {
+                                active.inlines.clear();
+                            } else if active.named_image_caption
+                                && picture.infer_alignment
+                                && caption.is_none()
+                                && label.len() <= MAX_WRITER_IMAGE_CAPTION_BYTES
+                                && !label.trim().is_empty()
+                            {
+                                *caption = Some(label.to_owned());
+                                active.inlines.clear();
+                            }
+                        }
+                        if picture.infer_alignment
+                            && (active.inlines.is_empty() || active.image_caption_follows_frame)
+                        {
+                            if let Some(alignment) = active.image_alignment {
+                                picture.image.presentation.alignment = alignment;
+                            }
+                        }
+                    }
+                }
+                if !embedded.is_empty() {
+                    // The model stores images as blocks. Split mixed paragraphs at
+                    // the image so prose remains on the original side of it.
+                    let mut inlines = active.inlines.into_iter();
+                    let mut inline_offset = 0;
+                    for picture in embedded {
+                        let count = picture.inline_offset - inline_offset;
+                        if count > 0 || bookmark_id.is_some() {
+                            self.push_block(Block::Paragraph(Paragraph {
+                                bookmark_id: bookmark_id.take(),
+                                style: style.clone(),
+                                format: format.clone(),
+                                inlines: inlines.by_ref().take(count).collect(),
+                            }));
+                        }
+                        inline_offset = picture.inline_offset;
+                        self.push_block(Block::Image(picture.image));
+                    }
+                    let rest = inlines.collect::<Vec<_>>();
+                    if !rest.is_empty() {
+                        self.push_block(Block::Paragraph(Paragraph {
+                            bookmark_id,
+                            style,
+                            format,
+                            inlines: rest,
+                        }));
+                    }
+                    return;
+                }
+                if bookmark_id.is_none()
+                    && is_image_paragraph_style(style.as_str())
+                    && active.inlines.iter().all(|inline| {
+                        inline.text.trim().is_empty()
+                            && inline.field.is_none()
+                            && inline.note_reference.is_none()
+                            && inline.comment_ids.is_empty()
+                            && inline.tracked_change.is_none()
+                    })
+                {
+                    return;
+                }
+                Block::Paragraph(Paragraph {
+                    bookmark_id,
+                    style,
+                    format,
+                    inlines: active.inlines,
+                })
+            }
             ActiveTextKind::Heading { bookmark_id, level } => Block::Heading(Heading {
                 bookmark_id,
                 level,
@@ -4392,8 +4822,8 @@ impl<'a> ParseState<'a> {
             }
         };
         self.push_block(block);
-        for block in embedded {
-            self.push_block(block);
+        for picture in embedded {
+            self.push_block(Block::Image(picture.image));
         }
     }
 
@@ -4525,6 +4955,7 @@ impl<'a> ParseState<'a> {
     fn finish_table(&mut self) {
         let Some(ParseContext::Table {
             column_widths,
+            declarations,
             rows,
         }) = self.contexts.pop()
         else {
@@ -4535,20 +4966,28 @@ impl<'a> ParseState<'a> {
             column_widths,
             rows,
         };
-        if !table.column_widths.is_empty() {
-            if let Some(widths) = sanitize_table_column_widths(
-                &table.column_widths,
-                table.editable_column_count().unwrap_or(0),
-            ) {
-                table.column_widths = widths;
-            } else {
-                self.warn(
-                    "odt_invalid_table_column_widths",
-                    "Unsupported 900Word table column width metadata was ignored",
-                );
-                table.column_widths.clear();
-            }
+        let columns = table.editable_column_count().unwrap_or(0);
+        let legacy_widths = sanitize_table_column_widths(&table.column_widths, columns);
+        if !table.column_widths.is_empty() && legacy_widths.is_none() {
+            self.warn(
+                "odt_invalid_table_column_widths",
+                "Unsupported 900Word table column width metadata was ignored",
+            );
         }
+        let standard_widths = declarations.normalized_widths(columns);
+        if declarations.has_styled_columns() && standard_widths.is_none() {
+            self.warn_unsupported_table_columns();
+        }
+        // Standard declarations reflect changes made by external editors.
+        table.column_widths = standard_widths
+            .or_else(|| {
+                if declarations.allows_legacy_metadata() {
+                    legacy_widths
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
         self.push_block(Block::Table(table));
     }
 
@@ -4582,27 +5021,43 @@ impl<'a> ParseState<'a> {
         };
 
         let asset_id = payload.id.clone();
-        self.assets.insert(
-            asset_id.clone(),
-            AssetRef {
+        self.assets
+            .entry(asset_id.clone())
+            .or_insert_with(|| AssetRef {
                 id: asset_id.clone(),
                 media_type: payload.media_type.clone(),
                 byte_len: payload.bytes.len(),
                 bytes: payload.bytes.clone(),
                 original_name: None,
-            },
-        );
+            });
 
-        let image = Block::Image(ImageBlock {
+        let inferred_scale =
+            frame
+                .dimensions
+                .zip(payload.dimensions)
+                .and_then(|((width, height), pixels)| {
+                    image_styles::scale_percent(width, height, pixels)
+                });
+        let infer_alignment = frame.alignment.is_none() && inferred_scale.is_some();
+        let image = ImageBlock {
             asset_id,
-            presentation: frame.presentation,
-            alt_text: frame.alt_text,
-        });
+            presentation: ImagePresentation {
+                alignment: frame.alignment.unwrap_or_default(),
+                scale_percent: frame.scale_percent.or(inferred_scale).unwrap_or(100),
+                caption: frame.caption,
+            },
+            alt_text: frame.description.or(frame.title).or(frame.alt_text),
+        };
 
         if let Some(active) = self.active_text.as_mut() {
-            active.embedded_blocks.push(image);
+            active.flush();
+            active.embedded_blocks.push(EmbeddedImage {
+                inline_offset: active.inlines.len(),
+                image,
+                infer_alignment,
+            });
         } else {
-            self.push_block(image);
+            self.push_block(Block::Image(image));
         }
     }
 
@@ -4661,6 +5116,9 @@ impl<'a> ParseState<'a> {
     }
 
     fn warn_unsupported_element(&mut self, name: &[u8]) {
+        if let Some(active) = self.active_text.as_mut() {
+            active.named_image_caption = false;
+        }
         let local = String::from_utf8_lossy(name).into_owned();
         if self.unsupported_elements.insert(local.clone()) {
             self.warnings.push(DocumentWarning {
@@ -4745,6 +5203,7 @@ enum ParseContext {
     },
     Table {
         column_widths: Vec<u16>,
+        declarations: table_widths::ColumnDeclarations,
         rows: Vec<TableRow>,
     },
     TableRow {
@@ -4758,10 +5217,29 @@ enum ParseContext {
 
 #[derive(Debug)]
 struct ImageFrame {
-    _name: Option<String>,
     alt_text: Option<String>,
+    description: Option<String>,
+    title: Option<String>,
     href: Option<String>,
-    presentation: ImagePresentation,
+    alignment: Option<ImageAlignment>,
+    scale_percent: Option<u16>,
+    caption: Option<String>,
+    dimensions: Option<(f64, f64)>,
+    capture_alt: Option<ImageAltElement>,
+    depth: usize,
+}
+
+#[derive(Debug)]
+enum ImageAltElement {
+    Description,
+    Title,
+}
+
+#[derive(Debug)]
+struct EmbeddedImage {
+    inline_offset: usize,
+    image: ImageBlock,
+    infer_alignment: bool,
 }
 
 #[derive(Debug)]
@@ -4862,65 +5340,214 @@ enum AnnotationField {
     Body,
 }
 
+const NOTE_TEXT_NAMESPACE: Namespace<'static> =
+    Namespace(b"urn:oasis:names:tc:opendocument:xmlns:text:1.0");
+
+fn is_odf_note_markup(
+    start: &BytesStart<'_>,
+    resolver: &quick_xml::name::NamespaceResolver,
+) -> bool {
+    resolver.resolve_element(start.name()).0 == ResolveResult::Bound(NOTE_TEXT_NAMESPACE)
+}
+
+fn odf_note_attribute(
+    start: &BytesStart<'_>,
+    resolver: &quick_xml::name::NamespaceResolver,
+    name: &[u8],
+) -> Result<Option<String>, OdtError> {
+    let mut value = None;
+    for attribute in start.attributes().with_checks(true) {
+        let attribute = attribute.map_err(|err| xml_error("content.xml", err))?;
+        let (namespace, local) = resolver.resolve_attribute(attribute.key);
+        if namespace == ResolveResult::Bound(NOTE_TEXT_NAMESPACE) && local.as_ref() == name {
+            if value.is_some() {
+                return Err(xml_error("content.xml", "duplicate note attribute"));
+            }
+            value = Some(
+                attribute
+                    .decoded_and_normalized_value(XmlVersion::Implicit1_0, start.decoder())
+                    .map_err(|err| xml_error("content.xml", err))?
+                    .into_owned(),
+            );
+        }
+    }
+    Ok(value)
+}
+
+fn writer_note_id(id: &str) -> bool {
+    // Writer numbers footnotes and endnotes in one sequence, independent of class.
+    id.strip_prefix("ftn").is_some_and(|number| {
+        !number.is_empty()
+            && number.len() <= 10
+            && !number.starts_with('0')
+            && number.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+#[derive(Debug)]
+enum NoteIdentity {
+    Native(String),
+    Writer(String),
+}
+
 #[derive(Debug)]
 struct NoteParse {
-    id: Option<String>,
+    identity: Option<NoteIdentity>,
     kind: Option<NoteKind>,
-    citation: String,
-    body: String,
+    display_kind: Option<NoteKind>,
+    citation: NoteText,
+    body: NoteText,
     field: NoteField,
+    seen_citation: bool,
+    seen_body: bool,
+    body_has_paragraph: bool,
+    paragraph_start: Option<(usize, usize, bool)>,
+    ignored_depth: Option<usize>,
+    unsupported_content: bool,
     overflowed: bool,
 }
 
 impl NoteParse {
-    fn new(id: Option<String>, kind: Option<NoteKind>) -> Self {
+    fn new(
+        identity: Option<NoteIdentity>,
+        kind: Option<NoteKind>,
+        display_kind: Option<NoteKind>,
+    ) -> Self {
         Self {
-            id,
+            identity,
             kind,
-            citation: String::new(),
-            body: String::new(),
+            display_kind,
+            citation: NoteText::new(word_core::MAX_NOTE_LABEL_CHARS),
+            body: NoteText::new(word_core::MAX_NOTE_BODY_CHARS),
             field: NoteField::None,
+            seen_citation: false,
+            seen_body: false,
+            body_has_paragraph: false,
+            paragraph_start: None,
+            ignored_depth: None,
+            unsupported_content: false,
             overflowed: false,
         }
     }
 
-    fn start(&mut self, name: &[u8]) {
-        self.field = match name {
-            b"note-citation" => NoteField::Citation,
-            b"p" if self.field == NoteField::Body => NoteField::Body,
-            b"note-body" => NoteField::Body,
-            _ => self.field,
-        };
+    fn element(
+        &mut self,
+        start: &BytesStart<'_>,
+        resolver: &quick_xml::name::NamespaceResolver,
+        depth: usize,
+        empty: bool,
+    ) -> Result<(), OdtError> {
+        let name = start.local_name();
+        let is_text = is_odf_note_markup(start, resolver);
+        if is_text && name.as_ref() == b"hidden-paragraph" && self.field == NoteField::Paragraph {
+            // Writer's field can hide the entire paragraph, including preceding text.
+            if let Some((length, remaining, had_paragraph)) = self.paragraph_start.take() {
+                self.body.value.truncate(length);
+                self.body.remaining = remaining;
+                self.body_has_paragraph = had_paragraph;
+            }
+            self.unsupported_content = true;
+            self.ignored_depth = Some(3);
+            return Ok(());
+        }
+        if self.ignored_depth.is_some() {
+            return Ok(());
+        }
+        if !is_text || !section_is_visible(start)? {
+            self.ignore_element(depth, empty);
+            return Ok(());
+        }
+
+        match (depth, self.field, name.as_ref()) {
+            (2, NoteField::None, b"note-citation") if !self.seen_citation && !self.seen_body => {
+                self.seen_citation = true;
+                if !empty {
+                    self.field = NoteField::Citation;
+                }
+            }
+            (2, NoteField::None, b"note-body") if !self.seen_body => {
+                self.seen_body = true;
+                if !empty {
+                    self.field = NoteField::Body;
+                }
+            }
+            (3, NoteField::Body, b"p") => {
+                self.paragraph_start = Some((
+                    self.body.value.len(),
+                    self.body.remaining,
+                    self.body_has_paragraph,
+                ));
+                if self.body_has_paragraph {
+                    self.overflowed |= self.body.push("\n");
+                }
+                self.body_has_paragraph = true;
+                if !empty {
+                    self.field = NoteField::Paragraph;
+                }
+            }
+            (_, NoteField::Paragraph | NoteField::Citation, b"s") => {
+                let count = odf_note_attribute(start, resolver, b"c")?.map_or(1, |value| {
+                    value
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|count| *count > 0)
+                        .unwrap_or(usize::MAX)
+                });
+                if let Some(text) = self.active_text() {
+                    let overflowed = text.push_spaces(count);
+                    self.overflowed |= overflowed;
+                }
+                self.ignored_depth = (!empty).then_some(depth);
+            }
+            (_, NoteField::Paragraph | NoteField::Citation, b"line-break" | b"tab") => {
+                self.text(if name.as_ref() == b"tab" { "\t" } else { "\n" });
+                self.ignored_depth = (!empty).then_some(depth);
+            }
+            (_, NoteField::Paragraph, b"soft-page-break") if empty => {}
+            (_, NoteField::Paragraph | NoteField::Citation, b"span")
+                if start.attributes().next().is_none() => {}
+            _ => self.ignore_element(depth, empty),
+        }
+        Ok(())
     }
 
-    fn empty(&mut self, name: &[u8]) {
-        match name {
-            b"s" => self.text(" "),
-            b"line-break" => self.text("\n"),
-            _ => {}
+    fn ignore_element(&mut self, depth: usize, empty: bool) {
+        self.unsupported_content = true;
+        self.ignored_depth = (!empty).then_some(depth);
+    }
+
+    fn end(&mut self, depth: usize) {
+        if let Some(ignored) = self.ignored_depth {
+            if depth != ignored {
+                return;
+            }
+            self.ignored_depth = None;
+        }
+        if depth == 2 {
+            self.field = NoteField::None;
+        } else if depth == 3 && self.field == NoteField::Paragraph {
+            self.field = NoteField::Body;
+            self.paragraph_start = None;
         }
     }
 
-    fn end(&mut self, name: &[u8]) {
-        match name {
-            b"note-citation" | b"note-body" => self.field = NoteField::None,
-            _ => {}
+    fn active_text(&mut self) -> Option<&mut NoteText> {
+        if self.ignored_depth.is_some() {
+            return None;
+        }
+        match self.field {
+            NoteField::Citation => Some(&mut self.citation),
+            NoteField::Paragraph => Some(&mut self.body),
+            NoteField::None | NoteField::Body => None,
         }
     }
 
     fn text(&mut self, value: &str) {
-        match self.field {
-            NoteField::Citation => {
-                if push_bounded_text(&mut self.citation, value, word_core::MAX_NOTE_LABEL_CHARS) {
-                    self.overflowed = true;
-                }
-            }
-            NoteField::Body => {
-                if push_bounded_text(&mut self.body, value, word_core::MAX_NOTE_BODY_CHARS) {
-                    self.overflowed = true;
-                }
-            }
-            NoteField::None => {}
+        if let Some(text) = self.active_text() {
+            let overflowed = text.push(value);
+            self.overflowed |= overflowed;
+        } else if self.ignored_depth.is_none() && !value.trim().is_empty() {
+            self.unsupported_content = true;
         }
     }
 }
@@ -4930,22 +5557,40 @@ enum NoteField {
     None,
     Citation,
     Body,
+    Paragraph,
 }
 
-fn push_bounded_text(output: &mut String, value: &str, max_chars: usize) -> bool {
-    let remaining = max_chars.saturating_sub(output.chars().count());
-    if remaining == 0 {
-        return !value.is_empty();
-    }
-    let mut overflowed = false;
-    for (index, ch) in value.chars().enumerate() {
-        if index >= remaining {
-            overflowed = true;
-            break;
+#[derive(Debug)]
+struct NoteText {
+    value: String,
+    remaining: usize,
+}
+
+impl NoteText {
+    fn new(remaining: usize) -> Self {
+        Self {
+            value: String::new(),
+            remaining,
         }
-        output.push(ch);
     }
-    overflowed
+
+    fn push(&mut self, value: &str) -> bool {
+        for ch in value.chars() {
+            if self.remaining == 0 {
+                return true;
+            }
+            self.value.push(ch);
+            self.remaining -= 1;
+        }
+        false
+    }
+
+    fn push_spaces(&mut self, count: usize) -> bool {
+        let spaces = self.remaining.min(count);
+        self.value.extend(std::iter::repeat_n(' ', spaces));
+        self.remaining -= spaces;
+        spaces < count
+    }
 }
 
 #[derive(Debug)]
@@ -4976,8 +5621,11 @@ struct ActiveText {
     link_stack: Vec<Option<String>>,
     comment_stack: Vec<String>,
     tracked_change_stack: Vec<Option<TrackedChange>>,
-    embedded_blocks: Vec<Block>,
+    embedded_blocks: Vec<EmbeddedImage>,
     visible_image_caption: bool,
+    named_image_caption: bool,
+    image_caption_follows_frame: bool,
+    image_alignment: Option<ImageAlignment>,
 }
 
 impl ActiveText {
@@ -4997,6 +5645,9 @@ impl ActiveText {
             tracked_change_stack: Vec::new(),
             embedded_blocks: Vec::new(),
             visible_image_caption: false,
+            named_image_caption: false,
+            image_caption_follows_frame: false,
+            image_alignment: None,
             page_breaks: TextPageBreaks::default(),
         }
     }
@@ -5013,6 +5664,9 @@ impl ActiveText {
             tracked_change_stack: Vec::new(),
             embedded_blocks: Vec::new(),
             visible_image_caption: false,
+            named_image_caption: false,
+            image_caption_follows_frame: false,
+            image_alignment: None,
             page_breaks: TextPageBreaks::default(),
         }
     }
@@ -5029,6 +5683,9 @@ impl ActiveText {
             tracked_change_stack: Vec::new(),
             embedded_blocks: Vec::new(),
             visible_image_caption: false,
+            named_image_caption: false,
+            image_caption_follows_frame: false,
+            image_alignment: None,
             page_breaks: TextPageBreaks::default(),
         }
     }
@@ -5262,6 +5919,23 @@ fn parse_table_cell_presentation(
     })
 }
 
+fn unsupported_table_structure(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"covered-table-cell"
+            | b"table-columns"
+            | b"table-header-columns"
+            | b"table-column-group"
+            | b"table-rows"
+            | b"table-header-rows"
+            | b"table-row-group"
+    )
+}
+
+fn single_table_count(start: &BytesStart<'_>, name: &[u8]) -> Result<bool, OdtError> {
+    Ok(attr_value(start, name)?.is_none_or(|value| value.trim().parse::<usize>() == Ok(1)))
+}
+
 fn parse_table_column_widths_metadata(value: &str) -> Option<Vec<u16>> {
     let trimmed = value.trim();
     if trimmed.is_empty() || trimmed.len() > 64 {
@@ -5303,6 +5977,11 @@ fn parse_mm_attr(value: &str) -> Option<u16> {
     let number = trimmed.strip_suffix("mm")?.trim();
     let parsed = number.parse::<u16>().ok()?;
     Some(parsed)
+}
+
+fn parse_paragraph_mm_attr(value: &str) -> Option<u16> {
+    // Keep integer millimetres as written. Writer also emits rounded physical lengths.
+    parse_mm_attr(value).or_else(|| page_layout::millimetres(value))
 }
 
 fn parse_signed_mm_attr(value: &str) -> Option<i16> {
@@ -5690,6 +6369,21 @@ fn sanitize_bookmark_id(value: &str) -> Option<String> {
     }
 }
 
+fn plain_image_caption(inlines: &[Inline]) -> Option<&str> {
+    let [inline] = inlines else { return None };
+    if !inline.marks.is_empty()
+        || inline.link.is_some()
+        || !inline.comment_ids.is_empty()
+        || !inline.style.is_default()
+        || inline.field.is_some()
+        || inline.note_reference.is_some()
+        || inline.tracked_change.is_some()
+    {
+        return None;
+    }
+    inline.text.strip_prefix('\n')
+}
+
 fn parse_image_alignment(value: &str) -> Option<ImageAlignment> {
     match value {
         "inline" => Some(ImageAlignment::Inline),
@@ -5956,6 +6650,122 @@ mod tests {
             format: Default::default(),
             inlines: vec![Inline::text(text)],
         })
+    }
+
+    fn writer_text_test_package(definitions: &str, defaults: &str, body: &str) -> Vec<u8> {
+        let namespaces = concat!(
+            r#"xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" "#,
+            r#"xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" "#,
+            r#"xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" "#,
+            r#"xmlns:f="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" "#,
+            r#"xmlns:lo="urn:org:documentfoundation:names:experimental:office:xmlns:loext:1.0""#,
+        );
+        let content = format!(
+            r#"<office:document-content {namespaces}><office:automatic-styles>{definitions}</office:automatic-styles>
+                <office:body><office:text><text:p>{body}</text:p></office:text></office:body></office:document-content>"#
+        );
+        let styles = format!(
+            "<office:document-styles {namespaces}><office:styles>{defaults}</office:styles></office:document-styles>"
+        );
+        test_package_with_content_and_styles(&content, &styles)
+    }
+
+    #[test]
+    fn writer_bold_color_and_highlight_round_trip_as_inline_formatting() {
+        let definitions = concat!(
+            r#"<style:style style:name="T1" style:family="text"><style:text-properties f:font-weight="bold"/></style:style>"#,
+            r##"<style:style style:name="T2" style:family="text"><style:text-properties f:color="#1D4ED8" lo:opacity="100%"/></style:style>"##,
+            r##"<style:style style:name="T3" style:family="text"><style:text-properties f:background-color="#fff3bf" lo:char-shading-value="0"/></style:style>"##,
+        );
+        let body = concat!(
+            r#"Before <text:span text:style-name="T1">bold</text:span> "#,
+            r#"<text:span text:style-name="T2">blue</text:span> "#,
+            r#"<text:span text:style-name="T3">highlight</text:span> after"#,
+        );
+        let parsed = read_odt_bytes(&writer_text_test_package(definitions, "", body)).unwrap();
+        let mut bold = Inline::text("bold");
+        bold.marks = vec![InlineMark::Bold];
+        let mut blue = Inline::text("blue");
+        blue.style.text_color = Some("#1d4ed8".to_string());
+        let mut highlight = Inline::text("highlight");
+        highlight.style.highlight_color = Some("#fff3bf".to_string());
+        let [Block::Paragraph(paragraph)] = parsed.sections[0].blocks.as_slice() else {
+            panic!("expected the formatted authoring paragraph");
+        };
+        assert_eq!(
+            paragraph.inlines,
+            [
+                Inline::text("Before "),
+                bold,
+                Inline::text(" "),
+                blue,
+                Inline::text(" "),
+                highlight,
+                Inline::text(" after"),
+            ],
+        );
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        let reopened = read_odt_bytes(&write_odt_bytes(&parsed).unwrap()).unwrap();
+        assert_eq!(parsed.sections[0].blocks, reopened.sections[0].blocks);
+    }
+
+    #[test]
+    fn writer_styles_with_unmodeled_effects_keep_visible_text_without_partial_formatting() {
+        let bold = r#"<style:style style:name="T1" style:family="text"><style:text-properties f:font-weight="bold"/></style:style>"#;
+        let text_default = r##"<style:default-style style:family="text"><style:text-properties f:color="#0000ff"/></style:default-style>"##;
+        let additional_properties = [
+            r#"f:font-style="italic""#,
+            r##"f:color="#1d4ed8" lo:opacity="50%""##,
+            r#"lo:opacity="100%""#,
+            r#"lo:char-shading-value="0""#,
+            r##"f:background-color="#fff3bf" lo:char-shading-value="16""##,
+            r#"f:color="transparent""#,
+            r#"style:text-display="none""#,
+            r#"xmlns:fake="urn:other" fake:color="red""#,
+        ];
+        let mut definitions: Vec<_> = additional_properties
+            .into_iter()
+            .map(|extra| bold.replace("f:font-weight=", &format!("{extra} f:font-weight=")))
+            .map(|definition| (definition, ""))
+            .collect();
+        definitions.extend([
+            (format!("{bold}{bold}"), ""),
+            (bold.to_string(), bold),
+            (bold.to_string(), text_default),
+            (
+                bold.replace(
+                    r#"style:family="text""#,
+                    r#"style:family="text" style:parent-style-name="Emphasis""#,
+                ),
+                "",
+            ),
+            (
+                bold.replace("</style:style>", "<style:text-properties/></style:style>"),
+                "",
+            ),
+        ]);
+        let body = r#"<text:span text:style-name="T1">Visible</text:span> <text:span text:style-name="900w-i">italic</text:span>"#;
+        for (definition, defaults) in definitions {
+            let parsed =
+                read_odt_bytes(&writer_text_test_package(&definition, defaults, body)).unwrap();
+            let [Block::Paragraph(paragraph)] = parsed.sections[0].blocks.as_slice() else {
+                panic!("expected the visible text");
+            };
+            let mut italic = Inline::text("italic");
+            italic.marks = vec![InlineMark::Italic];
+            assert_eq!(
+                paragraph.inlines,
+                [Inline::text("Visible"), Inline::text(" "), italic],
+                "{definition}"
+            );
+            assert!(
+                parsed
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.code == "odt_unsupported_text_style"),
+                "{definition}"
+            );
+        }
     }
 
     #[test]
@@ -6616,6 +7426,55 @@ mod tests {
         assert_eq!(
             paragraph.inlines[0].text,
             "caf\u{e9} \u{4e2d} \u{2014} & <tag>"
+        );
+    }
+
+    #[test]
+    fn odt_resave_keeps_explicit_line_breaks_and_adjacent_links() {
+        let package = test_package_with_text_body(concat!(
+            r#"<text:p xmlns:xlink="http://www.w3.org/1999/xlink">Contents<text:line-break/>"#,
+            r#"<text:a xlink:href="https://example.invalid/heading"><text:span text:style-name="900w-b">First<text:line-break/>Second</text:span></text:a>"#,
+            r#"<text:line-break/><text:line-break/>Last<text:line-break/></text:p>"#,
+        ));
+        let imported = read_odt_bytes(&package).unwrap();
+        let Block::Paragraph(paragraph) = &imported.sections[0].blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(paragraph.inlines[0].text, "Contents\n");
+        assert_eq!(paragraph.inlines[1].text, "First\nSecond");
+        assert_eq!(paragraph.inlines[1].marks, vec![InlineMark::Bold]);
+        assert_eq!(
+            paragraph.inlines[1].link.as_deref(),
+            Some("https://example.invalid/heading"),
+        );
+        assert_eq!(paragraph.inlines[2].text, "\n\nLast\n");
+
+        let saved = write_odt_bytes(&imported).unwrap();
+        let xml = content_xml_from_package(&saved);
+        assert!(xml.contains(concat!(
+            r#"Contents<text:line-break/><text:a xlink:href="https://example.invalid/heading">"#,
+            r#"<text:span text:style-name="900w-b">First<text:line-break/>Second</text:span></text:a>"#,
+            r#"<text:line-break/><text:line-break/>Last<text:line-break/>"#,
+        )));
+        let reopened = read_odt_bytes(&saved).unwrap();
+        assert_eq!(reopened.sections[0].blocks, imported.sections[0].blocks);
+        assert!(reopened.warnings.is_empty());
+    }
+
+    #[test]
+    fn odt_writes_all_model_line_endings_as_single_breaks() {
+        let mut document = Document::new_untitled();
+        document.sections[0].blocks = vec![paragraph_block("A\r\nB\rC\nD & <text:line-break/>")];
+        let saved = write_odt_bytes(&document).unwrap();
+        let xml = content_xml_from_package(&saved);
+        assert!(xml.contains(concat!(
+            "A<text:line-break/>B<text:line-break/>C<text:line-break/>",
+            "D &amp; &lt;text:line-break/&gt;",
+        )));
+        let reopened = read_odt_bytes(&saved).unwrap();
+        assert_eq!(
+            reopened.sections[0].blocks,
+            vec![paragraph_block("A\nB\nC\nD & <text:line-break/>")]
         );
     }
 
@@ -7721,6 +8580,60 @@ mod tests {
     }
 
     #[test]
+    fn writer_paragraph_style_lengths_round_to_native_millimetres() {
+        let content = r#"<office:document-content
+            xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+            xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+            <office:automatic-styles>
+              <style:style style:name="P1" style:family="paragraph" style:parent-style-name="Standard">
+                <style:paragraph-properties fo:margin-top="0.0783in" fo:margin-bottom="0.1181in"
+                    fo:margin-left="0.8cm" fo:margin-right="3mm" fo:text-align="center" fo:line-height="115%"/>
+              </style:style>
+            </office:automatic-styles>
+            <office:body><office:text><text:p text:style-name="P1">Centered text</text:p></office:text></office:body>
+            </office:document-content>"#;
+        let parsed = read_odt_bytes(&test_package_with_content(content)).unwrap();
+        let style_id = StyleId::from("P1");
+        let format = parsed
+            .style(&style_id)
+            .unwrap()
+            .properties
+            .paragraph
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            format,
+            &ParagraphFormat {
+                alignment: Some(ParagraphAlignment::Center),
+                line_spacing_per_mille: Some(1150),
+                spacing_before_mm: Some(2),
+                spacing_after_mm: Some(3),
+                indent_start_mm: Some(8),
+                indent_end_mm: Some(3),
+                ..ParagraphFormat::default()
+            }
+        );
+        let bytes = write_odt_bytes(&parsed).unwrap();
+        let native_xml = content_xml_from_package(&bytes);
+        assert!(native_xml.contains(r#"fo:margin-top="2mm" fo:margin-bottom="3mm""#));
+        let reopened = read_odt_bytes(&bytes).unwrap();
+        assert_eq!(
+            reopened
+                .style(&style_id)
+                .unwrap()
+                .properties
+                .paragraph
+                .as_ref(),
+            Some(format)
+        );
+        for value in ["9999in", "-1cm", "1e2mm", "10%"] {
+            assert_eq!(parse_paragraph_mm_attr(value), None);
+        }
+    }
+
+    #[test]
     fn authoring_formatting_round_trips_through_generated_odt_styles() {
         let mut document = Document::new_untitled();
         document.sections[0].blocks = vec![
@@ -7920,7 +8833,7 @@ mod tests {
         assert!(content_xml.contains("word900:note-id=\"note-source\""));
         assert!(content_xml.contains("word900:note-id=\"note-appendix\""));
         assert!(content_xml.contains("<text:note-citation>1</text:note-citation>"));
-        assert!(content_xml.contains("<text:note-citation>i</text:note-citation>"));
+        assert!(content_xml.contains("<text:note-citation text:label=\"i\">i</text:note-citation>"));
         assert!(content_xml.contains("<text:p>Source body</text:p>"));
         assert!(content_xml.contains("<text:p>Appendix body</text:p>"));
 
@@ -7950,33 +8863,123 @@ mod tests {
     }
 
     #[test]
-    fn external_notes_degrade_to_visible_text_with_warning() {
-        let content = r#"<?xml version="1.0" encoding="UTF-8"?>
-            <office:document-content
-              xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
-              xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
-              office:version="1.3">
-              <office:body><office:text>
-                <text:p>Claim<text:note text:id="ftn1" text:note-class="footnote"><text:note-citation>1</text:note-citation><text:note-body><text:p>External body</text:p></text:note-body></text:note></text:p>
-              </office:text></office:body>
-            </office:document-content>"#;
+    fn writer_footnotes_and_endnotes_preserve_editable_anchors_and_body_text() {
+        let body = concat!(
+            r#"<text:p>Before <text:note text:id="ftn1" text:note-class="footnote"><text:note-citation>1</text:note-citation><text:note-body><text:p text:style-name="Footnote">Footnote body</text:p></text:note-body></text:note>"#,
+            r#" between <text:note text:id="ftn2" text:note-class="endnote"><text:note-citation text:label="i">i</text:note-citation><text:note-body><text:p text:style-name="Endnote">First<text:line-break/> second<text:s text:c="2"/>segment<text:tab/>tab</text:p><text:p>Last paragraph</text:p></text:note-body></text:note> after</text:p>"#,
+        );
+        let mut parsed =
+            read_odt_bytes(&test_package_with_text_body(body)).expect("package parses");
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        assert_eq!(parsed.notes.len(), 2);
+        assert_eq!(parsed.notes["note-writer-ftn1"].body, "Footnote body");
+        assert_eq!(
+            parsed.notes["note-writer-ftn2"].body,
+            "First\n second  segment\ttab\nLast paragraph",
+        );
+        let Block::Paragraph(paragraph) = &parsed.sections[0].blocks[0] else {
+            panic!("block should be a paragraph");
+        };
+        assert_eq!(paragraph.inlines[0], Inline::text("Before "));
+        assert_eq!(paragraph.inlines[2], Inline::text(" between "));
+        assert_eq!(paragraph.inlines[4], Inline::text(" after"));
+        for (index, id, label, kind) in [
+            (1, "note-writer-ftn1", "1", NoteKind::Footnote),
+            (3, "note-writer-ftn2", "i", NoteKind::Endnote),
+        ] {
+            assert_eq!(
+                paragraph.inlines[index].note_reference,
+                Some(InlineNoteReference {
+                    id: id.to_string(),
+                    kind,
+                    label: label.to_string(),
+                })
+            );
+            assert_eq!(parsed.notes[id].kind, kind);
+        }
+        parsed
+            .apply_command(word_core::DocumentCommand::UpdateNote {
+                id: "note-writer-ftn1".to_string(),
+                body: "Edited footnote body".to_string(),
+            })
+            .expect("Writer note is editable");
+        let saved = write_odt_bytes(&parsed).expect("native resave");
+        let reopened = read_odt_bytes(&saved).expect("native reopen");
+        assert!(reopened.warnings.is_empty());
+        assert_eq!(reopened.notes, parsed.notes);
+        assert_eq!(reopened.sections[0].blocks, parsed.sections[0].blocks);
+    }
 
-        let parsed = read_odt_bytes(&test_package_with_content(content)).expect("package parses");
+    #[test]
+    fn writer_notes_reserve_native_ids_and_reject_duplicate_source_ids() {
+        let body = concat!(
+            r#"<text:p><text:note text:id="ftn1" text:note-class="footnote"><text:note-citation>1</text:note-citation><text:note-body><text:p>Writer body</text:p></text:note-body></text:note>"#,
+            r#"<text:note text:id="note-writer-ftn1" text:note-class="footnote" word900:note-id="note-writer-ftn1" word900:note-kind="footnote"><text:note-citation>2</text:note-citation><text:note-body><text:p>Native body</text:p></text:note-body></text:note>"#,
+            r#"<text:note text:id="ftn1" text:note-class="endnote"><text:note-citation>3</text:note-citation><text:note-body><text:p>Duplicate</text:p></text:note-body></text:note></text:p>"#,
+        );
+        let parsed = read_odt_bytes(&test_package_with_text_body(body)).unwrap();
+        assert_eq!(parsed.notes.len(), 2);
+        assert_eq!(parsed.notes["note-writer-ftn1"].body, "Native body");
+        assert_eq!(parsed.notes["note-writer-ftn1-2"].body, "Writer body");
+        let Block::Paragraph(paragraph) = &parsed.sections[0].blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(
+            paragraph.inlines[0].note_reference.as_ref().unwrap().id,
+            "note-writer-ftn1-2"
+        );
+        assert_eq!(
+            paragraph.inlines[1].note_reference.as_ref().unwrap().id,
+            "note-writer-ftn1"
+        );
+        assert_eq!(paragraph.inlines[2], Inline::text("[endnote 3: Duplicate]"));
+        assert!(parsed
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "odt_duplicate_note"));
+    }
 
+    #[test]
+    fn unsupported_writer_note_structure_omits_hidden_content_and_keeps_adjacent_text() {
+        let body = concat!(
+            r#"<text:p>Before <text:note text:id="ftn1" text:note-class="footnote"><text:note-citation>1</text:note-citation><text:note-body>"#,
+            r#"<text:p>Visible<text:hidden-text text:is-hidden="true"> secret inline</text:hidden-text>.</text:p>"#,
+            r#"<text:p>secret before<text:span text:style-name="T1"><text:hidden-paragraph text:is-hidden="true"/></text:span>secret after</text:p>"#,
+            r#"<text:section text:display="none"><text:p>secret section</text:p></text:section>"#,
+            r#"<text:p>Still visible<office:annotation><text:p>private annotation</text:p></office:annotation>.</text:p>"#,
+            r#"</text:note-body></text:note> After</text:p>"#,
+        );
+        let parsed = read_odt_bytes(&test_package_with_text_body(body)).unwrap();
+        assert!(parsed.notes.is_empty());
+        assert!(parsed.comments.is_empty());
+        assert!(parsed
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "odt_unsupported_note_content"));
+        assert_eq!(
+            parsed.sections[0].blocks,
+            vec![paragraph_block(
+                "Before [footnote 1: Visible.\nStill visible.] After"
+            )]
+        );
+    }
+
+    #[test]
+    fn oversized_writer_space_run_preserves_bounded_visible_note_fallback() {
+        let body = concat!(
+            r#"<text:p>A<text:note text:id="ftn1" text:note-class="footnote"><text:note-citation>1</text:note-citation>"#,
+            r#"<text:note-body><text:p>Body<text:s text:c="9999999999999999999999999999999999999999"/>Skipped</text:p></text:note-body></text:note>Z</text:p>"#,
+        );
+        let parsed = read_odt_bytes(&test_package_with_text_body(body)).unwrap();
         assert!(parsed.notes.is_empty());
         assert!(parsed
             .warnings
             .iter()
-            .any(|warning| warning.code == "odt_unsupported_note"));
-        let Block::Paragraph(paragraph) = &parsed.sections[0].blocks[0] else {
-            panic!("block should be a paragraph");
-        };
-        let text = paragraph
-            .inlines
-            .iter()
-            .map(|inline| inline.text.as_str())
-            .collect::<String>();
-        assert!(text.contains("Claim[footnote 1: External body]"));
+            .any(|warning| warning.code == "odt_invalid_note"));
+        assert_eq!(
+            parsed.sections[0].blocks,
+            vec![paragraph_block("A[footnote 1: Body]Z")]
+        );
     }
 
     #[test]
@@ -8620,6 +9623,166 @@ mod tests {
             panic!("first block should be a table");
         };
         assert_eq!(table.column_widths, vec![250, 750]);
+
+        let legacy_xml = content_xml.replace(
+            "<table:table-column table:style-name=\"900w-column-250\"/><table:table-column table:style-name=\"900w-column-750\"/>",
+            "",
+        );
+        let legacy = read_odt_bytes(&test_package_with_content(&legacy_xml)).unwrap();
+        assert_eq!(legacy.sections[0].blocks, parsed.sections[0].blocks);
+    }
+
+    #[test]
+    fn writer_table_column_widths_reopen_repeated_relative_columns() {
+        let content = column_width_test_content(
+            r#"<style:style style:name="Table1" style:family="table">
+                <style:table-properties table:align="margins"/>
+               </style:style>
+               <style:style style:name="Table1.A" style:family="table-column">
+                <style:table-column-properties style:rel-column-width="16383*"/>
+               </style:style>
+               <style:style style:name="Table1.C" style:family="table-column">
+                <style:table-column-properties style:rel-column-width="32769*"/>
+               </style:style>"#,
+            "",
+            r#"<table:table-column table:style-name="Table1.A" table:number-columns-repeated="2"/>
+               <table:table-column table:style-name="Table1.C"/>"#,
+        );
+        let parsed = read_odt_bytes(&test_package_with_content(&content)).unwrap();
+        let Block::Table(table) = &parsed.sections[0].blocks[0] else {
+            panic!("expected a table");
+        };
+        assert_eq!(table.column_widths, [250, 250, 500]);
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        let reopened = read_odt_bytes(&write_odt_bytes(&parsed).unwrap()).unwrap();
+        assert_eq!(reopened.sections[0].blocks, parsed.sections[0].blocks);
+
+        let custom_table_size = content.replace(
+            r#"table:align="margins""#,
+            r#"table:align="margins" style:width="100mm""#,
+        );
+        let parsed = read_odt_bytes(&test_package_with_content(&custom_table_size)).unwrap();
+        assert!(parsed
+            .warnings
+            .iter()
+            .any(|warning| warning.message.contains("'table-properties'")));
+    }
+
+    #[test]
+    fn writer_table_column_widths_take_precedence_over_stale_private_values() {
+        let content = column_width_test_content(
+            r#"<style:style style:name="A" style:family="table-column">
+                <style:table-column-properties style:column-width="2cm"/>
+               </style:style>
+               <style:style style:name="B" style:family="table-column">
+                <style:table-column-properties style:column-width="35mm"/>
+               </style:style>"#,
+            r#"word900:column-widths="250,250,500""#,
+            r#"<table:table-column table:style-name="A"/>
+               <table:table-column table:style-name="B"/>
+               <table:table-column table:style-name="C"/>"#,
+        );
+        let styles = r#"<office:document-styles
+            xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:s="urn:oasis:names:tc:opendocument:xmlns:style:1.0">
+           <office:styles>
+            <s:style s:name="A" s:family="table-column">
+             <s:table-column-properties s:column-width="25mm"/>
+            </s:style>
+            <s:style s:name="C" s:family="table-column">
+             <s:table-column-properties s:column-width="4.5cm"/>
+            </s:style>
+           </office:styles>
+          </office:document-styles>"#;
+        let parsed =
+            read_odt_bytes(&test_package_with_content_and_styles(&content, styles)).unwrap();
+        let Block::Table(table) = &parsed.sections[0].blocks[0] else {
+            panic!("expected a table");
+        };
+        assert_eq!(table.column_widths, [200, 350, 450]);
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+    }
+
+    #[test]
+    fn invalid_or_complex_writer_table_column_widths_fall_back_without_stale_widths() {
+        const STYLES: &str = r#"
+          <style:style style:name="A" style:family="table-column">
+           <style:table-column-properties style:rel-column-width="1*"/>
+          </style:style>
+          <style:style style:name="B" style:family="table-column">
+           <style:table-column-properties style:rel-column-width="2*"/>
+          </style:style>"#;
+        const DECLARATIONS: &str = r#"
+          <table:table-column table:style-name="A" table:number-columns-repeated="2"/>
+          <table:table-column table:style-name="B"/>"#;
+        let content = column_width_test_content(
+            STYLES,
+            r#"word900:column-widths="250,250,500""#,
+            DECLARATIONS,
+        );
+        for invalid in [
+            content.replace("repeated=\"2\"", "repeated=\"90000000\""),
+            content.replace("repeated=\"2\"", "repeated=\"1\""),
+            content.replace("table:style-name=\"B\"", "table:style-name=\"Missing\""),
+            content.replace(
+                "style:rel-column-width=\"2*\"",
+                "style:column-width=\"40mm\"",
+            ),
+            content.replace(
+                "style:rel-column-width=\"2*\"",
+                "style:rel-column-width=\"1*\" style:use-optimal-column-width=\"true\"",
+            ),
+            content.replace(
+                "style:rel-column-width=\"2*\"",
+                "style:rel-column-width=\"100*\"",
+            ),
+            content.replace(STYLES, &format!("{STYLES}{STYLES}")),
+            content.replace(
+                "<table:table-cell>",
+                "<table:table-cell table:number-columns-spanned=\"2\">",
+            ),
+            content.replace(
+                "<table:table-cell>",
+                "<table:table-cell table:number-columns-repeated=\"2\">",
+            ),
+            content.replace(
+                "<table:table-row>",
+                "<table:table-row table:number-rows-repeated=\"2\">",
+            ),
+            content.replace(
+                "<table:table-cell><text:p>C</text:p></table:table-cell>",
+                "",
+            ),
+        ] {
+            let parsed = read_odt_bytes(&test_package_with_content(&invalid)).unwrap();
+            let Block::Table(table) = &parsed.sections[0].blocks[0] else {
+                panic!("expected a table");
+            };
+            assert!(table.column_widths.is_empty(), "{invalid}");
+            assert!(parsed
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "odt_table_column_formatting_flattened"));
+        }
+    }
+
+    fn column_width_test_content(styles: &str, table_attributes: &str, columns: &str) -> String {
+        format!(
+            r#"<office:document-content
+            xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+            xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+            xmlns:word900="urn:900labs:900word:metadata">
+            <office:automatic-styles>{styles}</office:automatic-styles>
+            <office:body><office:text><table:table {table_attributes}>
+            {columns}<table:table-row>
+             <table:table-cell><text:p>A</text:p></table:table-cell>
+             <table:table-cell><text:p>B</text:p></table:table-cell>
+             <table:table-cell><text:p>C</text:p></table:table-cell>
+            </table:table-row></table:table></office:text></office:body>
+            </office:document-content>"#
+        )
     }
 
     #[test]
@@ -9313,19 +10476,31 @@ mod tests {
 
         let bytes = write_odt_bytes(&document).unwrap();
         let content = content_xml_from_package(&bytes);
-        for (name, width, height) in [
-            ("right", "2.000000in", "1.125000in"),
-            ("center", "1.000000in", "1.500000in"),
+        let styles = render_styles_xml(&document);
+        for (role, name, width, height) in [
+            (
+                "Word900ImageCaptionRight",
+                "right",
+                "2.000000in",
+                "1.125000in",
+            ),
+            (
+                "Word900ImageCaptionCenter",
+                "center",
+                "1.000000in",
+                "1.500000in",
+            ),
         ] {
-            assert!(content.contains(&format!(
-                r#"<style:style style:name="900w-image-{name}" style:family="paragraph"><style:paragraph-properties fo:text-align="{name}"/>"#
+            assert!(styles.contains(&format!(
+                r#"<style:style style:name="{role}" style:family="paragraph"><style:paragraph-properties fo:text-align="{name}"/>"#
             )));
-            assert!(content.contains(&format!(r#"<text:p text:style-name="900w-image-{name}""#)));
+            assert!(content.contains(&format!(r#"<text:p text:style-name="{role}""#)));
             assert!(content.contains(&format!(
                 r#"text:anchor-type="as-char" svg:width="{width}" svg:height="{height}" word900:alignment="{name}""#
             )));
         }
         assert!(content.contains("</draw:frame><text:line-break/>First<text:line-break/>caption"));
+        assert!(content.contains("<svg:desc>Alt for landscape.png</svg:desc>"));
         assert!(content.contains(r#"word900:caption="First&#10;caption""#));
         let parsed = read_odt_bytes(&bytes).unwrap();
         assert_eq!(parsed.sections[0].blocks.len(), 2);
@@ -9347,6 +10522,114 @@ mod tests {
             );
         }
         assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+    }
+
+    #[test]
+    fn writer_image_roles_preserve_caption_alt_and_prose_order() {
+        let frame = concat!(
+            r#"<draw:frame draw:style-name="fr1" text:anchor-type="as-char" svg:width="1.25in" svg:height="1.25in">"#,
+            r#"<draw:image xlink:href="Pictures/image.png"/><svg:desc>Harbor &amp; hills</svg:desc></draw:frame>"#,
+        );
+        let body = format!(
+            r#"<text:p>Before</text:p>
+               <text:p text:style-name="Word900ImageCaptionRight">{frame}<text:line-break/>Named caption</text:p>
+               <text:p>After</text:p>
+               <text:p text:style-name="Word900ImageCaptionRight">Prefix{frame}<text:line-break/>Suffix</text:p>
+               <text:p text:style-name="Word900ImageCaptionRight">{frame}<text:line-break/><text:a xlink:href="https://example.invalid/">Linked prose</text:a></text:p>
+               <text:p text:style-name="P2">{frame}<text:line-break/>Unmarked prose</text:p>"#
+        );
+        let parsed = read_odt_bytes(&writer_image_test_package(
+            &body,
+            "rect(0in, 0in, 0in, 0in)",
+        ))
+        .unwrap();
+        let blocks = &parsed.sections[0].blocks;
+        assert_eq!(blocks.len(), 10);
+        for (index, expected) in [
+            (0, "Before"),
+            (2, "After"),
+            (3, "Prefix"),
+            (5, "\nSuffix"),
+            (7, "\nLinked prose"),
+            (9, "\nUnmarked prose"),
+        ] {
+            let Block::Paragraph(paragraph) = &blocks[index] else {
+                panic!("paragraph missing at index {index}");
+            };
+            assert_eq!(
+                paragraph
+                    .inlines
+                    .iter()
+                    .map(|inline| inline.text.as_str())
+                    .collect::<String>(),
+                expected
+            );
+        }
+        for index in [1, 4, 6, 8] {
+            let Block::Image(image) = &blocks[index] else {
+                panic!("image missing at index {index}");
+            };
+            assert_eq!(image.alt_text.as_deref(), Some("Harbor & hills"));
+            assert_eq!(image.presentation.scale_percent, 125);
+            assert_eq!(
+                image.presentation.caption.as_deref(),
+                (index == 1).then_some("Named caption")
+            );
+            assert_eq!(
+                image.presentation.alignment,
+                match index {
+                    1 | 6 => ImageAlignment::Right,
+                    8 => ImageAlignment::Center,
+                    _ => ImageAlignment::Inline,
+                },
+            );
+        }
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+    }
+
+    #[test]
+    fn cropped_and_distorted_writer_images_use_default_geometry() {
+        for (height, clip) in [("1.25in", "rect(0in, 0.1in, 0in, 0in)"), ("1in", "auto")] {
+            let body = format!(
+                r#"<text:p text:style-name="P2"><draw:frame draw:style-name="fr1" text:anchor-type="as-char" svg:width="1.25in" svg:height="{height}"><draw:image xlink:href="Pictures/image.png"/></draw:frame></text:p>"#
+            );
+            let parsed = read_odt_bytes(&writer_image_test_package(&body, clip)).unwrap();
+            let [Block::Image(image)] = parsed.sections[0].blocks.as_slice() else {
+                panic!("image should import with defaults");
+            };
+            assert_eq!(image.presentation, ImagePresentation::default());
+        }
+    }
+
+    fn writer_image_test_package(body: &str, clip: &str) -> Vec<u8> {
+        let mut document = Document::new_untitled();
+        document.sections[0].blocks.clear();
+        let content = render_content_xml(&document, &BTreeMap::new()).unwrap()
+            .replace(
+                "</office:automatic-styles>",
+                &format!(
+                    r#"<style:style style:name="P2" style:family="paragraph"><style:paragraph-properties fo:text-align="center"/></style:style>
+                        <style:style style:name="fr1" style:family="graphic"><style:graphic-properties fo:clip="{clip}" style:mirror="none"/></style:style>
+                        </office:automatic-styles>"#
+                ),
+            )
+            .replace("</office:text>", &format!("{body}</office:text>"));
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, bytes) in [
+            ("mimetype", ODT_MIME_TYPE.as_bytes()),
+            ("content.xml", content.as_bytes()),
+            ("styles.xml", render_styles_xml(&document).as_bytes()),
+            ("Pictures/image.png", SAMPLE_PNG),
+        ] {
+            writer
+                .start_file(
+                    name,
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+                )
+                .unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
     }
 
     #[test]

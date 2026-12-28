@@ -1,6 +1,19 @@
 export type UiLocaleTag = 'en-US' | 'es-ES' | 'ar';
 
 export type UiStringKey =
+  | 'headingLevel'
+  | 'normalParagraph'
+  | 'pageBreak'
+  | 'breakUnavailable'
+  | 'breakInserted'
+  | 'resumeDocument'
+  | 'columnsLabel'
+  | 'rowsLabel'
+  | 'changesPending'
+  | 'manageTemplates'
+  | 'newFile'
+  | 'writingTools'
+  | 'warningDetails'
   | 'about'
   | 'about900Word'
   | 'accept'
@@ -284,6 +297,8 @@ export type UiStringKey =
   | 'noRecentDocuments'
   | 'noRecoveryDrafts'
   | 'noteBodyRequired'
+  | 'editNote'
+  | 'noteUpdated'
   | 'noteBodyTooLong'
   | 'noteInsertionUnavailable'
   | 'footnoteInserted'
@@ -507,6 +522,19 @@ export interface UiLocaleInfo {
 }
 
 const english: UiStrings = {
+  headingLevel: 'Heading {level}',
+  normalParagraph: 'Normal paragraph',
+  pageBreak: 'Page break',
+  breakUnavailable: 'Place the cursor in a paragraph or heading to insert a page break.',
+  breakInserted: 'Page break inserted',
+  resumeDocument: 'Continue editing',
+  columnsLabel: 'Columns',
+  rowsLabel: 'Rows',
+  changesPending: 'Unsaved changes',
+  manageTemplates: 'Manage templates',
+  newFile: 'New document',
+  writingTools: 'Editing tools',
+  warningDetails: 'Import warnings',
   about: 'About',
   about900Word: 'About 900Word',
   accept: 'Accept',
@@ -788,7 +816,9 @@ const english: UiStrings = {
   noRecentDocuments: 'No recent documents',
   noRecoveryDrafts: 'No recovery drafts',
   noteBodyRequired: 'Enter note text before inserting it.',
-  noteBodyTooLong: 'Note is too long. Keep it under {max} characters.',
+  editNote: 'Edit note {label}',
+  noteUpdated: 'Note updated',
+  noteBodyTooLong: 'Use at most {max} characters.',
   noteInsertionUnavailable: 'Place the cursor in editable text before inserting a note.',
   footnoteInserted: 'Footnote inserted',
   footnotePrompt: 'Footnote text',
@@ -1007,6 +1037,32 @@ const english: UiStrings = {
 };
 
 const spanish: Partial<UiStrings> = {
+  headingLevel: 'Título {level}',
+  normalParagraph: 'Párrafo normal',
+  pageBreak: 'Salto de página',
+  breakUnavailable: 'Coloca el cursor en un párrafo o título para insertar un salto de página.',
+  breakInserted: 'Salto de página insertado',
+  resumeDocument: 'Seguir editando',
+  columnsLabel: 'Columnas',
+  rowsLabel: 'Filas',
+  changesPending: 'Cambios sin guardar',
+  manageTemplates: 'Gestionar plantillas',
+  newFile: 'Nuevo documento',
+  writingTools: 'Herramientas de edición',
+  warningDetails: 'Avisos de importación',
+  insertFootnote: 'Nota al pie',
+  insertEndnote: 'Nota al final',
+  footnotePrompt: 'Texto de la nota al pie',
+  endnotePrompt: 'Texto de la nota al final',
+  editNote: 'Editar nota {label}',
+  noteUpdated: 'Nota actualizada',
+  apply: 'Aplicar',
+  noteBodyTooLong: 'Usa un máximo de {max} caracteres.',
+  footnoteInserted: 'Nota al pie insertada',
+  endnoteInserted: 'Nota al final insertada',
+  insertTable: 'Insertar tabla',
+  notes: 'Notas',
+  noteInsertionUnavailable: 'Coloca el cursor en el texto editable para insertar una nota.',
   about: 'Acerca de',
   about900Word: 'Acerca de 900Word',
   applyPage: 'Aplicar pagina',
@@ -1277,6 +1333,49 @@ const dictionaries: Record<UiLocaleTag, Partial<UiStrings>> = {
   'en-US': english,
   'es-ES': spanish,
   ar: {
+    headingLevel: 'العنوان {level}',
+    normalParagraph: 'فقرة عادية',
+    pageBreak: 'فاصل صفحات',
+    breakUnavailable: 'ضع المؤشر في فقرة أو عنوان لإدراج فاصل صفحات.',
+    breakInserted: 'تم إدراج فاصل صفحات',
+    resumeDocument: 'متابعة التحرير',
+    columnsLabel: 'الأعمدة',
+    rowsLabel: 'الصفوف',
+    changesPending: 'تغييرات غير محفوظة',
+    manageTemplates: 'إدارة القوالب',
+    newFile: 'مستند جديد',
+    writingTools: 'أدوات التحرير',
+    warningDetails: 'تنبيهات الاستيراد',
+    insertFootnote: 'حاشية سفلية',
+    insertEndnote: 'حاشية ختامية',
+    footnotePrompt: 'نص الحاشية السفلية',
+    endnotePrompt: 'نص الحاشية الختامية',
+    edit: 'تحرير',
+    editNote: 'تحرير الحاشية {label}',
+    noteUpdated: 'تم تحديث الحاشية',
+    apply: 'تطبيق',
+    noteBodyTooLong: 'الحد الأقصى {max} حرفًا.',
+    footnoteInserted: 'تم إدراج حاشية سفلية',
+    endnoteInserted: 'تم إدراج حاشية ختامية',
+    insert: 'إدراج',
+    insertImage: 'إدراج صورة',
+    insertTable: 'إدراج جدول',
+    notes: 'الحواشي',
+    noteInsertionUnavailable: 'ضع المؤشر داخل نص قابل للتحرير لإدراج حاشية.',
+    open: 'فتح',
+    exportPdf: 'تصدير PDF',
+    saved: 'تم الحفظ',
+    properties: 'الخصائص',
+    find: 'بحث',
+    close: 'إغلاق',
+    blankDocument: 'مستند فارغ',
+    file: 'ملف',
+    home: 'الرئيسية',
+    editor: 'المحرر',
+    startCenter: 'البدء',
+    settings: 'الإعدادات',
+    about: 'حول',
+    startWriting: 'ابدأ الكتابة…',
     dateField: 'التاريخ',
     dateFieldFormat: 'تنسيق التاريخ',
     dateFieldDefault: 'افتراضي',

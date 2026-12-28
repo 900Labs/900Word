@@ -32,6 +32,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &word_fixtures::visual_sample(),
     )?;
 
+    write_document_packages(
+        &output_dir.join("900word-writer-fidelity-sample"),
+        &word_fixtures::writer_fidelity_sample(),
+    )?;
+
     let multipage = word_fixtures::multipage_sample();
     let multipage_base = output_dir.join("900word-multipage-sample");
     write_document_packages(&multipage_base, &multipage)?;

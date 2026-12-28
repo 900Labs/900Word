@@ -1,6 +1,5 @@
-import { Fragment, type Mark, type MarkType, type Node as ProseMirrorNode, type ResolvedPos } from 'prosemirror-model';
-import { EditorState, NodeSelection, Plugin, type Transaction } from 'prosemirror-state';
-import { TextSelection } from 'prosemirror-state';
+import { DOMParser, Fragment, type Mark, type MarkType, type Node as ProseMirrorNode, type ParseOptions, type ResolvedPos } from 'prosemirror-model';
+import { EditorState, NodeSelection, Plugin, Selection, TextSelection, type Transaction } from 'prosemirror-state';
 import { Decoration, DecorationSet, EditorView } from 'prosemirror-view';
 import 'prosemirror-view/style/prosemirror.css';
 import {
@@ -18,7 +17,7 @@ import { countWords } from './documentStats';
 import { findTextRanges, type FindRange } from './findReplace';
 import { supportedSchema } from './editorSchema';
 import { disallowedModelTextMatches, sanitizeBookmarkId, sanitizeEditorHref, sanitizeModelText } from './editorSecurity';
-import { isCompositionKeydown } from './keyboardShortcuts';
+import { isCompositionKeydown, isDialogTab } from './keyboardShortcuts';
 import { smartTypingEnabled, smartTypingReplacement, type SmartTypingSettings } from './smartTyping';
 
 export type SupportedMarkName =
@@ -142,7 +141,6 @@ interface CreateEditorOptions {
     author?: string;
   };
   smartTyping?: () => SmartTypingSettings;
-  onInteraction?: () => void;
   onSelectionChange?: (selection: EditorSelectionSnapshot) => void;
 }
 
@@ -236,6 +234,24 @@ export const orderedListMarkerPlugin = new Plugin<DecorationSet>({
   }
 });
 
+function preserveEditorLineBreaks(options: ParseOptions): ParseOptions {
+  // The view uses pre-wrap and the document stores soft breaks as literal newlines.
+  // ProseMirror leaves this option false for external HTML clipboard content.
+  return options.preserveWhitespace === true ? { ...options, preserveWhitespace: 'full' } : options;
+}
+
+class EditorDOMParser extends DOMParser {
+  override parse(dom: Node, options: ParseOptions = {}) {
+    return super.parse(dom, preserveEditorLineBreaks(options));
+  }
+
+  override parseSlice(dom: Node, options: ParseOptions = {}) {
+    return super.parseSlice(dom, preserveEditorLineBreaks(options));
+  }
+}
+
+const editorDOMParser = new EditorDOMParser(supportedSchema, DOMParser.fromSchema(supportedSchema).rules);
+
 export function createEditor(
   host: HTMLElement,
   document: DocumentState,
@@ -257,6 +273,7 @@ export function createEditor(
 
   const view = new EditorView(host, {
     state,
+    domParser: editorDOMParser,
     attributes: {
       spellcheck: 'true',
       autocapitalize: 'sentences'
@@ -306,29 +323,29 @@ export function createEditor(
       return true;
     },
     handleKeyDown(editorView, event) {
-      if (isCompositionKeydown(event)) {
+      if (isCompositionKeydown(event) || editorView.composing || pendingTrackedComposition.has(editorView)) {
         return false;
       }
-      if (
-        options.trackChanges?.recording &&
-        (event.key === 'Backspace' || event.key === 'Delete') &&
-        !editorView.state.selection.empty
-      ) {
-        const transaction = recordSelectedDeletionTransaction(
-          editorView.state,
-          undefined,
-          options.trackChanges.author
-        );
-        if (transaction) {
-          event.preventDefault();
-          editorView.dispatch(transaction.scrollIntoView());
-          return true;
+      const { state } = editorView;
+      const unmodified = !event.metaKey && !event.ctrlKey && !event.altKey;
+      let transaction: Transaction | undefined;
+      if (event.key === 'Backspace' || event.key === 'Delete') {
+        const direction = event.key === 'Backspace' ? -1 : 1;
+        const plainDeletion = unmodified && !event.shiftKey;
+        transaction = plainDeletion ? removePageBreakTransaction(state, direction) : undefined;
+        if (!transaction && options.trackChanges?.recording && !state.selection.empty) {
+          transaction = recordSelectedDeletionTransaction(state, undefined, options.trackChanges.author);
         }
+        if (!transaction && plainDeletion) {
+          transaction = joinAdjacentEditorTextblocksTransaction(state, direction);
+        }
+      } else if (unmodified && isDialogTab(event)) {
+        transaction = moveToAdjacentTableCellTransaction(state, event.shiftKey ? -1 : 1);
+      } else if (unmodified && event.key === 'Enter' && (!options.trackChanges?.recording || state.selection.empty)) {
+        transaction = event.shiftKey
+          ? insertEditorLineBreakTransaction(state, options.trackChanges)
+          : continueListOnEnterTransaction(state) ?? splitEditorTextblockTransaction(state);
       }
-      if (event.key !== 'Enter' || event.shiftKey || event.metaKey || event.ctrlKey || event.altKey) {
-        return false;
-      }
-      const transaction = continueListOnEnterTransaction(editorView.state);
       if (!transaction) {
         return false;
       }
@@ -337,6 +354,9 @@ export function createEditor(
     },
     transformPastedText: sanitizeModelText,
     handlePaste(editorView, event, slice) {
+      if (slice.content.content.some((node) => node.type === supportedSchema.nodes.page_break)) {
+        return false;
+      }
       const text = event.clipboardData?.getData('text/plain') ?? '';
       if (slice.size === 0 && text && !sanitizeModelText(text)) {
         event.preventDefault();
@@ -385,21 +405,8 @@ export function createEditor(
         }
         return false;
       },
-      focus() {
-        options.onInteraction?.();
-        return false;
-      },
       pointerdown(editorView, event) {
-        options.onInteraction?.();
         return options.editable ? handleImageResizePointerDown(editorView, event) : false;
-      },
-      keydown() {
-        options.onInteraction?.();
-        return false;
-      },
-      mousedown() {
-        options.onInteraction?.();
-        return false;
       }
     },
     dispatchTransaction(transaction) {
@@ -1699,6 +1706,108 @@ export function adjustSelectedListLevelTransaction(
   return changed ? transaction : undefined;
 }
 
+export function canInsertPageBreak(
+  view: EditorView | undefined,
+  fallbackSelection?: EditorSelectionSnapshot
+): boolean {
+  return Boolean(view?.editable && !view.composing && pageBreakCursor(view.state, fallbackSelection));
+}
+
+export function insertPageBreak(
+  view: EditorView | undefined,
+  fallbackSelection?: EditorSelectionSnapshot
+): boolean {
+  if (!view?.editable || view.composing) {
+    return false;
+  }
+  const transaction = insertPageBreakTransaction(view.state, fallbackSelection);
+  if (!transaction) {
+    return false;
+  }
+  view.dispatch(transaction.scrollIntoView());
+  view.focus();
+  return true;
+}
+
+export function insertPageBreakTransaction(
+  state: EditorState,
+  fallbackSelection?: EditorSelectionSnapshot
+): Transaction | undefined {
+  const cursor = pageBreakCursor(state, fallbackSelection);
+  if (!cursor) {
+    return undefined;
+  }
+
+  const transaction = state.tr;
+  const pageBreak = supportedSchema.nodes.page_break.create();
+  let position = cursor.before();
+  if (cursor.parentOffset === cursor.parent.content.size && cursor.parentOffset > 0) {
+    position = cursor.after();
+  } else if (cursor.parentOffset > 0) {
+    // Keep an existing bookmark on the original (left) half only.
+    transaction.split(cursor.pos, 1, [{ type: cursor.parent.type, attrs: { ...cursor.parent.attrs, bookmarkId: null } }]);
+    position = cursor.pos + 1;
+  }
+  transaction.insert(position, pageBreak);
+
+  const afterBreak = position + pageBreak.nodeSize;
+  if (!transaction.doc.resolve(afterBreak).nodeAfter?.isTextblock) {
+    transaction.insert(afterBreak, supportedSchema.nodes.paragraph.create());
+  }
+  return transaction.setSelection(TextSelection.create(transaction.doc, afterBreak + 1));
+}
+
+export function removePageBreakTransaction(state: EditorState, direction: -1 | 1): Transaction | undefined {
+  const { doc, selection } = state;
+  const pageBreak = supportedSchema.nodes.page_break;
+  const cursor = selection instanceof TextSelection ? selection.$cursor : null;
+  let position: number;
+  let marker: ProseMirrorNode | null;
+  if (selection instanceof NodeSelection && selection.$from.depth === 0) {
+    position = selection.from;
+    marker = selection.node;
+  } else if (
+    cursor?.depth === 1 && bookmarkableTextblock(cursor.parent) &&
+    cursor.parentOffset === (direction < 0 ? 0 : cursor.parent.content.size)
+  ) {
+    marker = doc.maybeChild(cursor.index(0) + direction);
+    position = direction < 0 ? cursor.before() - (marker?.nodeSize ?? 0) : cursor.after();
+  } else {
+    return undefined;
+  }
+  if (marker?.type !== pageBreak) {
+    return undefined;
+  }
+
+  const end = position + marker.nodeSize;
+  const transaction = doc.childCount === 1
+    ? state.tr.replaceWith(position, end, supportedSchema.nodes.paragraph.create())
+    : state.tr.delete(position, end);
+  if (selection instanceof NodeSelection) {
+    transaction.setSelection(Selection.near(transaction.doc.resolve(position), direction));
+  }
+  return transaction;
+}
+
+function pageBreakCursor(state: EditorState, fallbackSelection?: EditorSelectionSnapshot): ResolvedPos | null {
+  let cursor: ResolvedPos | null = null;
+  if (fallbackSelection) {
+    const { from, to } = fallbackSelection;
+    if (fallbackSelection.empty && from === to && isValidDocumentRange(state.doc, from, to)) {
+      cursor = state.doc.resolve(from);
+    }
+  } else if (state.selection instanceof TextSelection) {
+    cursor = state.selection.$cursor;
+  }
+  if (!cursor || cursor.depth !== 1 || !cursor.parent.isTextblock) {
+    return null;
+  }
+
+  // A programmatic selection can fall between the UTF-16 halves of one character.
+  const adjacent = (cursor.nodeBefore?.text?.at(-1) ?? '') + (cursor.nodeAfter?.text?.[0] ?? '');
+  return /[\uD800-\uDBFF][\uDC00-\uDFFF]/.test(adjacent) ? null : cursor;
+}
+
 export function insertDefaultTable(
   view: EditorView | undefined,
   fallbackSelection?: EditorSelectionSnapshot
@@ -1890,11 +1999,12 @@ export function continueListOnEnterTransaction(
   fallbackSelection?: EditorSelectionSnapshot
 ): Transaction | undefined {
   let transaction = transactionWithFallbackSelection(state, fallbackSelection);
-  if (!transaction.selection.empty) {
+  const selection = keyboardTextblockSelection(transaction);
+  if (!selection) {
     return undefined;
   }
 
-  const context = selectedListPositionContext(transaction.selection.$from);
+  const context = selectedListPositionContext(selection.$from);
   if (!context || context.textblock.node.type.name !== 'paragraph') {
     return undefined;
   }
@@ -1906,20 +2016,14 @@ export function continueListOnEnterTransaction(
     return undefined;
   }
 
-  if (paragraph.textContent.length === 0 && itemBlocks.length === 1) {
+  if (paragraph.content.size === 0 && itemBlocks.length === 1) {
     return exitEmptyListItem(transaction, context);
   }
 
-  const splitOffset = Math.max(0, Math.min(paragraph.content.size, transaction.selection.$from.parentOffset));
-  const beforeParagraph = paragraph.type.create(
-    paragraph.attrs,
-    paragraph.content.cut(0, splitOffset),
-    paragraph.marks
-  );
-  const afterParagraph = paragraph.type.create(
-    paragraph.attrs,
-    paragraph.content.cut(splitOffset),
-    paragraph.marks
+  const [beforeParagraph, afterParagraph] = splitTextblock(
+    paragraph,
+    selection.$from.parentOffset,
+    selection.$to.parentOffset
   );
   const beforeBlocks = [...itemBlocks.slice(0, paragraphIndex), beforeParagraph];
   const afterBlocks = [afterParagraph, ...itemBlocks.slice(paragraphIndex + 1)];
@@ -1938,6 +2042,134 @@ export function continueListOnEnterTransaction(
     transaction = transaction.setSelection(TextSelection.create(transaction.doc, cursor));
   }
   return transaction;
+}
+
+export function splitEditorTextblockTransaction(state: EditorState): Transaction | undefined {
+  const transaction = state.tr;
+  const selection = keyboardTextblockSelection(transaction);
+  if (!selection) {
+    return undefined;
+  }
+  const { $from, $to } = selection;
+  const parentDepth = $from.depth - 1;
+  const index = $from.index(parentDepth);
+  const [left, right] = splitTextblock($from.parent, $from.parentOffset, $to.parentOffset);
+  const replacement = Fragment.fromArray([left, right]);
+  if (!$from.node(parentDepth).canReplace(index, index + 1, replacement)) {
+    return undefined;
+  }
+
+  const start = $from.before();
+  transaction.replaceWith(start, $from.after(), replacement);
+  return transaction.setSelection(TextSelection.create(transaction.doc, start + left.nodeSize + 1));
+}
+
+export function insertEditorLineBreakTransaction(
+  state: EditorState,
+  tracking?: CreateEditorOptions['trackChanges']
+): Transaction | undefined {
+  const transaction = state.tr;
+  const selection = keyboardTextblockSelection(transaction);
+  if (!selection) {
+    return undefined;
+  }
+  if (tracking?.recording) {
+    return selection.empty ? recordTextInsertionTransaction(state, '\n', undefined, tracking.author) : undefined;
+  }
+  return transaction.insertText('\n', selection.from, selection.to);
+}
+
+export function joinAdjacentEditorTextblocksTransaction(
+  state: EditorState,
+  direction: -1 | 1
+): Transaction | undefined {
+  const transaction = state.tr;
+  const selection = keyboardTextblockSelection(transaction);
+  if (!selection?.empty) {
+    return undefined;
+  }
+  const { $from } = selection;
+  const current = $from.parent;
+  if ($from.parentOffset !== (direction < 0 ? 0 : current.content.size)) {
+    return undefined;
+  }
+
+  const parent = $from.node($from.depth - 1);
+  const currentIndex = $from.index($from.depth - 1);
+  const neighborIndex = currentIndex + direction;
+  const neighbor = parent.maybeChild(neighborIndex);
+  if (!neighbor || !bookmarkableTextblock(neighbor)) {
+    return undefined;
+  }
+  const [left, right] = direction < 0 ? [neighbor, current] : [current, neighbor];
+  if (left.attrs.bookmarkId && right.attrs.bookmarkId && left.attrs.bookmarkId !== right.attrs.bookmarkId) {
+    return undefined;
+  }
+  const styleSource = left.content.size === 0 ? right : left;
+  const bookmarkId = left.attrs.bookmarkId ?? right.attrs.bookmarkId;
+  const joined = styleSource.type.create(
+    { ...styleSource.attrs, bookmarkId },
+    left.content.append(right.content),
+    styleSource.marks
+  );
+  const leftIndex = Math.min(currentIndex, neighborIndex);
+  if (!parent.canReplaceWith(leftIndex, leftIndex + 2, joined.type)) {
+    return undefined;
+  }
+
+  const start = direction < 0 ? $from.before() - left.nodeSize : $from.before();
+  transaction.replaceWith(start, start + left.nodeSize + right.nodeSize, joined);
+  return transaction.setSelection(TextSelection.create(transaction.doc, start + 1 + left.content.size));
+}
+
+export function moveToAdjacentTableCellTransaction(
+  state: EditorState,
+  direction: -1 | 1
+): Transaction | undefined {
+  const transaction = state.tr;
+  const context = selectedEditableTableContext(transaction);
+  if (!context || tablePositionContext(transaction.selection.$to)?.cell.pos !== context.cell.pos) {
+    return undefined;
+  }
+  const next = context.rowIndex * context.columns + context.cellIndex + direction;
+  if (next < 0 || next >= context.rows * context.columns) {
+    // Let the browser move focus out of the editor at the table boundaries.
+    return undefined;
+  }
+  const start = tableCellTextblockStart(
+    transaction.doc,
+    context.table.pos,
+    Math.floor(next / context.columns),
+    next % context.columns
+  );
+  return start === undefined ? undefined : transaction.setSelection(TextSelection.create(transaction.doc, start));
+}
+
+function keyboardTextblockSelection(transaction: Transaction): TextSelection | undefined {
+  const selection = transaction.selection;
+  if (!(selection instanceof TextSelection) ||
+      !selection.$from.sameParent(selection.$to) ||
+      !bookmarkableTextblock(selection.$from.parent)) {
+    return undefined;
+  }
+  const table = tablePositionContext(selection.$from);
+  return table && !editableRectangularTable(table.table.node) ? undefined : selection;
+}
+
+function splitTextblock(node: ProseMirrorNode, from: number, to: number): [ProseMirrorNode, ProseMirrorNode] {
+  const left = node.content.cut(0, from);
+  const right = node.content.cut(to);
+  const keepBookmarkOnRight = left.size === 0 && right.size > 0;
+  const splitBeforeHeading = node.type === supportedSchema.nodes.heading && keepBookmarkOnRight;
+  const splitAfterHeading = node.type === supportedSchema.nodes.heading && right.size === 0;
+  return [
+    splitBeforeHeading
+      ? supportedSchema.nodes.paragraph.create()
+      : node.type.create({ ...node.attrs, bookmarkId: keepBookmarkOnRight ? null : node.attrs.bookmarkId }, left, node.marks),
+    splitAfterHeading
+      ? supportedSchema.nodes.paragraph.create()
+      : node.type.create({ ...node.attrs, bookmarkId: keepBookmarkOnRight ? node.attrs.bookmarkId : null }, right, node.marks)
+  ];
 }
 
 export function pastePlainTextAsBlocksTransaction(
@@ -2775,11 +3007,6 @@ function exitEmptyListItem(
   transaction: Transaction,
   context: NonNullable<ReturnType<typeof selectedListPositionContext>>
 ): Transaction | undefined {
-  const paragraphType = supportedSchema.nodes.paragraph;
-  if (!paragraphType) {
-    return undefined;
-  }
-
   const items = nodeChildren(context.list.node);
   const replacement: ProseMirrorNode[] = [];
   const beforeItems = items.slice(0, context.itemIndex);
@@ -2789,8 +3016,7 @@ function exitEmptyListItem(
     replacement.push(context.list.node.type.create(context.list.node.attrs, beforeItems, context.list.node.marks));
   }
 
-  const paragraph = paragraphType.create({ style: 'body' });
-  replacement.push(paragraph);
+  replacement.push(context.textblock.node);
 
   if (afterItems.length > 0) {
     replacement.push(context.list.node.type.create(context.list.node.attrs, afterItems, context.list.node.marks));

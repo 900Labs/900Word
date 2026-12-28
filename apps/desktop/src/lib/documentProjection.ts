@@ -191,8 +191,13 @@ export interface CommentThread {
   resolved?: boolean;
 }
 
+export interface PageBreakBlock {
+  type: 'PageBreak';
+  value?: never;
+}
+
 export type TableCellEditableBlock = ParagraphBlock | HeadingBlock | ListBlock;
-export type EditableBlock = ParagraphBlock | HeadingBlock | TableOfContentsBlock | ListBlock | TableBlock | ImageBlock;
+export type EditableBlock = ParagraphBlock | HeadingBlock | TableOfContentsBlock | ListBlock | TableBlock | ImageBlock | PageBreakBlock;
 export type Block = EditableBlock | { type: string; value?: unknown };
 
 export interface PageRegionParagraphBlock {
@@ -373,7 +378,8 @@ export type EditorBlockNode =
   | EditorTableOfContentsNode
   | EditorListNode
   | EditorTableNode
-  | EditorImageNode;
+  | EditorImageNode
+  | { type: 'page_break' };
 
 export interface EditorDoc {
   type: 'doc';
@@ -654,7 +660,7 @@ export function documentProjectionWarnings(document: DocumentState): string[] {
         }
         continue;
       }
-      if (isImageBlock(block)) {
+      if (isImageBlock(block) || block.type === 'PageBreak') {
         continue;
       }
       if (isTableOfContentsBlock(block)) {
@@ -787,7 +793,9 @@ export function documentToEditorDoc(document: DocumentState): EditorDoc {
   const content: EditorBlockNode[] = [];
   for (const section of document.sections) {
     for (const block of section.blocks) {
-      const node = blockToEditorNode(block, document.lists, document.styles, document.assets);
+      const node = block.type === 'PageBreak'
+        ? { type: 'page_break' } as const
+        : blockToEditorNode(block, document.lists, document.styles, document.assets);
       content.push(node);
     }
   }
@@ -1014,6 +1022,8 @@ function readOnlyPlaceholderNode(blockType: string): EditorParagraphNode {
 
 function editorBlockToWordCoreBlock(block: EditorBlockNode, styles?: Record<string, DocumentStyle>): EditableBlock {
   switch (block.type) {
+    case 'page_break':
+      return { type: 'PageBreak' };
     case 'table_of_contents':
       return {
         type: 'TableOfContents',

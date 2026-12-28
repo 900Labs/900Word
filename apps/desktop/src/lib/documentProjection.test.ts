@@ -414,14 +414,33 @@ describe('documentToText', () => {
             }
           ]
         },
-        {
-          type: 'paragraph',
-          content: [{ type: 'text', text: '[PageBreak block preserved read-only]' }]
-        }
+        { type: 'page_break' }
       ]
     });
-    expect(documentProjectionWarnings(document)).toEqual([
-      'PageBreak blocks are preserved but read-only in the editor projection.'
+    expect(documentProjectionWarnings(document)).toEqual([]);
+    expect(canEditProjectedDocument(document)).toBe(true);
+  });
+
+  it('keeps consecutive top-level page breaks when synchronizing surrounding edits', () => {
+    const body = (text: string) => ({
+      type: 'Paragraph' as const,
+      value: { style: 'body', inlines: [{ text, marks: [], link: null }] }
+    });
+    const blocks = [
+      { type: 'PageBreak' },
+      body('First page'),
+      { type: 'PageBreak' },
+      { type: 'PageBreak' },
+      body('Fourth page')
+    ];
+    const document: DocumentState = { meta: { title: 'Generated test' }, sections: [{ blocks }] };
+    const doc = supportedSchema.nodeFromJSON(documentToEditorDoc(document));
+    expect(editorDocToWordCoreBlocks(doc.toJSON())).toEqual(blocks);
+
+    const fourthPageStart = doc.content.size - doc.lastChild!.nodeSize + 1;
+    const edited = EditorState.create({ doc }).tr.insertText('Edited ', fourthPageStart).doc;
+    expect(buildEditorSyncCommands(document, editorDocToWordCoreBlocks(edited.toJSON()))).toEqual([
+      { type: 'replace_block', section_index: 0, block_index: 4, block: body('Edited Fourth page') }
     ]);
   });
 
@@ -1867,16 +1886,23 @@ describe('documentToText', () => {
     ).toEqual([]);
   });
 
-  it('blocks sync commands when unprojected blocks are present', () => {
+  it.each([
+    {
+      type: 'List',
+      value: { definition_id: '900w-unordered', items: [{ blocks: [{ type: 'PageBreak' }] }] }
+    },
+    {
+      type: 'Table',
+      value: { rows: [{ cells: [{ blocks: [{ type: 'PageBreak' }] }] }] }
+    }
+  ])('blocks sync commands when a page break is nested in $type', (block) => {
     const document: DocumentState = {
       meta: { title: 'Generated test' },
-      sections: [
-        {
-          blocks: [{ type: 'PageBreak' }]
-        }
-      ]
+      sections: [{ blocks: [block] }]
     };
 
+    expect(canEditProjectedDocument(document)).toBe(false);
+    expect(JSON.stringify(documentToEditorDoc(document))).not.toContain('page_break');
     expect(buildEditorSyncCommands(document, [])).toEqual([]);
   });
 });

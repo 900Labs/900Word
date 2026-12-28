@@ -1,4 +1,7 @@
 <script lang="ts">
+  import ToolbarIcon from './lib/ToolbarIcon.svelte';
+  import NoteDialog from './lib/NoteDialog.svelte';
+  import { fitPopup } from './lib/fitPopup';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
   import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
@@ -15,6 +18,8 @@
     findEditorTextMatches,
     flushPendingEditorChanges,
     insertEditorNoteReference,
+    canInsertPageBreak,
+    insertPageBreak,
     insertTable as insertEditorTable,
     replaceAllEditorText,
     replaceEditorSpellIssue,
@@ -325,6 +330,9 @@
   const maxCommentBodyChars = 2000;
   const maxNoteBodyChars = 4000;
 
+  let noteDialog: NoteDialog;
+  let propertiesOpen = $state(false);
+  let warningsOpen = $state(false);
   let title = $state('900Word');
   let status = $state(translate('en-US', 'starting'));
   let activeView = $state<ViewId>('start');
@@ -334,6 +342,27 @@
   let customZoomPercent = $state(100);
   let showRulers = $state(false);
   let editorViewportWidth = $state(0);
+
+  function observeViewportWidth(element: HTMLElement) {
+    // At fit width, changing zoom can resize the observed element vertically.
+    // Publish width changes on the next frame to avoid a WebKit resize loop.
+    let frame = 0;
+    const observer = new ResizeObserver(() => {
+      if (frame || editorViewportWidth === element.clientWidth) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        editorViewportWidth = element.clientWidth;
+      });
+    });
+    observer.observe(element);
+    return {
+      destroy() {
+        cancelAnimationFrame(frame);
+        observer.disconnect();
+      }
+    };
+  }
+
   let plainText = $state('');
   let stats = $state<CoreDocumentStats>({ word_count: 0, character_count: 0, block_count: 0 });
   let spellIssues = $state<SpellIssue[]>([]);
@@ -540,28 +569,18 @@
   let visibleDictionaryLabel = $derived(
     lastSpellCheckDictionary || selectedDictionary?.display_name || settings.language_tag
   );
-  let showAutomaticSidebarContent = $derived(
-    !settings.low_resource && (navigatorHeadings.length > 0 || fileState.recent_documents.length > 0)
-  );
-  let showWorkspaceSidebar = $derived(
-    commentsPanelOpen ||
-    notesPanelOpen ||
-    reviewPanelOpen ||
-      navigationPanelOpen ||
-      objectsPanelOpen ||
-      layoutPanelOpen ||
-      spellingPanelOpen ||
-      showAutomaticSidebarContent ||
-      fileState.recovery_documents.length > 0 ||
-      projectionWarnings.length > 0
-  );
-  let showContextInspector = $derived(activeView === 'editor' && !settings.low_resource);
+  let showWorkspaceSidebar = $derived(activeView === 'editor' && (
+    commentsPanelOpen || notesPanelOpen || reviewPanelOpen || navigationPanelOpen ||
+    objectsPanelOpen || layoutPanelOpen || spellingPanelOpen || (warningsOpen && projectionWarnings.length > 0)
+  ));
+  let showContextInspector = $derived(activeView === 'editor' && !settings.low_resource && propertiesOpen);
   let contextInspectorTitle = $derived(contextInspectorLabel());
   let editorSyncQueue = Promise.resolve();
   let editorLoadGeneration = 0;
   let editorSyncError: string | null = null;
   let extraEditorCommand: DocumentCommand | undefined;
   let spellCheckRequestId = 0;
+  let focusEditorAfterAction = false;
   let documentActionBusy = $state(false);
   let documentActionFocusTarget: HTMLElement | null = null;
   let restoreDocumentActionSelection: (() => boolean) | undefined;
@@ -640,7 +659,13 @@
       const restoreSelection = restoreDocumentActionSelection;
       documentActionFocusTarget = null;
       restoreDocumentActionSelection = undefined;
+      const focusEditor = focusEditorAfterAction;
+      focusEditorAfterAction = false;
       void tick().then(() => {
+        if (focusEditor && !documentActionBusy && activeView === 'editor') {
+          view?.focus();
+          return;
+        }
         requestAnimationFrame(() => {
           if (documentActionBusy || document.querySelector('dialog[open]') ||
               restoreSelection?.() || document.activeElement !== document.body) {
@@ -690,7 +715,9 @@
       if (!await draftWorkflow.allowReplacement()) {
         return false;
       }
+      const before = view;
       await action();
+      focusEditorAfterAction = view !== before && activeView === 'editor';
       return true;
     });
   }
@@ -703,7 +730,7 @@
 
   async function loadNewDocument(openEditor: boolean) {
     const document = await invoke<DocumentState>('new_document');
-    await loadDocumentIntoEditor(document, '');
+    await loadDocumentIntoEditor(document, '', true);
     await refreshFileState();
     if (openEditor) {
       activeView = 'editor';
@@ -717,7 +744,7 @@
   async function newDocumentFromTemplate(templateId = selectedTemplateId) {
     await replaceCurrentDocument(async () => {
       const document = await invoke<DocumentState>('new_document_from_template', { templateId });
-      await loadDocumentIntoEditor(document, tr('templateLoaded'));
+      await loadDocumentIntoEditor(document, tr('templateLoaded'), true);
       await refreshFileState();
       selectedTemplateId = templateId;
       activeView = 'editor';
@@ -772,7 +799,7 @@
     }
   }
 
-  async function loadDocumentIntoEditor(document: DocumentState, nextStatus: string) {
+  async function loadDocumentIntoEditor(document: DocumentState, nextStatus: string, newDraft = false) {
     editorLoadGeneration += 1;
     editorSyncQueue = Promise.resolve();
     editorSyncError = null;
@@ -781,13 +808,28 @@
     if (activeCommentId && !document.comments?.[activeCommentId]) {
       activeCommentId = null;
     }
-    if (!settings.low_resource && Object.keys(document.comments ?? {}).length > 0) {
+    if (newDraft) {
+      notesPanelOpen = false;
+      statsPanelOpen = false;
+      inspectorPanelOpen = false;
+      commentsPanelOpen = false;
+      reviewPanelOpen = false;
+      warningsOpen = false;
+      findPanelOpen = false;
+      navigationPanelOpen = false;
+      linkPanelOpen = false;
+      layoutPanelOpen = false;
+      objectsPanelOpen = false;
+      spellingPanelOpen = false;
+      activeRibbonTab = 'home';
+    }
+    if (newDraft && !settings.low_resource && Object.keys(document.comments ?? {}).length > 0) {
       commentsPanelOpen = true;
     }
-    if (!settings.low_resource && noteSummariesInDocument(document).length > 0) {
+    if (newDraft && !settings.low_resource && window.innerWidth >= 960 && noteSummariesInDocument(document).length > 0) {
       notesPanelOpen = true;
     }
-    if (!settings.low_resource && (trackedChangesInDocument(document).length > 0 || document.track_changes?.recording)) {
+    if (newDraft && !settings.low_resource && (trackedChangesInDocument(document).length > 0 || document.track_changes?.recording)) {
       reviewPanelOpen = true;
     }
     title = document.meta.title;
@@ -816,7 +858,6 @@
         author: localTrackedChangeAuthor
       },
       smartTyping: () => settings.smart_typing ?? defaultSmartTypingSettings(),
-      onInteraction: markEditorStarted,
       onSelectionChange: (selection) => {
         lastEditorSelection = selection;
         refreshSelectionFormatting(selection);
@@ -921,7 +962,7 @@
     const document = await invoke<DocumentState>(isDocx ? 'open_docx_document' : 'open_document', {
       path
     });
-    await loadDocumentIntoEditor(document, isDocx ? tr('docxImported') : tr('documentOpened'));
+    await loadDocumentIntoEditor(document, isDocx ? tr('docxImported') : tr('documentOpened'), true);
     await refreshFileState();
     activeView = 'editor';
   }
@@ -943,7 +984,7 @@
   async function openRecentDocument(token: string) {
     await replaceCurrentDocument(async () => {
       const document = await invoke<DocumentState>('open_recent_document', { token });
-      await loadDocumentIntoEditor(document, tr('documentOpened'));
+      await loadDocumentIntoEditor(document, tr('documentOpened'), true);
       await refreshFileState();
       activeView = 'editor';
     }).catch(setStatusFromError);
@@ -1017,7 +1058,7 @@
   async function recoverDocument(token: string) {
     await replaceCurrentDocument(async () => {
       const document = await invoke<DocumentState>('recover_document', { token });
-      await loadDocumentIntoEditor(document, tr('recoveryOpened'));
+      await loadDocumentIntoEditor(document, tr('recoveryOpened'), true);
       await refreshFileState();
       activeView = 'editor';
     }).catch(setStatusFromError);
@@ -1682,10 +1723,6 @@
     status = changed ? tr('tableUpdated') : tr('paragraphUnchanged');
   }
 
-  function markEditorStarted() {
-    editorHasStarted = true;
-  }
-
   const updateStyleFromSelection = guardDocumentMutation(async () => {
     if (!editorEditable || !documentState) {
       status = tr('editorReadOnly');
@@ -1841,6 +1878,10 @@
       : tr('paragraphUnchanged');
   }
 
+  function addPageBreak() {
+    status = insertPageBreak(view, lastEditorSelection) ? tr('breakInserted') : tr('breakUnavailable');
+  }
+
   function insertTable() {
     if (!editorEditable) {
       status = tr('editorReadOnly');
@@ -1902,6 +1943,9 @@
     refreshSelectionFormatting();
     linkHrefInput = activeFormatting.linkHref ?? '';
     selectedLinkTargetId = linkHrefInput.startsWith('#') ? linkHrefInput.slice(1) : '';
+    activeView = 'editor';
+    activeRibbonTab = 'insert';
+    findPanelOpen = false;
     linkPanelOpen = true;
     await tick();
     linkInput?.focus();
@@ -1970,20 +2014,11 @@
       return;
     }
     captureToolbarSelection(false);
-    const promptLabel = kind === 'footnote' ? tr('footnotePrompt') : tr('endnotePrompt');
-    const body = globalThis.prompt?.(promptLabel, '')?.trim();
+    const body = await noteDialog.request(kind);
+    focusEditorAfterAction = true;
     if (body === undefined) {
       return;
     }
-    if (body.length === 0) {
-      status = tr('noteBodyRequired');
-      return;
-    }
-    if (Array.from(body).length > maxNoteBodyChars) {
-      status = tr('noteBodyTooLong', { max: maxNoteBodyChars });
-      return;
-    }
-
     const id = createEditorNoteId();
     const label = nextNoteLabel(kind);
     if (!applyEditorEditWithCommand(
@@ -2006,6 +2041,20 @@
       }
       setStatusFromError(error);
     }
+  });
+
+  const editNote = guardDocumentMutation(async (note: NoteSummary) => {
+    if (!editorEditable) return;
+    await waitForEditorSync();
+    const body = await noteDialog.request(note.kind, note.body);
+    if (body === undefined || body === note.body) return;
+    // The inline anchor and its selection do not change when the note text changes.
+    documentState = await invoke<DocumentState>('apply_document_command', {
+      command: { type: 'update_note', id: note.id, body }
+    });
+    status = tr('noteUpdated');
+    await refreshFileState();
+    await refreshDocumentStats();
   });
 
   function nextNoteLabel(kind: NoteKind) {
@@ -2354,6 +2403,9 @@
   }
 
   async function openFindPanel(focusTarget: 'find' | 'replace' = 'find') {
+    activeView = 'editor';
+    navigationPanelOpen = false;
+    linkPanelOpen = false;
     findPanelOpen = true;
     await tick();
     const input = focusTarget === 'replace' ? replaceInput : findInput;
@@ -2439,7 +2491,17 @@
     Promise.resolve(action()).catch(setStatusFromError);
   }
 
+  function closeSidebar() {
+    commentsPanelOpen = notesPanelOpen = reviewPanelOpen = navigationPanelOpen = false;
+    objectsPanelOpen = layoutPanelOpen = spellingPanelOpen = warningsOpen = false;
+    view?.focus();
+  }
+
   function selectView(viewId: ViewId) {
+    findPanelOpen = false;
+    linkPanelOpen = false;
+    statsPanelOpen = false;
+    inspectorPanelOpen = false;
     activeView = viewId;
     closeFileMenu();
   }
@@ -2519,7 +2581,7 @@
     if (activeMenu && !mainMenuRoot?.contains(target)) {
       closeFileMenu();
     }
-    if (linkPanelOpen && !linkToolsRoot?.contains(target)) {
+    if (linkPanelOpen && !linkToolsRoot?.contains(target) && !mainMenuRoot?.contains(target)) {
       linkPanelOpen = false;
     }
     if (spellPopover && target instanceof Element && !target.closest('.spell-popover')) {
@@ -2777,6 +2839,42 @@
     return selected || null;
   }
 
+  function handleMenuKey(event: KeyboardEvent) {
+    const target = event.target;
+    if (!(target instanceof HTMLButtonElement) || !mainMenuRoot?.contains(target) ||
+        event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return false;
+    const menu = target.closest('.file-menu');
+    const trigger = menu?.querySelector<HTMLButtonElement>('.menu-button');
+    if (!menu || !trigger) return false;
+    const key = event.key;
+    if (key === 'ArrowLeft' || key === 'ArrowRight') {
+      const triggers = Array.from(mainMenuRoot.querySelectorAll<HTMLButtonElement>('.menu-button'));
+      const index = tabIndexForKey(key, triggers.indexOf(trigger), triggers.length, uiDirection);
+      if (index === undefined) return false;
+      const next = triggers[index];
+      next.focus();
+      if (activeMenu) next.click();
+    } else if (key === 'ArrowDown' || key === 'ArrowUp' || key === 'Home' || key === 'End') {
+      if (trigger.getAttribute('aria-expanded') !== 'true') trigger.click();
+      void tick().then(() => {
+        const items = Array.from(menu.querySelectorAll<HTMLElement>(
+          '.file-menu-popover :is(button,input,select):enabled'
+        )).filter(item => item.getClientRects().length);
+        if (!items.length) return;
+        const index = items.indexOf(target);
+        const first = key === 'Home' || (index < 0 && key === 'ArrowDown');
+        const last = key === 'End' || (index < 0 && key === 'ArrowUp');
+        const move = key === 'ArrowDown' ? 1 : -1;
+        const next = first ? 0 : last ? items.length - 1 : wrapIndex(index + move, items.length);
+        items[next]?.focus();
+      });
+    } else {
+      return false;
+    }
+    event.preventDefault();
+    return true;
+  }
+
   function handleGlobalKeydown(event: KeyboardEvent) {
     if (isCompositionKeydown(event)) {
       return;
@@ -2785,6 +2883,14 @@
       if (identifyGlobalShortcut(event)) {
         event.preventDefault();
       }
+      return;
+    }
+    // ProseMirror suppresses native Enter, even for the application page-break shortcut.
+    if (handleMenuKey(event)) return;
+    if (event.key === 'Escape' && !activeMenu && (findPanelOpen || statsPanelOpen || inspectorPanelOpen)) {
+      event.preventDefault();
+      findPanelOpen = statsPanelOpen = inspectorPanelOpen = false;
+      view?.focus();
       return;
     }
     if (event.key === 'Escape' && linkPanelOpen) {
@@ -2807,7 +2913,11 @@
       return;
     }
 
+    if (activeView !== 'editor' && !['newDocument', 'openDocument', 'saveDocument', 'saveDocumentAs',
+      'printDocument', 'exportPdf', 'find', 'replace'].includes(command)) return;
+
     event.preventDefault();
+    closeFileMenu();
     switch (command) {
       case 'newDocument':
         newDocument().catch(setStatusFromError);
@@ -2855,6 +2965,9 @@
         break;
       case 'heading3':
         applyHeading(3);
+        break;
+      case 'pageBreak':
+        addPageBreak();
         break;
       case 'insertLink':
         void openLinkPanel();
@@ -2950,7 +3063,14 @@
         unlisten();
       }
     }).catch(setStatusFromError);
-    Promise.all([draftWorkflow.mutate(() => loadNewDocument(false)), loadShellState()]).catch(setStatusFromError);
+    Promise.all([draftWorkflow.mutate(() => loadNewDocument(false)), loadShellState()])
+      .then(async () => {
+        await tick();
+        if (active && activeView === 'start' && document.activeElement === document.body) {
+          document.querySelector<HTMLButtonElement>('.primary-start-action')?.focus({ preventScroll: true });
+        }
+      })
+      .catch(setStatusFromError);
 
     return () => {
       active = false;
@@ -2970,9 +3090,10 @@
 <style>
   .document-status,
   .document-notices p {
-    margin: 0.25rem 0 0;
+    margin: 0.125rem 0 0;
     overflow-wrap: anywhere;
-    font-size: 0.85rem;
+    font-size: 0.8rem;
+    color: #e0f7ef;
   }
 
   .document-status:empty {
@@ -3027,8 +3148,19 @@
   lang={settings.ui_locale}
 >
   <header class="topbar">
-    <div>
-      <h1>{title}</h1>
+    <div class="brand">
+      <span class="brand-mark"><ToolbarIcon name="write" /></span>
+      <span>900Word</span>
+    </div>
+    <div class="title-area">
+      <div class="title-line">
+        <h1 title={title}>{activeView === 'start' && !fileState.dirty && !fileState.has_current_path ? tr('startCenter') : title}</h1>
+        {#if fileState.dirty || (fileState.has_current_path && !fileState.overwrite_protected)}
+          <span class="save-state" class:changed={fileState.dirty}>
+            {fileState.dirty ? tr('changesPending') : tr('saved')}
+          </span>
+        {/if}
+      </div>
       <div class="document-status" role="status">{status}</div>
       <div class="document-notices" aria-live="polite">
         {#if documentState && !editorEditable}
@@ -3042,8 +3174,23 @@
         {/if}
       </div>
     </div>
+    {#if activeView === 'editor'}
+      <div class="quick-files" role="group" aria-label={tr('documentActions')}>
+        <button type="button" title={shortcutTitle(tr('newFile'), 'newDocument')} aria-label={tr('newFile')} onclick={newDocument}>
+          <ToolbarIcon name="new" />
+        </button>
+        <button type="button" title={shortcutTitle(tr('open'), 'openDocument')} onclick={openDocumentWithDialog}>
+          <ToolbarIcon name="open" />{tr('open')}
+        </button>
+        <button type="button" class="quick-save" title={shortcutTitle(tr(fileState.overwrite_protected ? 'saveAs' : 'save'), 'saveDocument')} onclick={saveCurrentDocument}>
+          <ToolbarIcon name="save" />{tr(fileState.overwrite_protected ? 'saveAs' : 'save')}
+        </button>
+        <button type="button" title={shortcutTitle(tr('exportPdf'), 'exportPdf')} onclick={exportPdf}>
+          <ToolbarIcon name="pdf" />{tr('exportPdf')}
+        </button>
+      </div>
+    {/if}
   </header>
-
 
   <nav bind:this={mainMenuRoot} class="menu-strip" aria-label={tr('mainMenu')}>
     <div class="menu-bar" role="menubar">
@@ -3058,7 +3205,7 @@
           {tr('file')}
         </button>
         {#if activeMenu === 'file'}
-          <div class="file-menu-popover" aria-label={tr('file')}>
+          <div use:fitPopup class="file-menu-popover" aria-label={tr('file')}>
           <div class="menu-popover-header" aria-hidden="true">
             <span>{tr('file')}</span>
           </div>
@@ -3237,6 +3384,7 @@
         {/if}
       </div>
 
+      {#if activeView === 'editor'}
       <div class="file-menu">
         <button
           aria-expanded={activeMenu === 'edit'}
@@ -3248,7 +3396,7 @@
           {tr('edit')}
         </button>
         {#if activeMenu === 'edit'}
-          <div class="file-menu-popover menu-popover-narrow" aria-label={tr('edit')}>
+          <div use:fitPopup class="file-menu-popover menu-popover-narrow" aria-label={tr('edit')}>
             <div class="menu-popover-header" aria-hidden="true">
               <span>{tr('edit')}</span>
             </div>
@@ -3275,6 +3423,13 @@
             </button>
             <div class="menu-separator" role="separator"></div>
             <button
+              disabled={!editorEditable || activeFormatting.blockType !== 'paragraph'}
+              type="button"
+              onclick={() => runFileMenuAction(() => runToolbarCommand(updateStyleFromSelection))}
+            >
+              {tr('updateStyleFromSelection')}
+            </button>
+            <button
               class="menu-command"
               disabled={!editorEditable}
               type="button"
@@ -3298,7 +3453,7 @@
           {tr('insert')}
         </button>
         {#if activeMenu === 'insert'}
-          <div class="file-menu-popover menu-popover-narrow" aria-label={tr('insert')}>
+          <div use:fitPopup class="file-menu-popover menu-popover-narrow" aria-label={tr('insert')}>
             <div class="menu-popover-header" aria-hidden="true">
               <span>{tr('insert')}</span>
             </div>
@@ -3323,6 +3478,14 @@
             <button
               class="menu-command"
               type="button"
+              disabled={!editorEditable || !canInsertPageBreak(view, lastEditorSelection)}
+              onclick={() => runFileMenuAction(() => runToolbarCommand(addPageBreak))}
+            >
+              <ToolbarIcon name="page" />
+              <span class="menu-command-main"><span class="menu-command-label">{tr('pageBreak')}</span></span>
+              <span class="menu-shortcut">{shortcut('pageBreak')}</span>
+            </button>
+            <button class="menu-command" type="button"
               onclick={() => runFileMenuAction(toggleObjectsPanel)}
             >
               <span class="menu-glyph glyph-table" aria-hidden="true"></span>
@@ -3402,7 +3565,7 @@
           {tr('format')}
         </button>
         {#if activeMenu === 'format'}
-          <div class="file-menu-popover format-menu-popover" aria-label={tr('format')}>
+          <div use:fitPopup class="file-menu-popover format-menu-popover" aria-label={tr('format')}>
             <div class="menu-popover-header" aria-hidden="true">
               <span>{tr('format')}</span>
             </div>
@@ -3481,16 +3644,16 @@
               </button>
             </div>
             <div class="menu-control-grid block-menu-grid">
-              <button disabled={!editorEditable} type="button" onclick={() => runFileMenuAction(() => runToolbarCommand(applyParagraph))}>
+              <button aria-label={tr('normalParagraph')} disabled={!editorEditable} type="button" onclick={() => runFileMenuAction(() => runToolbarCommand(applyParagraph))}>
                 {tr('paragraph')}
               </button>
-              <button disabled={!editorEditable} type="button" onclick={() => runFileMenuAction(() => runToolbarCommand(() => applyHeading(1)))}>
+              <button aria-label={tr('headingLevel', { level: 1 })} disabled={!editorEditable} type="button" onclick={() => runFileMenuAction(() => runToolbarCommand(() => applyHeading(1)))}>
                 {tr('heading1')}
               </button>
-              <button disabled={!editorEditable} type="button" onclick={() => runFileMenuAction(() => runToolbarCommand(() => applyHeading(2)))}>
+              <button aria-label={tr('headingLevel', { level: 2 })} disabled={!editorEditable} type="button" onclick={() => runFileMenuAction(() => runToolbarCommand(() => applyHeading(2)))}>
                 {tr('heading2')}
               </button>
-              <button disabled={!editorEditable} type="button" onclick={() => runFileMenuAction(() => runToolbarCommand(() => applyHeading(3)))}>
+              <button aria-label={tr('headingLevel', { level: 3 })} disabled={!editorEditable} type="button" onclick={() => runFileMenuAction(() => runToolbarCommand(() => applyHeading(3)))}>
                 {tr('heading3')}
               </button>
             </div>
@@ -3529,7 +3692,7 @@
           {tr('tables')}
         </button>
         {#if activeMenu === 'table'}
-          <div class="file-menu-popover menu-popover-narrow" aria-label={tr('tables')}>
+          <div use:fitPopup class="file-menu-popover menu-popover-narrow" aria-label={tr('tables')}>
             <div class="menu-popover-header" aria-hidden="true">
               <span>{tr('tables')}</span>
             </div>
@@ -3587,7 +3750,7 @@
           {tr('review')}
         </button>
         {#if activeMenu === 'review'}
-          <div class="file-menu-popover menu-popover-narrow" aria-label={tr('review')}>
+          <div use:fitPopup class="file-menu-popover menu-popover-narrow" aria-label={tr('review')}>
             <div class="menu-popover-header" aria-hidden="true">
               <span>{tr('review')}</span>
             </div>
@@ -3645,7 +3808,7 @@
           {tr('view')}
         </button>
         {#if activeMenu === 'view'}
-          <div class="file-menu-popover menu-popover-narrow" aria-label={tr('view')}>
+          <div use:fitPopup class="file-menu-popover menu-popover-narrow" aria-label={tr('view')}>
             <div class="menu-popover-header" aria-hidden="true">
               <span>{tr('view')}</span>
             </div>
@@ -3713,7 +3876,7 @@
           {tr('tools')}
         </button>
         {#if activeMenu === 'tools'}
-          <div class="file-menu-popover menu-popover-narrow" aria-label={tr('tools')}>
+          <div use:fitPopup class="file-menu-popover menu-popover-narrow" aria-label={tr('tools')}>
             <div class="menu-popover-header" aria-hidden="true">
               <span>{tr('tools')}</span>
             </div>
@@ -3738,6 +3901,7 @@
         {/if}
       </div>
 
+      {/if}
       <div class="file-menu">
         <button
           aria-expanded={activeMenu === 'help'}
@@ -3749,7 +3913,7 @@
           {tr('help')}
         </button>
         {#if activeMenu === 'help'}
-          <div class="file-menu-popover menu-popover-narrow" aria-label={tr('help')}>
+          <div use:fitPopup class="file-menu-popover menu-popover-narrow" aria-label={tr('help')}>
             <div class="menu-popover-header" aria-hidden="true">
               <span>{tr('help')}</span>
             </div>
@@ -3814,7 +3978,8 @@
     </div>
   </nav>
 
-  <section class="command-bar ribbon-bar" aria-label={tr('editingToolbar')}>
+  <section class:hidden-view={activeView !== 'editor'} class="command-bar ribbon-bar" aria-label={tr('editingToolbar')}>
+    <div class="ribbon-heading">
     <div class="ribbon-tabs" role="tablist" aria-label={tr('ribbonTabs')}>
       {#each ribbonOrder as tabId (tabId)}
         <button
@@ -3832,10 +3997,70 @@
       {/each}
     </div>
 
+    <div class="tool-group search-tools" role="search" aria-label={tr('findAndReplace')}>
+      <button
+        aria-controls="find-panel"
+        aria-expanded={findPanelOpen}
+        aria-label={tr('findAndReplace')}
+        class="search-toggle"
+        title={`${tr('findAndReplace')} (${shortcut('find')}, ${shortcut('replace')})`}
+        type="button"
+        onclick={toggleFindPanel}
+      >
+        <ToolbarIcon name="find" />{tr('find')}
+      </button>
+      <button
+        aria-expanded={navigationPanelOpen}
+        aria-label={tr('documentNavigation')}
+        class="navigation-toggle"
+        title={tr('documentNavigation')}
+        type="button"
+        onclick={toggleNavigationPanel}
+      >
+        <span aria-hidden="true" class="navigation-icon"></span>
+      </button>
+      {#if !settings.low_resource}
+        <button class="properties-toggle" type="button" aria-pressed={propertiesOpen} title={tr('properties')}
+          onclick={() => (propertiesOpen = !propertiesOpen)}>
+          <ToolbarIcon name="panel" />{tr('properties')}
+        </button>
+      {/if}
+      {#if findPanelOpen}
+        <div class="find-popover" id="find-panel" use:fitPopup>
+          <input
+            aria-label={tr('find')}
+            bind:this={findInput}
+            bind:value={findQuery}
+            onkeydown={handleFindInputKeydown}
+            oninput={() => queueMicrotask(refreshFindState)}
+            placeholder={tr('find')}
+            type="search"
+          />
+          <label class="check-row compact">
+            <input bind:checked={findCaseSensitive} onchange={() => queueMicrotask(refreshFindState)} type="checkbox" />
+            {tr('case')}
+          </label>
+          <button disabled={findRanges.length === 0} type="button" onclick={findPrevious}>{tr('previous')}</button>
+          <button disabled={findRanges.length === 0} type="button" onclick={findNext}>{tr('next')}</button>
+          <span class="match-count">{activeFindLabel}</span>
+          <input
+            aria-label={tr('replace')}
+            bind:this={replaceInput}
+            bind:value={replaceText}
+            placeholder={tr('replace')}
+            type="text"
+          />
+          <button disabled={!editorEditable || findRanges.length === 0} type="button" onclick={replaceCurrentMatch}>{tr('replace')}</button>
+          <button disabled={!editorEditable || findRanges.length === 0} type="button" onclick={replaceAllMatches}>{tr('all')}</button>
+          <button type="button" class="icon-action" aria-label={tr('close')} onclick={toggleFindPanel}><ToolbarIcon name="close" /></button>
+        </div>
+      {/if}
+    </div>
+    </div>
     <div class="ribbon-groups" id="ribbon-tabpanel" role="tabpanel" aria-labelledby={`ribbon-${activeRibbonTab}-tab`}>
-    <div class:hidden-ribbon={activeRibbonTab !== 'home'} class="tool-group" role="group" aria-label={tr('history')}>
-      <button disabled={!editorEditable} title={shortcutTitle(tr('undo'), 'undo')} type="button" onclick={undoDocument}>{tr('undo')}</button>
-      <button disabled={!editorEditable} title={shortcutTitle(tr('redo'), 'redo')} type="button" onclick={redoDocument}>{tr('redo')}</button>
+    <div class:hidden-ribbon={activeRibbonTab !== 'home'} class="tool-group history-tools" role="group" aria-label={tr('history')}>
+      <button disabled={!editorEditable} title={shortcutTitle(tr('undo'), 'undo')} type="button" aria-label={tr('undo')} onclick={undoDocument}><ToolbarIcon name="undo" /></button>
+      <button disabled={!editorEditable} title={shortcutTitle(tr('redo'), 'redo')} type="button" aria-label={tr('redo')} onclick={redoDocument}><ToolbarIcon name="redo" /></button>
     </div>
 
     <div class:hidden-ribbon={activeRibbonTab !== 'view'} class="tool-group view-mode-tools" role="group" aria-label={tr('viewMode')}>
@@ -3948,16 +4173,8 @@
         {/each}
       </select>
       <button
-        disabled={!editorEditable || activeFormatting.blockType !== 'paragraph'}
-        title={tr('updateStyleFromSelection')}
-        type="button"
-        onpointerdown={(event) => runToolbarPointerCommand(event, updateStyleFromSelection)}
-        onclick={(event) => runToolbarKeyboardCommand(event, updateStyleFromSelection)}
-      >
-        {tr('updateStyle')}
-      </button>
-      <button
         disabled={!editorEditable}
+        aria-label={tr('clearFormatting')}
         title={tr('clearFormatting')}
         type="button"
         onpointerdown={(event) => runToolbarPointerCommand(event, clearFormatting)}
@@ -4054,7 +4271,25 @@
       </button>
     </div>
 
-    <div bind:this={linkToolsRoot} class:hidden-ribbon={activeRibbonTab !== 'home' && activeRibbonTab !== 'insert'} class="tool-group link-tools" role="group" aria-label={tr('linkTools')}>
+    <div class:hidden-ribbon={activeRibbonTab !== 'insert'} class="tool-group insert-tools" role="group" aria-label={tr('insert')}>
+      <button type="button" disabled={!editorEditable} onclick={insertImageWithDialog}>
+        <ToolbarIcon name="image" />{tr('insertImage')}
+      </button>
+      <button type="button" data-insert="page-break" disabled={!editorEditable || !canInsertPageBreak(view, lastEditorSelection)}
+        title={shortcutTitle(tr('pageBreak'), 'pageBreak')} onpointerdown={() => captureToolbarSelection(true)}
+        onclick={() => runToolbarCommand(addPageBreak)}>
+        <ToolbarIcon name="page" />{tr('pageBreak')}
+      </button>
+      {#each ['footnote', 'endnote'] as kind}
+        <button type="button" data-insert={kind} disabled={!editorEditable}
+          onpointerdown={() => captureToolbarSelection(true)}
+          onclick={() => void insertNote(kind === 'footnote' ? 'footnote' : 'endnote')}>
+          {tr(kind === 'footnote' ? 'insertFootnote' : 'insertEndnote')}
+        </button>
+      {/each}
+    </div>
+
+    <div bind:this={linkToolsRoot} class:hidden-ribbon={activeRibbonTab !== 'insert'} class="tool-group link-tools" role="group" aria-label={tr('linkTools')}>
       <button
         aria-expanded={linkPanelOpen}
         aria-label={tr('openLinkPanel')}
@@ -4098,7 +4333,7 @@
         {tr('removeBookmarkShort')}
       </button>
       {#if linkPanelOpen}
-        <div class="link-popover" role="dialog" aria-label={tr('linkTools')}>
+        <div use:fitPopup class="link-popover" role="dialog" aria-label={tr('linkTools')}>
           {#if linkTargets.length > 0}
             <select
               aria-label={tr('linkTarget')}
@@ -4252,9 +4487,11 @@
       />
     </div>
 
-    <div class:hidden-ribbon={activeRibbonTab !== 'home'} class="tool-group" role="group" aria-label={tr('blockFormatting')}>
+    <div class:hidden-ribbon={activeRibbonTab !== 'home'} class="tool-group block-tools" role="group" aria-label={tr('blockFormatting')}>
       <button
         disabled={!editorEditable}
+        aria-label={tr('normalParagraph')}
+        title={tr('normalParagraph')}
         onpointerdown={(event) => runToolbarPointerCommand(event, applyParagraph)}
         onmousedown={(event) => runToolbarMouseCommand(event, applyParagraph)}
         type="button"
@@ -4266,7 +4503,8 @@
         disabled={!editorEditable}
         onpointerdown={(event) => runToolbarPointerCommand(event, () => applyHeading(1))}
         onmousedown={(event) => runToolbarMouseCommand(event, () => applyHeading(1))}
-        title={shortcutTitle(tr('heading1'), 'heading1')}
+        aria-label={tr('headingLevel', { level: 1 })}
+        title={shortcutTitle(tr('headingLevel', { level: 1 }), 'heading1')}
         type="button"
         onclick={(event) => runToolbarKeyboardCommand(event, () => applyHeading(1))}
       >
@@ -4276,7 +4514,8 @@
         disabled={!editorEditable}
         onpointerdown={(event) => runToolbarPointerCommand(event, () => applyHeading(2))}
         onmousedown={(event) => runToolbarMouseCommand(event, () => applyHeading(2))}
-        title={shortcutTitle(tr('heading2'), 'heading2')}
+        aria-label={tr('headingLevel', { level: 2 })}
+        title={shortcutTitle(tr('headingLevel', { level: 2 }), 'heading2')}
         type="button"
         onclick={(event) => runToolbarKeyboardCommand(event, () => applyHeading(2))}
       >
@@ -4286,7 +4525,8 @@
         disabled={!editorEditable}
         onpointerdown={(event) => runToolbarPointerCommand(event, () => applyHeading(3))}
         onmousedown={(event) => runToolbarMouseCommand(event, () => applyHeading(3))}
-        title={shortcutTitle(tr('heading3'), 'heading3')}
+        aria-label={tr('headingLevel', { level: 3 })}
+        title={shortcutTitle(tr('headingLevel', { level: 3 }), 'heading3')}
         type="button"
         onclick={(event) => runToolbarKeyboardCommand(event, () => applyHeading(3))}
       >
@@ -4295,7 +4535,7 @@
     </div>
 
     <div class:hidden-ribbon={activeRibbonTab !== 'home' && activeRibbonTab !== 'layout'} class="tool-group paragraph-tools" role="group" aria-label={tr('paragraphControls')}>
-      <button
+      <button aria-label={tr('alignLeft')}
         aria-pressed={activeFormatting.paragraphFormat.align === 'left'}
         class:active-format={activeFormatting.paragraphFormat.align === 'left'}
         disabled={!editorEditable}
@@ -4304,9 +4544,9 @@
         onpointerdown={(event) => runToolbarPointerCommand(event, () => applyParagraphFormat({ align: 'left' }, tr('alignLeft')))}
         onclick={(event) => runToolbarKeyboardCommand(event, () => applyParagraphFormat({ align: 'left' }, tr('alignLeft')))}
       >
-        L
+        <ToolbarIcon name="left" />
       </button>
-      <button
+      <button aria-label={tr('alignCenter')}
         aria-pressed={activeFormatting.paragraphFormat.align === 'center'}
         class:active-format={activeFormatting.paragraphFormat.align === 'center'}
         disabled={!editorEditable}
@@ -4315,9 +4555,9 @@
         onpointerdown={(event) => runToolbarPointerCommand(event, () => applyParagraphFormat({ align: 'center' }, tr('alignCenter')))}
         onclick={(event) => runToolbarKeyboardCommand(event, () => applyParagraphFormat({ align: 'center' }, tr('alignCenter')))}
       >
-        C
+        <ToolbarIcon name="center" />
       </button>
-      <button
+      <button aria-label={tr('alignRight')}
         aria-pressed={activeFormatting.paragraphFormat.align === 'right'}
         class:active-format={activeFormatting.paragraphFormat.align === 'right'}
         disabled={!editorEditable}
@@ -4326,9 +4566,9 @@
         onpointerdown={(event) => runToolbarPointerCommand(event, () => applyParagraphFormat({ align: 'right' }, tr('alignRight')))}
         onclick={(event) => runToolbarKeyboardCommand(event, () => applyParagraphFormat({ align: 'right' }, tr('alignRight')))}
       >
-        R
+        <ToolbarIcon name="right" />
       </button>
-      <button
+      <button aria-label={tr('alignJustify')}
         aria-pressed={activeFormatting.paragraphFormat.align === 'justify'}
         class:active-format={activeFormatting.paragraphFormat.align === 'justify'}
         disabled={!editorEditable}
@@ -4337,8 +4577,9 @@
         onpointerdown={(event) => runToolbarPointerCommand(event, () => applyParagraphFormat({ align: 'justify' }, tr('alignJustify')))}
         onclick={(event) => runToolbarKeyboardCommand(event, () => applyParagraphFormat({ align: 'justify' }, tr('alignJustify')))}
       >
-        J
+        <ToolbarIcon name="justify" />
       </button>
+      {#if activeRibbonTab === 'layout'}
       <select
         aria-label={tr('lineSpacing')}
         disabled={!editorEditable}
@@ -4387,10 +4628,11 @@
           onchange={(event) => setSpacingField('firstLineIndent', event.currentTarget.valueAsNumber)}
         />
       </label>
+      {/if}
     </div>
 
     <div class:hidden-ribbon={activeRibbonTab !== 'home' && activeRibbonTab !== 'layout'} class="tool-group list-tools" role="group" aria-label={tr('lists')}>
-      <button
+      <button aria-label={tr('bulletList')}
         aria-pressed={activeFormatting.list?.type === 'bullet_list'}
         class:active-format={activeFormatting.list?.type === 'bullet_list'}
         disabled={!editorEditable}
@@ -4399,9 +4641,9 @@
         onpointerdown={(event) => runToolbarPointerCommand(event, () => applyList('bullet_list'))}
         onclick={(event) => runToolbarKeyboardCommand(event, () => applyList('bullet_list'))}
       >
-        UL
+        <ToolbarIcon name="bullets" />
       </button>
-      <button
+      <button aria-label={tr('numberedList')}
         aria-pressed={activeFormatting.list?.type === 'ordered_list'}
         class:active-format={activeFormatting.list?.type === 'ordered_list'}
         disabled={!editorEditable}
@@ -4410,31 +4652,31 @@
         onpointerdown={(event) => runToolbarPointerCommand(event, () => applyList('ordered_list'))}
         onclick={(event) => runToolbarKeyboardCommand(event, () => applyList('ordered_list'))}
       >
-        1.
+        <ToolbarIcon name="numbers" />
       </button>
-      <button
+      <button aria-label={tr('decreaseIndent')}
         disabled={!editorEditable}
         title={shortcutTitle(tr('decreaseIndent'), 'decreaseIndent')}
         type="button"
         onpointerdown={(event) => runToolbarPointerCommand(event, () => adjustListLevel(-1))}
         onclick={(event) => runToolbarKeyboardCommand(event, () => adjustListLevel(-1))}
       >
-        &lt;
+        <ToolbarIcon name="outdent" />
       </button>
-      <button
+      <button aria-label={tr('increaseIndent')}
         disabled={!editorEditable}
         title={shortcutTitle(tr('increaseIndent'), 'increaseIndent')}
         type="button"
         onpointerdown={(event) => runToolbarPointerCommand(event, () => adjustListLevel(1))}
         onclick={(event) => runToolbarKeyboardCommand(event, () => adjustListLevel(1))}
       >
-        &gt;
+        <ToolbarIcon name="indent" />
       </button>
     </div>
 
     <div class:hidden-ribbon={activeRibbonTab !== 'insert'} class="tool-group table-tools" role="group" aria-label={tr('tables')}>
       <label class="table-size-field" title={tr('tableRows')}>
-        {tr('rowsShort')}
+        {tr('rowsLabel')}
         <select
           aria-label={tr('tableRows')}
           disabled={!editorEditable}
@@ -4447,7 +4689,7 @@
         </select>
       </label>
       <label class="table-size-field" title={tr('tableColumns')}>
-        {tr('columnsShort')}
+        {tr('columnsLabel')}
         <select
           aria-label={tr('tableColumns')}
           disabled={!editorEditable}
@@ -4467,7 +4709,7 @@
         onpointerdown={(event) => runToolbarPointerCommand(event, insertTable)}
         onclick={(event) => runToolbarKeyboardCommand(event, insertTable)}
       >
-        {tr('insertTableShort')}
+        <ToolbarIcon name="table" />{tr('insertTable')}
       </button>
       <button
         class="table-insert-button"
@@ -4479,6 +4721,7 @@
       >
         {tr('objects')}
       </button>
+      {#if activeFormatting.table}
       <button
         disabled={!editorEditable || !activeFormatting.table?.canAddRow}
         title={tr('addRowAbove')}
@@ -4486,7 +4729,7 @@
         onpointerdown={(event) => runToolbarPointerCommand(event, () => editTable('add_row_above'))}
         onclick={(event) => runToolbarKeyboardCommand(event, () => editTable('add_row_above'))}
       >
-        +R^
+        {tr('addRowAbove')}
       </button>
       <button
         disabled={!editorEditable || !activeFormatting.table?.canAddRow}
@@ -4495,7 +4738,7 @@
         onpointerdown={(event) => runToolbarPointerCommand(event, () => editTable('add_row_below'))}
         onclick={(event) => runToolbarKeyboardCommand(event, () => editTable('add_row_below'))}
       >
-        +Rv
+        {tr('addRowBelow')}
       </button>
       <button
         disabled={!editorEditable || !activeFormatting.table?.canDeleteRow}
@@ -4504,7 +4747,7 @@
         onpointerdown={(event) => runToolbarPointerCommand(event, () => editTable('delete_row'))}
         onclick={(event) => runToolbarKeyboardCommand(event, () => editTable('delete_row'))}
       >
-        -R
+        {tr('deleteRow')}
       </button>
       <button
         disabled={!editorEditable || !activeFormatting.table?.canAddColumn}
@@ -4513,7 +4756,7 @@
         onpointerdown={(event) => runToolbarPointerCommand(event, () => editTable('add_column_left'))}
         onclick={(event) => runToolbarKeyboardCommand(event, () => editTable('add_column_left'))}
       >
-        +C&lt;
+        {tr('addColumnLeft')}
       </button>
       <button
         disabled={!editorEditable || !activeFormatting.table?.canAddColumn}
@@ -4522,7 +4765,7 @@
         onpointerdown={(event) => runToolbarPointerCommand(event, () => editTable('add_column_right'))}
         onclick={(event) => runToolbarKeyboardCommand(event, () => editTable('add_column_right'))}
       >
-        +C&gt;
+        {tr('addColumnRight')}
       </button>
       <button
         disabled={!editorEditable || !activeFormatting.table?.canDeleteColumn}
@@ -4531,7 +4774,7 @@
         onpointerdown={(event) => runToolbarPointerCommand(event, () => editTable('delete_column'))}
         onclick={(event) => runToolbarKeyboardCommand(event, () => editTable('delete_column'))}
       >
-        -C
+        {tr('deleteColumn')}
       </button>
       <button
         disabled={!editorEditable || !activeFormatting.table?.canDeleteTable}
@@ -4540,9 +4783,8 @@
         onpointerdown={(event) => runToolbarPointerCommand(event, () => editTable('delete_table'))}
         onclick={(event) => runToolbarKeyboardCommand(event, () => editTable('delete_table'))}
       >
-        Del
+        {tr('deleteTable')}
       </button>
-      {#if activeFormatting.table}
         <label class="compact-number table-column-width" title={tr('tableColumnWidth')}>
           {tr('tableColumnWidth')}
           <input
@@ -4669,79 +4911,6 @@
       </div>
     {/if}
 
-    <div class:hidden-ribbon={activeRibbonTab !== 'insert'} class="tool-group template-tools" role="group" aria-label={tr('templates')}>
-      <select aria-label={tr('templates')} bind:value={selectedTemplateId}>
-        {#each templates as template}
-          <option value={template.id}>{template.name}</option>
-        {/each}
-      </select>
-      <button type="button" onclick={() => newDocumentFromTemplate()}>{tr('useTemplate')}</button>
-      <input
-        aria-label={tr('templateName')}
-        bind:value={userTemplateName}
-        maxlength="64"
-        placeholder={tr('templateName')}
-        type="text"
-      />
-      <button disabled={!canSaveUserTemplate} type="button" onclick={saveCurrentDocumentAsTemplate}>{tr('saveTemplate')}</button>
-      <button disabled={!selectedTemplate?.deletable} type="button" onclick={deleteSelectedUserTemplate}>{tr('deleteTemplate')}</button>
-      {#if selectedTemplate}
-        <span class="template-detail">{selectedTemplate.source} - {selectedTemplate.description}</span>
-      {/if}
-    </div>
-
-    <div class:hidden-ribbon={activeRibbonTab !== 'home'} class="tool-group search-tools" role="search" aria-label={tr('findAndReplace')}>
-      <button
-        aria-controls="find-panel"
-        aria-expanded={findPanelOpen}
-        aria-label={tr('findAndReplace')}
-        class="search-toggle"
-        title={`${tr('findAndReplace')} (${shortcut('find')}, ${shortcut('replace')})`}
-        type="button"
-        onclick={toggleFindPanel}
-      >
-        <span aria-hidden="true" class="search-icon"></span>
-      </button>
-      <button
-        aria-expanded={navigationPanelOpen}
-        aria-label={tr('documentNavigation')}
-        class="navigation-toggle"
-        title={tr('documentNavigation')}
-        type="button"
-        onclick={toggleNavigationPanel}
-      >
-        <span aria-hidden="true" class="navigation-icon"></span>
-      </button>
-      {#if findPanelOpen}
-        <div class="find-popover" id="find-panel">
-          <input
-            aria-label={tr('find')}
-            bind:this={findInput}
-            bind:value={findQuery}
-            onkeydown={handleFindInputKeydown}
-            oninput={refreshFindState}
-            placeholder={tr('find')}
-            type="search"
-          />
-          <label class="check-row compact">
-            <input bind:checked={findCaseSensitive} onchange={refreshFindState} type="checkbox" />
-            {tr('case')}
-          </label>
-          <button disabled={findRanges.length === 0} type="button" onclick={findPrevious}>{tr('previous')}</button>
-          <button disabled={findRanges.length === 0} type="button" onclick={findNext}>{tr('next')}</button>
-          <span class="match-count">{activeFindLabel}</span>
-          <input
-            aria-label={tr('replace')}
-            bind:this={replaceInput}
-            bind:value={replaceText}
-            placeholder={tr('replace')}
-            type="text"
-          />
-          <button disabled={!editorEditable || findRanges.length === 0} type="button" onclick={replaceCurrentMatch}>{tr('replace')}</button>
-          <button disabled={!editorEditable || findRanges.length === 0} type="button" onclick={replaceAllMatches}>{tr('all')}</button>
-        </div>
-      {/if}
-    </div>
     </div>
   </section>
 
@@ -4750,7 +4919,10 @@
     aria-label={tr('documentWorkspace')}
   >
     {#if showWorkspaceSidebar}
-      <aside class="sidebar" aria-label={tr('documentStatistics')}>
+      <aside class="sidebar" aria-label={tr('writingTools')}>
+        <button type="button" class="icon-action close-sidebar" aria-label={tr('close')} onclick={closeSidebar}>
+          <ToolbarIcon name="close" />
+        </button>
         {#if navigationPanelOpen}
           <section class="navigation-panel" aria-label={tr('documentNavigation')}>
             <div class="sidebar-section-heading">
@@ -4784,12 +4956,12 @@
                   bind:this={findInput}
                   bind:value={findQuery}
                   onkeydown={handleFindInputKeydown}
-                  oninput={refreshFindState}
+                  oninput={() => queueMicrotask(refreshFindState)}
                   placeholder={tr('find')}
                   type="search"
                 />
                 <label class="check-row compact">
-                  <input bind:checked={findCaseSensitive} onchange={refreshFindState} type="checkbox" />
+                  <input bind:checked={findCaseSensitive} onchange={() => queueMicrotask(refreshFindState)} type="checkbox" />
                   {tr('case')}
                 </label>
                 <button disabled={findRanges.length === 0} type="button" onclick={findPrevious}>{tr('previous')}</button>
@@ -5364,7 +5536,7 @@
               >
                 <span>{tr('notes')}</span>
                 <strong>{noteSummaries.length}</strong>
-                <small>{tr('footnotes')}</small>
+                <small>{tr('footnotes')} · {tr('endnotes')}</small>
               </button>
             </div>
           </section>
@@ -5540,8 +5712,10 @@
                 {#each noteSummaries as note}
                   <li>
                     <span class="note-heading">
-                      <span class="note-kind">{noteKindLabel(note)}</span>
-                      <span class="note-label">[{note.label}]</span>
+                      <span class="note-kind">{noteKindLabel(note)} <bdi class="note-label">[{note.label}]</bdi></span>
+                      <button type="button" class="note-edit" disabled={!editorEditable}
+                        aria-label={tr('editNote', { label: note.label })}
+                        onclick={() => void editNote(note)}>{tr('edit')}</button>
                     </span>
                     <span class="note-body">{note.body}</span>
                   </li>
@@ -5634,33 +5808,7 @@
           </section>
         {/if}
 
-        {#if !settings.low_resource && fileState.recent_documents.length > 0}
-          <h2>{tr('recent')}</h2>
-          <ul class="action-list">
-            {#each fileState.recent_documents as recent}
-              <li>
-                <button type="button" onclick={() => openRecentDocument(recent.token)}>
-                  {recent.label}{recent.is_current ? ' *' : ''}
-                </button>
-              </li>
-            {/each}
-          </ul>
-        {/if}
-
-        {#if fileState.recovery_documents.length > 0}
-          <h2>{tr('recovery')}</h2>
-          <ul class="action-list">
-            {#each fileState.recovery_documents as recovery}
-              <li>
-                <span>{recovery.label}</span>
-                <button type="button" onclick={() => recoverDocument(recovery.token)}>{tr('recover')}</button>
-                <button type="button" onclick={() => discardRecovery(recovery.token)}>{tr('discard')}</button>
-              </li>
-            {/each}
-          </ul>
-        {/if}
-
-        {#if projectionWarnings.length > 0}
+        {#if warningsOpen && projectionWarnings.length > 0}
           <h2>{tr('projection')}</h2>
           <ul>
             {#each projectionWarnings as warning}
@@ -5682,22 +5830,23 @@
       <div class="start-surface">
         <section class="start-primary" aria-label={tr('documentActions')}>
           <div class="start-heading">
-            <span>900Word</span>
-            <h2>{tr('startCenter')}</h2>
+            <h2>{tr('newFile')}</h2>
           </div>
           <div class="start-action-grid">
             <button class="start-action primary-start-action" type="button" onclick={() => newDocument()}>
-              <span class="start-action-icon glyph-new" aria-hidden="true"></span>
+              <ToolbarIcon name="new" />
               <span>{tr('blankDocument')}</span>
             </button>
             <button class="start-action" type="button" onclick={openDocumentWithDialog}>
-              <span class="start-action-icon glyph-open" aria-hidden="true"></span>
+              <ToolbarIcon name="open" />
               <span>{tr('open')}</span>
             </button>
-            <button class="start-action" type="button" onclick={() => selectView('editor')}>
-              <span class="start-action-icon glyph-editor" aria-hidden="true"></span>
-              <span>{tr('editor')}</span>
-            </button>
+            {#if fileState.has_current_path || fileState.dirty || editorHasStarted}
+              <button class="start-action" type="button" onclick={() => { selectView('editor'); void tick().then(() => view?.focus()); }}>
+                <ToolbarIcon name="write" />
+                <span>{tr('resumeDocument')}</span>
+              </button>
+            {/if}
           </div>
           <div class="start-document-setup" role="group" aria-label={tr('pageSetup')}>
             <div class="start-section-heading start-setup-heading">
@@ -5775,6 +5924,29 @@
             <h3>{tr('templateGallery')}</h3>
             <span>{templates.length}</span>
           </div>
+          <details class="template-library">
+            <summary>{tr('manageTemplates')}</summary>
+            <div class="tool-group template-tools" role="group" aria-label={tr('templates')}>
+              <select aria-label={tr('templates')} bind:value={selectedTemplateId}>
+                {#each templates as template}
+                  <option value={template.id}>{template.name}</option>
+                {/each}
+              </select>
+              <button type="button" onclick={() => newDocumentFromTemplate()}>{tr('useTemplate')}</button>
+              <input
+                aria-label={tr('templateName')}
+                bind:value={userTemplateName}
+                maxlength="64"
+                placeholder={tr('templateName')}
+                type="text"
+              />
+              <button disabled={!canSaveUserTemplate} type="button" onclick={saveCurrentDocumentAsTemplate}>{tr('saveTemplate')}</button>
+              <button disabled={!selectedTemplate?.deletable} type="button" onclick={deleteSelectedUserTemplate}>{tr('deleteTemplate')}</button>
+              {#if selectedTemplate}
+                <span class="template-detail">{selectedTemplate.source} - {selectedTemplate.description}</span>
+              {/if}
+            </div>
+          </details>
           <div class="template-gallery" role="list">
             {#each templateCards as card (card.template.id)}
               <article
@@ -5841,7 +6013,7 @@
       tabindex={activeView === 'editor' ? 0 : -1}
     >
       <div
-        bind:clientWidth={editorViewportWidth}
+        use:observeViewportWidth
         class:rulers-enabled={showRulers}
         class="editor-viewport"
         style={editorSurfaceStyle}
@@ -5855,6 +6027,7 @@
             bind:this={editorHost}
             class:empty-document={editorEditable && !editorHasStarted && editorIsEmpty}
             class="editor-host"
+            style:--page-break-label={JSON.stringify(tr('pageBreak'))}
             data-placeholder={tr('startWriting')}
           ></div>
         </div>
@@ -6695,12 +6868,7 @@
     </div>
   </section>
 
-  <footer class="bottom-toolbar" aria-label={tr('documentStatistics')}>
-    <div class="bottom-group">
-      <span class="bottom-label">{tr('file')}</span>
-      <span>{tr('saved')}: <strong>{fileState.has_current_path ? tr('yes') : tr('no')}</strong></span>
-      <span>{tr('dirty')}: <strong>{fileState.dirty ? tr('yes') : tr('no')}</strong></span>
-    </div>
+  <footer class:hidden-view={activeView !== 'editor'} class="bottom-toolbar" aria-label={tr('documentStatistics')}>
     <div class="bottom-group">
       <button
         aria-expanded={statsPanelOpen}
@@ -6719,8 +6887,16 @@
         {tr('documentInspector')}
       </button>
       <span>{tr('words')}: <strong>{expandedStats.wordCount}</strong></span>
-      <span>{tr('selectionWords')}: <strong>{expandedStats.selectionWordCount}</strong></span>
-      <span>{tr('estimatedPages')}: <strong>{expandedStats.estimatedPageCount}</strong></span>
+      {#if expandedStats.selectionWordCount}
+        <span>{tr('selectionWords')}: <strong>{expandedStats.selectionWordCount}</strong></span>
+      {/if}
+      {#if projectionWarnings.length}
+        <button class="bottom-action warning-toggle" aria-expanded={warningsOpen} type="button"
+          onclick={() => (warningsOpen = !warningsOpen)}>{tr('warningDetails')} ({projectionWarnings.length})</button>
+      {/if}
+      {#if expandedStats.estimatedPageCount > 0}
+        <span class="page-estimate">{tr('estimatedPages')}: <strong>{expandedStats.estimatedPageCount}</strong></span>
+      {/if}
       {#if inspectorPanelOpen}
         <div class="status-panel inspector-panel" role="dialog" aria-label={tr('documentInspector')}>
           <div class="status-panel-heading">
@@ -6790,7 +6966,7 @@
       {/if}
     </div>
     <div class="bottom-group">
-      <span class="bottom-label">{tr('spelling')}</span>
+
       <button
         aria-expanded={spellingPanelOpen}
         class="bottom-action"
@@ -6800,23 +6976,24 @@
         {tr('languageTools')}
       </button>
       <button class="bottom-action" type="button" onclick={runSpellingPanelCheck}>{tr('checkSpelling')}</button>
+      {#if spellIssueRanges.length > 0}
       <button
         class="bottom-action"
-        disabled={spellIssueRanges.length === 0}
         type="button"
         onclick={clearSpellingPanel}
       >
         {tr('clearSpelling')}
       </button>
-      {#if spellIssues.length === 0}
-        <span>{tr('noIssues')}</span>
-      {:else}
+
         <span>{tr('spellIssueCount', { count: spellIssues.length })}</span>
       {/if}
     </div>
   </footer>
 
 </main>
+
+<NoteDialog bind:this={noteDialog} locale={settings.ui_locale} limit={maxNoteBodyChars}
+  large={settings.large_toolbar} contrast={settings.high_contrast} />
 
 <div bind:this={printHost} aria-hidden="true"></div>
 

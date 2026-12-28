@@ -16,6 +16,7 @@ export type GlobalShortcutCommand =
   | 'heading1'
   | 'heading2'
   | 'heading3'
+  | 'pageBreak'
   | 'insertLink'
   | 'bulletList'
   | 'numberedList'
@@ -64,6 +65,7 @@ const commandLabelDescriptors: Record<Exclude<GlobalShortcutCommand, 'redo' | 'r
   heading1: { primary: true, alt: true, key: '1' },
   heading2: { primary: true, alt: true, key: '2' },
   heading3: { primary: true, alt: true, key: '3' },
+  pageBreak: { primary: true, key: 'Enter' },
   insertLink: { primary: true, key: 'K' },
   bulletList: { primary: true, shift: true, key: '8' },
   numberedList: { primary: true, shift: true, key: '7' },
@@ -205,6 +207,7 @@ function identifyShortcutCommand(event: KeyboardShortcutEventLike): GlobalShortc
   if (primary && !alt && shift && event.code === 'Digit8') return 'bulletList';
   if (primary && !alt && !shift && (key === '[' || event.code === 'BracketLeft')) return 'decreaseIndent';
   if (primary && !alt && !shift && (key === ']' || event.code === 'BracketRight')) return 'increaseIndent';
+  if (primary && !alt && !shift && key === 'Enter') return 'pageBreak';
   if (primary && !alt && !shift && key === 'k') return 'insertLink';
   if (primary && alt && !shift && (key === 'm' || event.code === 'KeyM')) return 'insertComment';
   if (primary && !alt && shift && key === 'e') return 'exportPdf';

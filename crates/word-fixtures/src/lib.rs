@@ -228,6 +228,79 @@ pub fn compatibility_sample() -> Document {
     document
 }
 
+pub fn writer_fidelity_sample() -> Document {
+    let mut document = Document::new_untitled();
+    document.id = fixture_id(40);
+    document.meta.title = "Harbor and Highlands Survey Notes".to_string();
+    document.meta.created_at = fixture_timestamp();
+    document.meta.modified_at = fixture_timestamp();
+    let [harbor, highland] = visual::survey_illustrations(&mut document);
+    let footnote = survey_note(
+        &mut document,
+        "note-harbor-gauge",
+        NoteKind::Footnote,
+        "Gauge height is measured against the station benchmark.",
+    );
+    let endnote = survey_note(
+        &mut document,
+        "note-valley-routing",
+        NoteKind::Endnote,
+        "The marked route follows the public survey trail along the valley.",
+    );
+
+    let section = &mut document.sections[0];
+    section.id = fixture_id(41);
+    section.blocks = vec![
+        heading_block_with_bookmark(1, &document.meta.title, "survey-notes"),
+        paragraph_block_with_inlines(vec![
+            Inline::text("The crew checked the harbor tide gauge"),
+            footnote,
+            Inline::text(" before the dawn survey."),
+        ]),
+        Block::Image(harbor),
+        paragraph_block_with_inlines(vec![Inline::text(
+            "The morning readings established the baseline for the afternoon route.",
+        )]),
+        Block::Table(Table {
+            column_widths: vec![250, 250, 500],
+            rows: [
+                ["Station", "Depth", "Observation"],
+                ["Harbor", "3.2 m", "Channel clear"],
+                ["Valley", "0.4 m", "Water below the trail"],
+            ]
+            .into_iter()
+            .map(|row| table_row(row.map(|text| table_cell(text, None, None)).into()))
+            .collect(),
+        }),
+        paragraph_block_with_inlines(vec![Inline::text(
+            "The crew followed the valley stream back toward the estuary.",
+        )]),
+        Block::Image(highland),
+        paragraph_block_with_inlines(vec![
+            Inline::text("The route record"),
+            endnote,
+            Inline::text(" closes the field survey."),
+        ]),
+    ];
+    document
+}
+
+fn survey_note(document: &mut Document, id: &str, kind: NoteKind, body: &str) -> Inline {
+    document.notes.insert(
+        id.to_string(),
+        Note {
+            id: id.to_string(),
+            kind,
+            body: body.to_string(),
+        },
+    );
+    Inline::note_reference(InlineNoteReference {
+        id: id.to_string(),
+        kind,
+        label: "1".to_string(),
+    })
+}
+
 pub fn multipage_sample() -> Document {
     let mut document = Document::new_untitled();
     let timestamp = "2026-02-06T09:30:00Z"

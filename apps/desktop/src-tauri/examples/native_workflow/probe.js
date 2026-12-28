@@ -6,8 +6,15 @@
   const editor = () => $('.ProseMirror');
   const idle = () => $('main:not([inert])') && !$('dialog[open]');
   const state = () => invoke('get_document_file_state');
+  const documentState = () => invoke('get_document_state');
   const text = 'Sample 李明';
+  const everydayText = 'Checklist: draft draft';
+  const replacedText = 'Checklist: ready ready';
+  const everydayNote = 'Check the generated inventory before sending.';
+  const everydayItems = ['Pack the folder', 'Confirm the count'];
+  const everydayCells = ['Item', 'Count', 'Folders', '2'];
   const times = {};
+  const minimumLayout = window.probeMinimumLayout ? {} : undefined;
   async function until(description, check, timeoutMs = 4500) {
     const start = performance.now();
     while (!await check()) {
@@ -15,10 +22,27 @@
       await new Promise(resolve => setTimeout(resolve, 16));
     }
   }
-  function shortcut(key, shiftKey = false) {
+  function shortcut(key, shiftKey = false, code) {
     window.dispatchEvent(new KeyboardEvent('keydown', {
-      key, shiftKey, ctrlKey: true, bubbles: true, cancelable: true
+      key, code, shiftKey, ctrlKey: true, bubbles: true, cancelable: true
     }));
+  }
+  function pressKey(key) {
+    document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {
+      key, code: key, bubbles: true, cancelable: true
+    }));
+  }
+  async function checkMinimumWorkspace(view) {
+    if (!minimumLayout) return;
+    const pane = view === 'start' ? '#start-view' : '#editor-view';
+    await until(`${view} has less than 200px of usable workspace at the minimum window size`, () => {
+      const bounds = $(pane)?.getBoundingClientRect();
+      const { innerWidth: width, innerHeight: height } = window;
+      const workspaceHeight = bounds?.width > 0
+        ? Math.floor(Math.max(0, Math.min(height, bounds.bottom) - Math.max(0, bounds.top))) : 0;
+      minimumLayout[view] = { width, height, workspaceHeight };
+      return workspaceHeight >= 200;
+    });
   }
   async function waitForDraftDecision() {
     await until('missing draft decision', () => $('.draft-dialog[open]'));
@@ -171,10 +195,213 @@
     }
     await emit('probe-result', { ok: true, selectedNativePickers: ['save', 'open'], draftDecision: 'discard', savedBlocksRestored: true });
   }
+  function caretAtEnd(node) {
+    editor().focus();
+    const selection = document.getSelection();
+    selection.selectAllChildren(node);
+    selection.collapseToEnd();
+    document.dispatchEvent(new Event('selectionchange'));
+  }
+  function enterText(node, value) {
+    caretAtEnd(node);
+    document.execCommand('insertText', false, value);
+  }
+  function inputValue(node, value) {
+    node.value = value;
+    node.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  function paragraphText(block) {
+    return block?.type === 'Paragraph'
+      ? block.value.inlines.filter(inline => !inline.note_reference).map(inline => inline.text).join('')
+      : undefined;
+  }
+  async function currentParagraphIs(value) {
+    return editor()?.firstElementChild?.textContent === value &&
+      paragraphText((await documentState()).sections[0].blocks[0]) === value;
+  }
+  async function testFindAndReplace() {
+    $('#ribbon-insert-tab').click();
+    await until('Insert ribbon did not become active', () => $('#ribbon-insert-tab[aria-selected="true"]'));
+    shortcut('f');
+    await until('Find did not open and focus from the Insert ribbon', () => {
+      const input = $('#find-panel input[type="search"]');
+      return input?.offsetWidth && document.activeElement === input && $('#ribbon-insert-tab[aria-selected="true"]');
+    });
+    inputValue($('#find-panel input[type="search"]'), 'draft');
+    inputValue($('#find-panel input[type="text"]'), 'ready');
+    const replaceAll = () => Array.from($('#find-panel')?.querySelectorAll('button') ?? [])
+      .find(button => button.textContent.trim() === 'All');
+    await until('Replace All missing or disabled', () => replaceAll() && !replaceAll().disabled);
+    replaceAll().click();
+    await until('Replace All did not change both matches', () => currentParagraphIs(replacedText));
+    $('#find-panel input[type="search"]').focus();
+    pressKey('Escape');
+    await until('Escape did not close Find and return focus', () => !$('#find-panel') && document.activeElement === editor());
+    shortcut('z');
+    await until('Undo did not restore both matches', () => currentParagraphIs(everydayText));
+    shortcut('z', true);
+    await until('Redo did not reapply both replacements', () => currentParagraphIs(replacedText));
+  }
+  async function testFootnote() {
+    const noteDialog = () => $('.note-dialog[open]');
+    const footnote = () => editor()?.querySelector('sup[data-note-kind="footnote"]');
+    const open = async () => {
+      caretAtEnd(editor().firstElementChild);
+      $('[data-insert="footnote"]').click();
+      await until('Footnote dialog did not focus the note body', () => noteDialog() && document.activeElement === $('#note-body'));
+    };
+    await open();
+    inputValue($('#note-body'), 'Canceled note');
+    noteDialog().querySelector('button[value="cancel"]').click();
+    await until('Footnote cancellation did not restore the editor', () => idle() && document.activeElement === editor());
+    if (!await currentParagraphIs(replacedText) || footnote() || Object.keys((await documentState()).notes ?? {}).length) {
+      throw new Error('Cancel added a note or changed the generated paragraph');
+    }
+    await open();
+    inputValue($('#note-body'), everydayNote);
+    const insert = () => noteDialog()?.querySelector('button[value="insert"]');
+    await until('Footnote insert did not enable with a note body', () => insert() && !insert().disabled);
+    insert().click();
+    await until('Footnote insertion did not reach the editor and Rust', async () => {
+      const id = footnote()?.dataset.noteReferenceId;
+      return idle() && footnote()?.textContent === '1' && (await documentState()).notes?.[id]?.body === everydayNote;
+    });
+    const noteId = footnote().dataset.noteReferenceId;
+    $('#ribbon-review-tab').click();
+    const notesButton = () => $('.comment-tools button[title="Notes"]');
+    await until('Review Notes control missing', () => notesButton()?.offsetWidth && !notesButton().disabled);
+    if (!$('.notes-panel')) notesButton().click();
+    const edit = () => $('.notes-panel .note-edit');
+    await until('Footnote edit control missing', () => edit()?.offsetWidth && !edit().disabled);
+    edit().click();
+    await until('Footnote edit did not focus the original text', () => noteDialog() &&
+      document.activeElement === $('#note-body') && $('#note-body').value === everydayNote);
+    const changedNote = 'Check both generated inventories before sending.';
+    inputValue($('#note-body'), changedNote);
+    await until('Footnote edit could not apply the new text', () => insert() && !insert().disabled);
+    insert().click();
+    const noteMatches = async (value) => idle() && footnote()?.dataset.noteReferenceId === noteId &&
+      $('.notes-panel .note-body')?.textContent === value && (await documentState()).notes?.[noteId]?.body === value;
+    await until('Footnote edit did not change the visible note and Rust', () => noteMatches(changedNote));
+    shortcut('z');
+    await until('Undo did not restore the original note', () => noteMatches(everydayNote));
+    $('#ribbon-insert-tab').click();
+    await until('Insert ribbon did not return after editing a note', () => $('#ribbon-insert-tab[aria-selected="true"]'));
+  }
+  async function testParagraphSplitAndJoin() {
+    const splitAt = 'Checklist:'.length;
+    const selection = document.getSelection();
+    selection.collapse(editor().firstElementChild.firstChild, splitAt);
+    document.dispatchEvent(new Event('selectionchange'));
+    pressKey('Enter');
+    await until('Enter did not split the paragraph in the editor and Rust', async () => {
+      const expected = [replacedText.slice(0, splitAt), replacedText.slice(splitAt)];
+      const paragraphs = editor().children;
+      if (paragraphs.length !== 2 || !expected.every((text, i) => paragraphs[i].textContent === text)) return false;
+      const blocks = (await documentState()).sections[0].blocks;
+      return blocks.length === 2 && expected.every((text, i) => paragraphText(blocks[i]) === text);
+    });
+    selection.collapse(editor().lastElementChild.firstChild, 0);
+    document.dispatchEvent(new Event('selectionchange'));
+    pressKey('Backspace');
+    await until('Backspace did not rejoin the two paragraphs', async () => {
+      const blocks = (await documentState()).sections[0].blocks;
+      return editor().children.length === 1 && editor().textContent === replacedText &&
+        blocks.length === 1 && paragraphText(blocks[0]) === replacedText;
+    });
+  }
+  async function everydayDraftMatches() {
+    const draft = editor();
+    const marker = draft?.querySelector(':scope > p sup[data-note-kind="footnote"]');
+    const pageBreak = draft?.querySelector(':scope > [data-page-break]');
+    const list = draft?.querySelector(':scope > ol');
+    const table = draft?.querySelector('table');
+    if (!draft?.isContentEditable || !marker || marker.textContent !== '1' || !pageBreak ||
+        pageBreak.previousElementSibling !== draft.firstElementChild || pageBreak.nextElementSibling !== list ||
+        draft.firstElementChild.textContent !== `${replacedText}1` || list?.children.length !== 2 ||
+        !everydayItems.every((value, i) => list.children[i].textContent === value) ||
+        table?.rows.length !== 2 || !Array.from(table.rows).every(row => row.cells.length === 2) ||
+        !everydayCells.every((value, i) => table.rows[Math.floor(i / 2)].cells[i % 2].textContent === value)) {
+      return false;
+    }
+
+    const model = await documentState();
+    const [paragraph, hardBreak, numbered, grid] = model.sections[0].blocks;
+    const reference = paragraph?.value?.inlines?.find(inline => inline.note_reference)?.note_reference;
+    const note = model.notes?.[reference?.id];
+    return paragraphText(paragraph) === replacedText && hardBreak?.type === 'PageBreak' &&
+      reference?.id === marker.dataset.noteReferenceId &&
+      reference.kind === 'footnote' && reference.label === '1' && note?.kind === 'footnote' &&
+      note.body === everydayNote && Object.keys(model.notes).length === 1 &&
+      numbered?.type === 'List' && model.lists?.[numbered.value.definition_id]?.ordered && numbered.value.items.length === 2 &&
+      numbered.value.items.every((item, i) => item.level === 1 && item.blocks.length === 1 && paragraphText(item.blocks[0]) === everydayItems[i]) &&
+      grid?.type === 'Table' && grid.value.rows.length === 2 && grid.value.rows.every((row, i) => row.cells.length === 2 &&
+        row.cells.every((cell, j) => cell.blocks.length === 1 && paragraphText(cell.blocks[0]) === everydayCells[i * 2 + j]));
+  }
+  async function testEverydayEditing() {
+    const blank = async () => {
+      const file = await state();
+      return idle() && editor()?.isContentEditable && document.activeElement === editor() &&
+        !editor().textContent && !file.has_current_path && !file.dirty;
+    };
+    shortcut('n');
+    await until('everyday draft did not start blank', blank);
+    document.execCommand('insertText', false, everydayText);
+    await until('everyday text did not reach Rust', () => currentParagraphIs(everydayText));
+    await testFindAndReplace();
+    await testParagraphSplitAndJoin();
+    await testFootnote();
+
+    caretAtEnd(editor().firstElementChild);
+    $('[data-insert="page-break"]').click();
+    await until('page break and its following paragraph did not reach the editor and Rust', async () => {
+      const marker = editor()?.querySelector(':scope > [data-page-break]');
+      const blocks = (await documentState()).sections[0].blocks;
+      return marker?.nextElementSibling?.tagName === 'P' && !marker.nextElementSibling.textContent &&
+        blocks[1]?.type === 'PageBreak' && paragraphText(blocks[2]) === '';
+    });
+    enterText(editor().lastElementChild, everydayItems[0]);
+    await until('first item did not appear before applying the list', () => editor()?.lastElementChild.textContent === everydayItems[0]);
+    shortcut('7', true, 'Digit7');
+    await until('numbered list shortcut did not wrap the paragraph', () => editor()?.querySelector('ol > li')?.textContent === everydayItems[0]);
+    caretAtEnd(editor().querySelector('ol > li:first-child p'));
+    pressKey('Enter');
+    await until('Enter did not create a second numbered item', () => editor()?.querySelectorAll('ol > li').length === 2);
+    enterText(editor().querySelector('ol > li:nth-child(2) p'), everydayItems[1]);
+    await until('second numbered item did not appear', () => editor()?.querySelector('ol > li:nth-child(2)')?.textContent === everydayItems[1]);
+
+    const insertTable = () => $('.table-tools .table-insert-button[title="Insert table"]');
+    await until('Insert table toolbar control missing', () => insertTable()?.offsetWidth && !insertTable().disabled);
+    insertTable().click();
+    const cells = () => editor().querySelectorAll('table td');
+    await until('Insert table did not create four cells', () => cells().length === 4);
+    for (const [i, value] of everydayCells.entries()) {
+      enterText(cells()[i].querySelector('p'), value);
+      await until(`table cell ${i + 1} did not retain typed text`, () => cells()[i]?.textContent === value);
+    }
+    await until('page break, list, table, or footnote did not reach Rust', everydayDraftMatches);
+
+    shortcut('s', true);
+    await until('everyday Save As did not persist', async () => {
+      const file = await state();
+      return idle() && file.has_current_path && !file.dirty;
+    });
+    shortcut('n');
+    await until('everyday draft did not clear before re-open', blank);
+    shortcut('o');
+    await until('reopened everyday draft did not restore its model and editor', async () => {
+      const file = await state();
+      return idle() && file.has_current_path && !file.dirty && await everydayDraftMatches();
+    });
+  }
   try {
     await until('initial mount', () => idle() && $('.primary-start-action') && editor());
+    await checkMinimumWorkspace('start');
     $('.primary-start-action').click();
-    await until('blank editor', () => idle() && editor()?.isContentEditable && editor().offsetWidth);
+    await until('new blank editor did not receive focus', () => idle() && editor()?.isContentEditable &&
+      editor().offsetWidth && document.activeElement === editor());
+    if (minimumLayout && !$('#ribbon-home-tab[aria-selected="true"]')) throw new Error('blank Home ribbon inactive');
+    await checkMinimumWorkspace('blankHome');
     if (window.measureIdle) {
       await emit('probe-idle-start');
       await new Promise(resolve => setTimeout(resolve, 2000));
@@ -182,7 +409,6 @@
     }
     const bold = () => $('button[aria-label="Bold"]');
     if (!editor().ariaLabel || bold().disabled || $('.style-tools select').disabled) throw new Error('toolbar state');
-    editor().focus();
     let start = performance.now();
     document.execCommand('insertText', false, text);
     await until('typing', async () => (await state()).dirty);
@@ -243,7 +469,8 @@
     $('.sharing-dialog button').click();
     await until('export dialog stuck', idle);
     shortcut('o');
-    await until('read-only transition', () => idle() && !editor().isContentEditable && bold().disabled);
+    await until('read-only transition', async () => idle() && !editor().isContentEditable && bold().disabled &&
+      (await documentState()).sections[0].blocks[0].value.inlines.some(inline => inline.field === 'page_number'));
     shortcut('o');
     await until('writable transition', () => idle() && editor().isContentEditable && !bold().disabled);
     shortcut('o');
@@ -261,9 +488,11 @@
       shortcut('p');
       await until('native print request', () => idle() && $('.document-status')?.textContent === 'Print requested');
       await new Promise(resolve => setTimeout(resolve, 750));
+    } else {
+      await testEverydayEditing();
     }
-    await emit('probe-result', { ok: true, times, formattedFooterRestored: true, evenRegionsRestored: true, previewRequested: Boolean(window.probePrintPreview) });
+    await emit('probe-result', { ok: true, times, formattedFooterRestored: true, evenRegionsRestored: true, previewRequested: Boolean(window.probePrintPreview), everydayDraftRestored: !window.probePrintPreview, minimumLayout });
   } catch (error) {
-    await emit('probe-result', { ok: false, error: String(error), status: $('.document-status')?.textContent });
+    await emit('probe-result', { ok: false, error: String(error), status: $('.document-status')?.textContent, minimumLayout });
   }
 })();

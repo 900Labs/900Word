@@ -39,6 +39,18 @@ describe('keyboard shortcut labels', () => {
   });
 });
 
+it('reserves primary Enter for a page break outside forms and composition', () => {
+  expect(shortcutLabel('pageBreak', 'macos')).toBe('Cmd+Enter');
+  expect(shortcutLabel('pageBreak', 'linux')).toBe('Ctrl+Enter');
+  for (const modifier of [{ ctrlKey: true }, { metaKey: true }]) {
+    const event = { key: 'Enter', ...modifier };
+    expect(identifyGlobalShortcut(event)).toBe('pageBreak');
+    expect(identifyGlobalShortcut({ ...event, target: { tagName: 'textarea' } })).toBeNull();
+    expect(identifyGlobalShortcut({ ...event, isComposing: true })).toBeNull();
+    expect(identifyGlobalShortcut({ ...event, shiftKey: true })).toBeNull();
+  }
+});
+
 describe('dialog navigation', () => {
   it('recognizes forward Tab and WebKitGTK reverse Tab', () => {
     expect(isDialogTab({ key: 'Tab' })).toBe(true);

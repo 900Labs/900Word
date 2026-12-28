@@ -15,6 +15,7 @@ pub fn visual_sample() -> Document {
     document.meta.created_at = fixture_timestamp();
     document.meta.modified_at = fixture_timestamp();
 
+    let [harbor, highland] = survey_illustrations(&mut document);
     let section = &mut document.sections[0];
     section.id = fixture_id(21);
     section.page_regions.footer.blocks = vec![page_region_paragraph(vec![
@@ -32,7 +33,13 @@ pub fn visual_sample() -> Document {
                 list_item(1, "Record the highland view"),
             ],
         }),
+        Block::Image(harbor),
+        Block::Image(highland),
     ];
+    document
+}
+
+pub(super) fn survey_illustrations(document: &mut Document) -> [ImageBlock; 2] {
     let illustrations = [
         (
             "harbor-at-dawn.png",
@@ -55,29 +62,30 @@ pub fn visual_sample() -> Document {
             "A round moon over snowy mountain peaks and a winding river.",
         ),
     ];
-    for (name, width, height, paint, alignment, scale_percent, caption, alt) in illustrations {
-        let bytes = encode_illustration(width, height, paint);
-        document.assets.insert(
-            name.to_string(),
-            AssetRef {
-                id: name.to_string(),
-                media_type: "image/png".to_string(),
-                byte_len: bytes.len(),
-                bytes,
-                original_name: None,
-            },
-        );
-        section.blocks.push(Block::Image(ImageBlock {
-            asset_id: name.to_string(),
-            presentation: ImagePresentation {
-                alignment,
-                scale_percent,
-                caption: Some(caption.to_string()),
-            },
-            alt_text: Some(alt.to_string()),
-        }));
-    }
-    document
+    illustrations.map(
+        |(name, width, height, paint, alignment, scale_percent, caption, alt)| {
+            let bytes = encode_illustration(width, height, paint);
+            document.assets.insert(
+                name.to_string(),
+                AssetRef {
+                    id: name.to_string(),
+                    media_type: "image/png".to_string(),
+                    byte_len: bytes.len(),
+                    bytes,
+                    original_name: None,
+                },
+            );
+            ImageBlock {
+                asset_id: name.to_string(),
+                presentation: ImagePresentation {
+                    alignment,
+                    scale_percent,
+                    caption: Some(caption.to_string()),
+                },
+                alt_text: Some(alt.to_string()),
+            }
+        },
+    )
 }
 
 fn encode_illustration(width: i32, height: i32, paint: fn(i32, i32) -> Color) -> Vec<u8> {

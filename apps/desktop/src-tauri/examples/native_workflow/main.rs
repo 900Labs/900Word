@@ -7,7 +7,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use tauri::{webview::PageLoadEvent, Listener, Manager, State};
-use word_core::{Block, Document, Inline, InlineMark, TrackedChange, TrackedChangeKind};
+use word_core::{
+    Block, Document, Inline, InlineMark, NoteKind, PageField, TrackedChange, TrackedChangeKind,
+};
+
+const EVERYDAY_DRAFT: &str = "everyday.odt";
 
 #[cfg(target_os = "macos")]
 mod native_dialogs;
@@ -21,6 +25,7 @@ enum Workflow {
     Standard {
         preview: bool,
     },
+    MinimumLayout,
     #[cfg(target_os = "macos")]
     NativeQuit(native_quit::Decision),
     #[cfg(target_os = "macos")]
@@ -56,6 +61,7 @@ fn save(pickers: State<'_, Pickers>) -> Option<PathBuf> {
         2 => "draft.odt",
         3 => "output.pdf",
         4 => "review.pdf",
+        5 => EVERYDAY_DRAFT,
         _ => return None,
     };
     Some(pickers.dir.join(path))
@@ -66,6 +72,7 @@ fn open(pickers: State<'_, Pickers>) -> PathBuf {
     let file = match pickers.opens.fetch_add(1, Ordering::SeqCst) {
         1 => "read-only.odt",
         3 => "review.odt",
+        4 if pickers.dir.join(EVERYDAY_DRAFT).is_file() => EVERYDAY_DRAFT,
         _ => "draft.odt",
     };
     pickers.dir.join(file)
@@ -85,6 +92,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .transpose()?;
     let workflow = match option.as_deref() {
         None => Workflow::Standard { preview: false },
+        Some("--minimum-layout-test") => Workflow::MinimumLayout,
         #[cfg(target_os = "macos")]
         Some("--preview") => Workflow::Standard { preview: true },
         #[cfg(target_os = "macos")]
@@ -131,6 +139,20 @@ fn run_workflow(dir: &Path, workflow: Workflow) -> Result<(), Box<dyn std::error
     let mut context = tauri::generate_context!();
     context.config_mut().identifier =
         format!("com.900labs.smoke.{}", uuid::Uuid::new_v4().simple());
+    let minimum_size = if matches!(workflow, Workflow::MinimumLayout) {
+        let window = context
+            .config_mut()
+            .app
+            .windows
+            .iter_mut()
+            .find(|window| window.label == "main")
+            .ok_or("missing main window")?;
+        window.width = window.min_width.ok_or("missing minimum window width")?;
+        window.height = window.min_height.ok_or("missing minimum window height")?;
+        Some((window.width, window.height))
+    } else {
+        None
+    };
     #[cfg(target_os = "macos")]
     let selection_path = matches!(workflow, Workflow::NativeDialogs { select_file: true })
         .then(|| native_selection::target(dir))
@@ -172,6 +194,23 @@ fn run_workflow(dir: &Path, workflow: Workflow) -> Result<(), Box<dyn std::error
     }
     let app = app
         .setup(move |app| {
+            if let Some((width, height)) = minimum_size {
+                let window = app
+                    .get_webview_window("main")
+                    .ok_or("missing main window")?;
+                let scale = window.scale_factor()?;
+                let inner = window.inner_size()?.to_logical::<f64>(scale);
+                let outer = window.outer_size()?.to_logical::<f64>(scale);
+                println!(
+                    "Minimum window requested at {width}×{height}, native inner {}×{}, outer {}×{}",
+                    inner.width, inner.height, outer.width, outer.height
+                );
+                if ![inner, outer].iter().any(|size| {
+                    (size.width - width).abs() <= 1.0 && (size.height - height).abs() <= 1.0
+                }) {
+                    return Err("desktop window is not at its configured minimum size".into());
+                }
+            }
             if measure_idle {
                 app.listen("probe-idle-start", move |_| {
                     println!(
@@ -223,6 +262,10 @@ fn run_workflow(dir: &Path, workflow: Workflow) -> Result<(), Box<dyn std::error
                     view.eval("window.measureIdle = true;")
                         .expect("enable idle measurement");
                 }
+                if minimum_size.is_some() {
+                    view.eval("window.probeMinimumLayout = true;")
+                        .expect("enable minimum layout check");
+                }
                 match workflow {
                     Workflow::Standard { preview: true } => view
                         .eval("window.probePrintPreview = true;")
@@ -239,7 +282,7 @@ fn run_workflow(dir: &Path, workflow: Workflow) -> Result<(), Box<dyn std::error
                     Workflow::NativeDialogs { select_file: true } => view
                         .eval("window.probeNativeSelection = true;")
                         .expect("enable positive native chooser check"),
-                    Workflow::Standard { preview: false } => {}
+                    Workflow::Standard { preview: false } | Workflow::MinimumLayout => {}
                 }
                 view.eval(include_str!("probe.js"))
                     .expect("launch workflow");
@@ -286,12 +329,30 @@ fn run_workflow(dir: &Path, workflow: Workflow) -> Result<(), Box<dyn std::error
     assert!(!dir.join("missing/rejected.odt").exists());
     let review_pdf = fs::read(dir.join("review.pdf"))?;
     assert!(String::from_utf8_lossy(&review_pdf).contains("Generated pending deletion"));
+    if matches!(workflow, Workflow::MinimumLayout) {
+        for view in ["start", "blankHome"] {
+            assert!(result["minimumLayout"][view]["workspaceHeight"]
+                .as_u64()
+                .is_some_and(|height| height >= 200));
+        }
+    }
+    if matches!(
+        workflow,
+        Workflow::Standard { preview: false } | Workflow::MinimumLayout
+    ) {
+        assert_eq!(result["everydayDraftRestored"], true);
+        verify_everyday_draft(&fs::read(dir.join(EVERYDAY_DRAFT))?)?;
+        println!("Generated everyday ODT decoded with the replaced text, page break, list, table and footnote");
+    }
     Ok(())
 }
 
 fn write_fixtures(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut unsupported = Document::new_untitled();
-    unsupported.sections[0].blocks.push(Block::PageBreak);
+    let Block::Paragraph(para) = &mut unsupported.sections[0].blocks[0] else {
+        panic!("missing paragraph")
+    };
+    para.inlines.push(Inline::field(PageField::PageNumber));
     fs::write(
         dir.join("read-only.odt"),
         word_odf::write_odt_bytes(&unsupported)?,
@@ -317,4 +378,66 @@ fn verify_saved_draft(bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(para.inlines[0].text, "Sample 李明");
     assert!(para.inlines[0].marks.contains(&InlineMark::Bold));
     Ok(())
+}
+
+fn verify_everyday_draft(bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    let doc = word_odf::read_odt_bytes(bytes)?;
+    let [Block::Paragraph(paragraph), Block::PageBreak, Block::List(list), Block::Table(table)] =
+        doc.sections[0].blocks.as_slice()
+    else {
+        return Err("expected a saved paragraph, page break, list and table".into());
+    };
+    assert_eq!(
+        text_without_note_refs(&paragraph.inlines),
+        "Checklist: ready ready"
+    );
+    let references: Vec<_> = paragraph
+        .inlines
+        .iter()
+        .filter_map(|inline| inline.note_reference.as_ref())
+        .collect();
+    let [reference] = references.as_slice() else {
+        return Err("expected one anchored footnote in the saved paragraph".into());
+    };
+    assert_eq!(reference.kind, NoteKind::Footnote);
+    assert_eq!(reference.label, "1");
+    assert_eq!(doc.notes.len(), 1);
+    let note = &doc.notes[&reference.id];
+    assert_eq!(note.kind, NoteKind::Footnote);
+    assert_eq!(note.body, "Check the generated inventory before sending.");
+
+    assert!(doc.lists[&list.definition_id].ordered);
+    assert_eq!(list.items.len(), 2);
+    for (item, text) in list
+        .items
+        .iter()
+        .zip(["Pack the folder", "Confirm the count"])
+    {
+        assert_eq!(item.level, 1);
+        assert_eq!(single_paragraph_text(&item.blocks), text);
+    }
+
+    assert_eq!(table.rows.len(), 2);
+    for (row, values) in table.rows.iter().zip([["Item", "Count"], ["Folders", "2"]]) {
+        assert_eq!(row.cells.len(), 2);
+        for (cell, text) in row.cells.iter().zip(values) {
+            assert_eq!(single_paragraph_text(&cell.blocks), text);
+        }
+    }
+    Ok(())
+}
+
+fn single_paragraph_text(blocks: &[Block]) -> String {
+    let [Block::Paragraph(paragraph)] = blocks else {
+        panic!("expected a single generated paragraph")
+    };
+    text_without_note_refs(&paragraph.inlines)
+}
+
+fn text_without_note_refs(inlines: &[Inline]) -> String {
+    inlines
+        .iter()
+        .filter(|inline| inline.note_reference.is_none())
+        .map(|inline| inline.text.as_str())
+        .collect()
 }

@@ -13,15 +13,20 @@ import {
   editTableStructureTransaction,
   imageScalePercentFromResizeDrag,
   insertDefaultTableTransaction,
+  insertEditorLineBreakTransaction,
   insertEditorNoteReferenceTransaction,
+  insertPageBreakTransaction,
   insertTableTransaction,
+  joinAdjacentEditorTextblocksTransaction,
   mapSpellIssuesToEditorRanges,
+  moveToAdjacentTableCellTransaction,
   orderedListMarkerPlugin,
   pastePlainTextAsBlocksTransaction,
   recordComposedTextTransaction,
   recordSelectedDeletionTransaction,
   recordTextInsertionTransaction,
   removeEditorCommentTransaction,
+  removePageBreakTransaction,
   removeEditorNoteReferenceTransaction,
   removeEditorLinkTransaction,
   removeEditorBlockBookmarkTransaction,
@@ -41,12 +46,138 @@ import {
   setEditorTextStyleTransaction,
   selectedEditorText,
   smartTypingInputTransaction,
+  splitEditorTextblockTransaction,
   toggleEditorMark,
   toggleEditorListTransaction,
   toggleEditorMarkTransaction
 } from './editor';
 import { supportedSchema } from './editorSchema';
 import { editorDocToWordCoreBlocks } from './documentProjection';
+
+describe('editor keyboard editing', () => {
+  const normal = (text: string, bookmarkId: string | null = null) =>
+    supportedSchema.node('paragraph', { bookmarkId }, supportedSchema.text(text));
+  const note = supportedSchema.node('note_reference', { id: 'note-example', kind: 'footnote', label: '1' });
+  const stateAt = (doc: ReturnType<typeof supportedSchema.node>, from: number, to = from) =>
+    EditorState.create({ doc, selection: TextSelection.create(doc, from, to) });
+
+  it('splits a body paragraph around a selected range and keeps one bookmark', () => {
+    const doc = supportedSchema.node('doc', null, normal('LeftReplaceRight', 'bm-note'));
+    const split = splitEditorTextblockTransaction(stateAt(doc, 5, 12));
+    expect(split?.doc.childCount).toBe(2);
+    expect(split?.doc.child(0).textContent).toBe('Left');
+    expect(split?.doc.child(0).attrs.bookmarkId).toBe('bm-note');
+    expect(split?.doc.child(1).textContent).toBe('Right');
+    expect(split?.doc.child(1).attrs.bookmarkId).toBeNull();
+    expect(split?.selection.$from.parentOffset).toBe(0);
+    expect(split?.selection.$from.parent.textContent).toBe('Right');
+  });
+
+  it('keeps content and its bookmark when Enter inserts an empty line before a heading', () => {
+    const heading = supportedSchema.node('heading', { level: 2, bookmarkId: 'bm-heading' }, [
+      note,
+      supportedSchema.text('Topic')
+    ]);
+    const doc = supportedSchema.node('doc', null, heading);
+    const before = splitEditorTextblockTransaction(stateAt(doc, 1));
+    expect(before?.doc.child(0).type.name).toBe('paragraph');
+    expect(before?.doc.child(0).attrs.bookmarkId).toBeNull();
+    expect(before?.doc.child(1).eq(heading)).toBe(true);
+
+    const after = splitEditorTextblockTransaction(stateAt(doc, heading.nodeSize - 1));
+    expect(after?.doc.child(0).eq(heading)).toBe(true);
+    expect(after?.doc.child(1).type.name).toBe('paragraph');
+    expect(after?.selection.$from.parent).toBe(after?.doc.child(1));
+  });
+
+  it('adds a soft newline in the current paragraph while keeping inline notes', () => {
+    const paragraph = supportedSchema.node('paragraph', null, [supportedSchema.text('A'), note, supportedSchema.text('B')]);
+    const doc = supportedSchema.node('doc', null, paragraph);
+    const state = stateAt(doc, 2);
+    const edit = insertEditorLineBreakTransaction(state);
+    expect(edit?.doc.childCount).toBe(1);
+    expect(edit?.doc.child(0).textContent).toBe('A\n1B');
+    expect(edit?.doc.child(0).child(1).eq(note)).toBe(true);
+    expect(editorDocToWordCoreBlocks(edit!.doc.toJSON())).toMatchObject([{
+      type: 'Paragraph',
+      value: {
+        inlines: [
+          { text: 'A\n' },
+          { note_reference: { id: 'note-example', kind: 'footnote', label: '1' } },
+          { text: 'B' }
+        ]
+      }
+    }]);
+
+    const tracking = { recording: true, author: 'Local User' };
+    const tracked = insertEditorLineBreakTransaction(state, tracking);
+    expect(tracked?.doc.child(0).child(1).text).toBe('\n');
+    expect(tracked?.doc.child(0).child(1).marks[0].attrs.kind).toBe('insertion');
+    expect(insertEditorLineBreakTransaction(stateAt(doc, 1, 2), tracking)).toBeUndefined();
+  });
+
+  it('joins ordinary paragraphs in both directions without dropping inline atoms or bookmarks', () => {
+    const after = supportedSchema.node('paragraph', { bookmarkId: 'bm-after' }, [
+      supportedSchema.text('Right', [supportedSchema.marks.bold.create()]),
+      note
+    ]);
+    const before = normal('Left');
+    const doc = supportedSchema.node('doc', null, [before, after]);
+    for (const [pos, direction] of [[before.nodeSize + 1, -1], [before.nodeSize - 1, 1]] as const) {
+      const edit = joinAdjacentEditorTextblocksTransaction(stateAt(doc, pos), direction);
+      expect(edit?.doc.childCount).toBe(1);
+      const merged = edit?.doc.child(0);
+      expect(merged?.attrs.bookmarkId).toBe('bm-after');
+      expect(merged?.textContent).toBe('LeftRight1');
+      expect(merged?.child(1).marks[0].type).toBe(supportedSchema.marks.bold);
+      expect(merged?.child(2).eq(note)).toBe(true);
+      expect(edit?.selection.from).toBe(5);
+    }
+    const distinct = supportedSchema.node('doc', null, [normal('Left', 'bm-before'), after]);
+    expect(joinAdjacentEditorTextblocksTransaction(stateAt(distinct, before.nodeSize + 1), -1)).toBeUndefined();
+  });
+
+  it('splits inside a table cell and joins only textblocks within that cell', () => {
+    const state = tableStateWithSelection('A1');
+    const range = textRange(state.doc, 'A1');
+    const firstCell = (doc: typeof state.doc) => doc.child(0).child(0).child(0);
+    const split = splitEditorTextblockTransaction(stateAt(state.doc, range.from + 1));
+    expect(firstCell(split!.doc).childCount).toBe(2);
+    expect(firstCell(split!.doc).child(0).textContent).toBe('A');
+    expect(firstCell(split!.doc).child(1).textContent).toBe('1');
+    const restored = joinAdjacentEditorTextblocksTransaction(stateAt(split!.doc, split!.selection.from), -1);
+    expect(restored?.doc.eq(state.doc)).toBe(true);
+    expect(joinAdjacentEditorTextblocksTransaction(stateAt(state.doc, textRange(state.doc, 'A2').from), -1)).toBeUndefined();
+  });
+
+  it('moves in row order between cells without changing the table and lets Tab leave at the edges', () => {
+    const { doc } = tableStateWithSelection('A1');
+    for (const [from, to, direction] of [['A1', 'A2', 1], ['A2', 'B1', 1], ['B1', 'A2', -1]] as const) {
+      const edit = moveToAdjacentTableCellTransaction(stateAt(doc, textRange(doc, from).from), direction);
+      expect(edit?.selection.from).toBe(textRange(doc, to).from);
+      expect(edit?.docChanged).toBe(false);
+    }
+    expect(moveToAdjacentTableCellTransaction(stateAt(doc, textRange(doc, 'A1').from), -1)).toBeUndefined();
+    expect(moveToAdjacentTableCellTransaction(stateAt(doc, textRange(doc, 'B2').from), 1)).toBeUndefined();
+    const spanning = stateAt(doc, textRange(doc, 'A1').from, textRange(doc, 'A2').to);
+    expect(moveToAdjacentTableCellTransaction(spanning, 1)).toBeUndefined();
+  });
+
+  it('continues a bookmarked list item without creating a duplicate anchor', () => {
+    const item = supportedSchema.node('list_item', { level: 2 }, normal('OneTwo', 'bm-item'));
+    const list = supportedSchema.node('ordered_list', null, item);
+    const doc = supportedSchema.node('doc', null, list);
+    const start = textRange(doc, 'OneTwo').from;
+    const split = continueListOnEnterTransaction(stateAt(doc, start + 3));
+    expect(split?.doc.child(0).child(0).child(0).attrs.bookmarkId).toBe('bm-item');
+    expect(split?.doc.child(0).child(1).child(0).attrs.bookmarkId).toBeNull();
+    expect(split?.doc.child(0).child(1).attrs.level).toBe(2);
+
+    const before = continueListOnEnterTransaction(stateAt(doc, start));
+    expect(before?.doc.child(0).child(0).child(0).attrs.bookmarkId).toBeNull();
+    expect(before?.doc.child(0).child(1).child(0).eq(item.child(0))).toBe(true);
+  });
+});
 
 describe('ordered list marker decorations', () => {
   function list(type: 'ordered_list' | 'bullet_list', levels: number[]) {
@@ -2276,3 +2407,148 @@ function selectionAncestorNames(state: EditorState) {
   }
   return names;
 }
+
+describe('insertPageBreakTransaction', () => {
+  const paragraph = (text: string) => supportedSchema.node(
+    'paragraph', null, text ? supportedSchema.text(text) : undefined
+  );
+
+  it('splits formatted text and leaves a caret after the break with only one original bookmark', () => {
+    const bold = supportedSchema.mark('bold');
+    const original = supportedSchema.node(
+      'paragraph',
+      { style: 'caption', align: 'center', bookmarkId: 'original' },
+      supportedSchema.text('Before😀After', [bold])
+    );
+    const doc = supportedSchema.node('doc', null, [original, paragraph('Next')]);
+    const cursor = 1 + 'Before😀'.length;
+    const state = EditorState.create({ doc, selection: TextSelection.create(doc, cursor) });
+    const transaction = insertPageBreakTransaction(state)!;
+    const [before, separator, after, next] = transaction.doc.content.content;
+
+    expect(before.textContent).toBe('Before😀');
+    expect(before.attrs).toEqual(original.attrs);
+    expect(separator.toJSON()).toEqual({ type: 'page_break' });
+    expect(after.textContent).toBe('After');
+    expect(after.attrs).toEqual({ ...original.attrs, bookmarkId: null });
+    expect(before.firstChild?.marks).toEqual([bold]);
+    expect(after.firstChild?.marks).toEqual([bold]);
+    expect(next).toBe(doc.lastChild);
+    expect(transaction.selection.$from.parent).toBe(after);
+    expect(transaction.selection.$from.parentOffset).toBe(0);
+    expect(transaction.insertText('New ').doc.child(2).textContent).toBe('New After');
+  });
+
+  it('inserts before an unchanged heading at its start, including when restoring a toolbar caret', () => {
+    const heading = supportedSchema.node(
+      'heading', { level: 2, bookmarkId: 'original' }, supportedSchema.text('Heading')
+    );
+    const doc = supportedSchema.node('doc', null, [heading]);
+    const state = EditorState.create({ doc, selection: TextSelection.create(doc, 4) });
+    const transaction = insertPageBreakTransaction(state, { from: 1, to: 1, empty: true })!;
+
+    expect(transaction.doc.childCount).toBe(2);
+    expect(transaction.doc.firstChild?.type.name).toBe('page_break');
+    expect(transaction.doc.lastChild).toBe(heading);
+    expect(transaction.selection).toEqual(TextSelection.create(transaction.doc, 2));
+  });
+
+  it('adds an empty body paragraph only when no textblock follows a break at the end of a block', () => {
+    const original = paragraph('Before');
+    for (const following of [[], [paragraph('Next')]]) {
+      const doc = supportedSchema.node('doc', null, [original, ...following]);
+      const state = EditorState.create({ doc, selection: TextSelection.create(doc, original.nodeSize - 1) });
+      const transaction = insertPageBreakTransaction(state)!;
+
+      expect(transaction.doc.childCount).toBe(3);
+      expect(transaction.doc.firstChild).toBe(original);
+      expect(transaction.doc.child(1).type.name).toBe('page_break');
+      expect(transaction.doc.lastChild).toEqual(following[0] ?? paragraph(''));
+      expect(transaction.selection.$from.parent).toBe(transaction.doc.lastChild);
+      expect(transaction.selection.$from.parentOffset).toBe(0);
+    }
+  });
+
+  it('keeps an existing empty paragraph as the caret after the break', () => {
+    const empty = paragraph('');
+    const state = EditorState.create({ doc: supportedSchema.node('doc', null, [empty]) });
+    const transaction = insertPageBreakTransaction(state)!;
+
+    expect(transaction.doc.childCount).toBe(2);
+    expect(transaction.doc.firstChild?.type.name).toBe('page_break');
+    expect(transaction.doc.lastChild).toBe(empty);
+    expect(transaction.selection.$from.parent).toBe(empty);
+  });
+
+  it('leaves nested or expanded selections and an invalid Unicode split untouched', () => {
+    const body = paragraph('A😀B');
+    const doc = supportedSchema.node('doc', null, [body]);
+    const list = supportedSchema.node('bullet_list', null, supportedSchema.node('list_item', null, body));
+    const cell = supportedSchema.node('table_cell', null, body);
+    const table = supportedSchema.node('table', null, supportedSchema.node('table_row', null, cell));
+    for (const container of [list, table]) {
+      const nested = supportedSchema.node('doc', null, [container]);
+      expect(insertPageBreakTransaction(EditorState.create({ doc: nested }))).toBeUndefined();
+    }
+    const selected = EditorState.create({ doc, selection: TextSelection.create(doc, 1, 2) });
+    const insideEmoji = EditorState.create({ doc, selection: TextSelection.create(doc, 3) });
+    expect(insertPageBreakTransaction(selected)).toBeUndefined();
+    expect(insertPageBreakTransaction(insideEmoji)).toBeUndefined();
+    expect(insertPageBreakTransaction(selected, { from: 99, to: 99, empty: true })).toBeUndefined();
+  });
+});
+
+describe('removePageBreakTransaction', () => {
+  const marker = supportedSchema.node('page_break');
+
+  it('removes only the adjacent marker from either side or when selected', () => {
+    const note = supportedSchema.node('note_reference', { kind: 'footnote', id: 'note-keep', label: '1' });
+    const before = supportedSchema.node('paragraph', { bookmarkId: 'keep-left' }, [supportedSchema.text('Before'), note]);
+    const after = supportedSchema.node('heading', { level: 2, bookmarkId: 'keep-right' }, supportedSchema.text('After'));
+    const doc = supportedSchema.node('doc', null, [before, marker, after]);
+    const caretBefore = before.nodeSize - 1;
+    const caretAfter = before.nodeSize + marker.nodeSize + 1;
+    const selections = [
+      [TextSelection.create(doc, caretBefore), 1, caretBefore],
+      [TextSelection.create(doc, caretAfter), -1, caretAfter - marker.nodeSize],
+      [NodeSelection.create(doc, before.nodeSize), 1, caretAfter - marker.nodeSize],
+      [NodeSelection.create(doc, before.nodeSize), -1, caretBefore]
+    ] as const;
+    for (const [selection, direction, expectedCaret] of selections) {
+      const state = EditorState.create({ doc, selection });
+      const removal = removePageBreakTransaction(state, direction)!;
+      expect(removal.doc.content.content).toEqual([before, after]);
+      expect(removal.selection).toEqual(TextSelection.create(removal.doc, expectedCaret));
+      expect(removal.steps).toHaveLength(1);
+      expect(removal.steps[0].invert(doc).apply(removal.doc).doc?.eq(doc)).toBe(true);
+    }
+  });
+
+  it('preserves one editable blank paragraph when deleting the only block', () => {
+    const doc = supportedSchema.node('doc', null, marker);
+    const state = EditorState.create({ doc, selection: NodeSelection.create(doc, 0) });
+    const removal = removePageBreakTransaction(state, -1)!;
+    expect(removal.doc.content.content).toEqual([supportedSchema.node('paragraph')]);
+    expect(removal.selection.from).toBe(1);
+  });
+
+  it('leaves page breaks outside the current textblock boundary untouched', () => {
+    const body = supportedSchema.node('paragraph', null, supportedSchema.text('Body'));
+    const list = supportedSchema.node('bullet_list', null, supportedSchema.node('list_item', null, body));
+    const cell = supportedSchema.node('table_cell', null, body);
+    const table = supportedSchema.node('table', null, supportedSchema.node('table_row', null, cell));
+    for (const block of [list, table]) {
+      const doc = supportedSchema.node('doc', null, [block, marker]);
+      const selection = TextSelection.create(doc, textRange(doc, 'Body').to);
+      expect(removePageBreakTransaction(EditorState.create({ doc, selection }), 1)).toBeUndefined();
+    }
+
+    const doc = supportedSchema.node('doc', null, [body, marker]);
+    const interior = TextSelection.create(doc, 2);
+    const range = TextSelection.create(doc, 2, body.nodeSize - 1);
+    const selectedBody = NodeSelection.create(doc, 0);
+    for (const selection of [interior, range, selectedBody]) {
+      expect(removePageBreakTransaction(EditorState.create({ doc, selection }), 1)).toBeUndefined();
+    }
+  });
+});

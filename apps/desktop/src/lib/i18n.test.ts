@@ -34,6 +34,15 @@ describe('i18n', () => {
     expect(translate('ar', 'evenFooterFields')).toBe('حقول تذييل الصفحة الزوجية');
   });
 
+  it('translates the primary writing and insertion controls', () => {
+    for (const key of ['pageBreak', 'insertTable', 'insertImage', 'changesPending', 'resumeDocument',
+      'footnotePrompt', 'endnotePrompt', 'warningDetails', 'manageTemplates'] as const) {
+      for (const locale of ['es-ES', 'ar']) {
+        expect(translate(locale, key)).not.toBe(translate('en-US', key));
+      }
+    }
+  });
+
   it('labels user template library controls with fallback', () => {
     expect(translate('en-US', 'saveTemplate')).toBe('Save Template');
     expect(translate('es-ES', 'deleteTemplate')).toBe('Eliminar plantilla');
