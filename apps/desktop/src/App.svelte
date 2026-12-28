@@ -92,6 +92,7 @@
   import {
     identifyGlobalShortcut,
     isCompositionKeydown,
+    isDialogTab,
     shortcutLabel,
     shortcutLabels,
     shortcutPlatformFromNavigator,
@@ -612,10 +613,12 @@
       documentActionFocusTarget = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       const currentView = view;
       const editorDocument = currentView?.state.doc;
-      const selection = snapshotEditorDomSelection(currentView) ?? lastEditorSelection;
+      const editorHadFocus = currentView?.dom.contains(documentActionFocusTarget);
+      const selection = snapshotEditorDomSelection(currentView) ??
+        (editorHadFocus && currentView ? snapshotEditorSelection(currentView) : lastEditorSelection);
       restoreDocumentActionSelection = () => {
         if (!currentView || view !== currentView || view.state.doc !== editorDocument ||
-            activeView !== 'editor' || !selection || selection.empty) {
+            activeView !== 'editor' || !selection || (selection.empty && !editorHadFocus)) {
           return false;
         }
         restoreEditorSelection(currentView, selection);
@@ -635,7 +638,7 @@
               restoreSelection?.() || document.activeElement !== document.body) {
             return;
           }
-          if (target?.isConnected && target.getClientRects().length > 0) {
+          if (target && target !== document.body && target.isConnected && target.getClientRects().length > 0) {
             target.focus({ preventScroll: true });
           } else if (activeView === 'editor') {
             view?.focus();
@@ -661,7 +664,7 @@
   }
 
   function navigateDecision(event: KeyboardEvent) {
-    if (event.key !== 'Tab') {
+    if (!isDialogTab(event)) {
       return;
     }
     const dialog = event.currentTarget;

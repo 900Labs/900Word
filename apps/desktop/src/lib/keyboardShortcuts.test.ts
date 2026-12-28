@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   identifyGlobalShortcut,
   isCompositionKeydown,
+  isDialogTab,
   isFormFieldTarget,
   normalizeShortcutLabel,
   shortcutLabel,
@@ -35,6 +36,20 @@ describe('keyboard shortcut labels', () => {
     expect(shortcutPlatformFromNavigator({ platform: 'Win32', userAgent: '' })).toBe('windows');
     expect(shortcutPlatformFromNavigator({ platform: 'Linux x86_64', userAgent: '' })).toBe('linux');
     expect(shortcutPlatformFromNavigator({ platform: '', userAgent: 'Unknown' })).toBe('other');
+  });
+});
+
+describe('dialog navigation', () => {
+  it('recognizes forward Tab and WebKitGTK reverse Tab', () => {
+    expect(isDialogTab({ key: 'Tab' })).toBe(true);
+    expect(isDialogTab({ key: 'Unidentified', code: 'Tab', shiftKey: true })).toBe(true);
+  });
+
+  it('leaves other keys and active input methods alone', () => {
+    expect(isDialogTab({ key: 'Unidentified', code: 'Enter' })).toBe(false);
+    expect(isDialogTab({ key: 'Escape', code: 'Tab' })).toBe(false);
+    expect(isDialogTab({ key: 'Tab', isComposing: true })).toBe(false);
+    expect(isDialogTab({ key: 'Unidentified', code: 'Tab', keyCode: 229 })).toBe(false);
   });
 });
 

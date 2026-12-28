@@ -149,6 +149,12 @@ export function isCompositionKeydown(event: Pick<KeyboardShortcutEventLike, 'isC
   return event.isComposing === true || event.keyCode === 229;
 }
 
+export function isDialogTab(event: KeyboardShortcutEventLike): boolean {
+  // WebKitGTK can expose ISO_Left_Tab as an unidentified key with a Tab code.
+  return !isCompositionKeydown(event) && (event.key === 'Tab' ||
+    (event.key === 'Unidentified' && event.code === 'Tab'));
+}
+
 export function tabIndexForKey(key: string, currentIndex: number, count: number, direction: 'ltr' | 'rtl') {
   switch (key) {
     case 'Home': return 0;
