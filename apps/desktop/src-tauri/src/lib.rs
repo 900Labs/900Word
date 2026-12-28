@@ -17,6 +17,8 @@ use word_core::{
 use word_export::{PdfExportOptions, PdfPageRange};
 use word_spell::{DictionaryInfo, SpellIssue};
 
+#[cfg(target_os = "macos")]
+mod macos_termination;
 mod printing;
 
 const MAX_DOCUMENT_BYTES: u64 = 32 * 1024 * 1024;
@@ -372,11 +374,14 @@ pub fn desktop_builder() -> tauri::Builder<tauri::Wry> {
             reset_settings,
         ]);
     #[cfg(target_os = "macos")]
-    let builder = builder.menu(document_menu).on_menu_event(|app, event| {
-        if event.id() == QUIT_MENU_ID {
-            app.exit(0);
-        }
-    });
+    let builder = builder
+        .plugin(macos_termination::plugin())
+        .menu(document_menu)
+        .on_menu_event(|app, event| {
+            if event.id() == QUIT_MENU_ID {
+                app.exit(0);
+            }
+        });
     builder
 }
 
@@ -2748,6 +2753,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(unix)]
     fn only_regular_file_in(root: &Path) -> PathBuf {
         let mut files = regular_files_in(root);
         assert_eq!(files.len(), 1);

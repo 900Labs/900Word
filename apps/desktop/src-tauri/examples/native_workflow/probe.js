@@ -20,17 +20,90 @@
       key, shiftKey, ctrlKey: true, bubbles: true, cancelable: true
     }));
   }
-  async function choose(value) {
+  async function waitForDraftDecision() {
     await until('missing draft decision', () => $('.draft-dialog[open]'));
     await until('unsafe default focus', () => document.activeElement.matches('button[value="cancel"]'));
+  }
+  async function choose(value) {
+    await waitForDraftDecision();
     $('.draft-dialog button[value="' + value + '"]').click();
     await until('draft transition stuck', idle);
     if (editor().textContent !== text || !(await state()).dirty) throw new Error('draft lost');
+  }
+  async function testNativeQuit(decision) {
+    for (const [choice, expectedStatus] of [['cancel', null], ['save', null], ['save', 'file not found']]) {
+      await emit('probe-appkit-quit');
+      await choose(choice);
+      if ((await state()).has_current_path) throw new Error('canceled or failed quit save adopted a path');
+      if (expectedStatus && $('.document-status')?.textContent.trim() !== expectedStatus) {
+        throw new Error('failed quit save did not report the missing parent');
+      }
+    }
+    shortcut('z');
+    await until('undo lost after canceled or failed Quit', () => idle() && editor()?.textContent === text && !editor().querySelector('strong,b'));
+    shortcut('z', true);
+    await until('redo lost after canceled or failed Quit', () => idle() && editor()?.querySelector('strong,b')?.textContent === text);
+
+    if (decision === 'discard') {
+      shortcut('s', true);
+      await until('save before Discard and Quit', async () => {
+        const file = await state();
+        return idle() && file.has_current_path && !file.dirty;
+      });
+      editor().focus();
+      const selection = document.getSelection();
+      selection.selectAllChildren(editor().firstElementChild);
+      selection.collapseToEnd();
+      document.execCommand('insertText', false, ' discarded');
+      await until('discard case did not become dirty', async () => {
+        return editor().textContent === `${text} discarded` && (await state()).dirty;
+      });
+    }
+
+    await emit('probe-appkit-quit');
+    await waitForDraftDecision();
+    const file = await state();
+    await emit('probe-native-quit-checkpoint', {
+      decision, beforeQuitText: editor().textContent, dirty: file.dirty, hasPath: file.has_current_path
+    });
+    $('.draft-dialog button[value="' + decision + '"]').click();
+    await until(`AppKit ${decision} and Quit did not exit`, () => false);
+  }
+  async function testNativeDialogs() {
+    const readDocument = () => invoke('get_document_state');
+    await until('bold draft did not reach Tauri', async () => {
+      const document = await readDocument();
+      return document.sections[0].blocks[0].value.inlines[0]?.marks.includes('Bold');
+    });
+    const original = JSON.stringify(await readDocument());
+    const canceled = [];
+    for (const [key, shift, panel] of [['o', false, 'NSOpenPanel'], ['s', true, 'NSSavePanel']]) {
+      shortcut(key, shift);
+      await until(`${panel} cancellation did not return to the editor`, () => {
+        return window.probeCanceledPicker === panel && idle();
+      });
+      const file = await state();
+      if (!file.dirty || file.has_current_path || editor().querySelector('strong,b')?.textContent !== text ||
+          JSON.stringify(await readDocument()) !== original) {
+        throw new Error(`${panel} cancellation changed the draft`);
+      }
+      canceled.push(panel);
+    }
+    shortcut('z');
+    await until('undo lost after native chooser cancellation', () => idle() && editor()?.textContent === text && !editor().querySelector('strong,b'));
+    shortcut('z', true);
+    await until('redo lost after native chooser cancellation', () => idle() && editor()?.querySelector('strong,b')?.textContent === text);
+    await emit('probe-result', { ok: true, canceledNativePickers: canceled, draftUnchanged: true, undoRedoPreserved: true });
   }
   try {
     await until('initial mount', () => idle() && $('.primary-start-action') && editor());
     $('.primary-start-action').click();
     await until('blank editor', () => idle() && editor()?.isContentEditable && editor().offsetWidth);
+    if (window.measureIdle) {
+      await emit('probe-idle-start');
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      await emit('probe-idle-end');
+    }
     const bold = () => $('button[aria-label="Bold"]');
     if (!editor().ariaLabel || bold().disabled || $('.style-tools select').disabled) throw new Error('toolbar state');
     editor().focus();
@@ -42,6 +115,14 @@
     document.dispatchEvent(new Event('selectionchange'));
     shortcut('b');
     await until('bold mark', () => editor().querySelector('strong,b')?.textContent === text);
+    if (window.probeNativeQuit) {
+      await testNativeQuit(window.probeNativeQuit);
+      return;
+    }
+    if (window.probeNativeDialogs) {
+      await testNativeDialogs();
+      return;
+    }
     for (const action of ['probe-close', 'probe-quit']) {
       await emit(action);
       await choose('cancel');

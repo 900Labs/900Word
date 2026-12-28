@@ -28,6 +28,42 @@ word-export = { path = "../../../crates/word-export" }
 word-odf = { path = "../../../crates/word-odf" }
 word-spell = { path = "../../../crates/word-spell" }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.4"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSPrintInfo",
+    "NSPrintOperation",
+    "NSPrintPanel",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSView",
+    "NSWindow",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSObject",
+    "NSString",
+    "NSThread",
+] }
+objc2-web-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "WKWebView",
+    "block2",
+    "objc2-app-kit",
+] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+block2 = "0.6.2"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "NSButton",
+    "NSControl",
+    "NSOpenPanel",
+    "NSSavePanel",
+] }
+
 [dev-dependencies]
 tempfile.workspace = true
 zip.workspace = true

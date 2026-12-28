@@ -18,6 +18,9 @@ No third-party document fixtures from real users may be committed.
 | --- | --- | --- | --- |
 | `@tauri-apps/plugin-dialog` | Native Open and Save As dialogs | MIT OR Apache-2.0 | Frontend package for scoped file dialog access. |
 | `tauri-plugin-dialog` | Native Open and Save As dialogs | MIT OR Apache-2.0 | Rust plugin registered by the desktop app. |
+| `objc2`, `objc2-foundation` | macOS application and window callbacks | MIT | Limited to the macOS target. |
+| `objc2-app-kit`, `objc2-web-kit` | macOS draft guard and print sheet lifecycle | Zlib OR Apache-2.0 OR MIT | Direct framework bindings on macOS. |
+| `block2` | macOS test callback for printable content | MIT | Development dependency. |
 
 ## Direct document dependencies updated in stabilization
 
