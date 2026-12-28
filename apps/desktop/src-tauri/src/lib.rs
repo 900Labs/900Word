@@ -3,9 +3,12 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 use word_core::{
     AssetRef, Block, Document, DocumentCommand, DocumentError, DocumentStats, Heading, ImageBlock,
     ImagePresentation, Inline, ListBlock, ListItem, Paragraph, StyleId, Table, TableCell, TableRow,
@@ -14,11 +17,16 @@ use word_core::{
 use word_export::{PdfExportOptions, PdfPageRange};
 use word_spell::{DictionaryInfo, SpellIssue};
 
+mod printing;
+
 const MAX_DOCUMENT_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_IMAGE_DIMENSION: u32 = 16384;
+const MAX_IMAGE_PIXELS: u64 = 64_000_000;
 const IMAGE_TOO_LARGE_ERROR: &str = "image file is too large";
 const MAX_RECENT_DOCUMENTS: usize = 5;
 const RECOVERY_DIR_NAME: &str = "900word-recovery";
+const RECOVERY_STORAGE_ERROR: &str = "recovery storage is unavailable";
 const RECOVERY_SNAPSHOTS_PER_DOCUMENT: usize = 3;
 const MAX_RECOVERY_SNAPSHOTS: usize = 20;
 const MAX_RECOVERY_TOKEN_LEN: usize = 96;
@@ -37,18 +45,18 @@ const TEMPLATE_STORAGE_ERROR: &str = "template storage is unavailable";
 const SETTINGS_FILE_NAME: &str = "settings.json";
 const MAX_SETTINGS_BYTES: u64 = 64 * 1024;
 const FALLBACK_LANGUAGE_TAG: &str = "en-US";
+const PROTECTED_ODT_ERROR: &str =
+    "original ODT is protected because some content could not be preserved; use Save As with a different name";
+const MAIN_WINDOW: &str = "main";
+const DOCUMENT_EXIT_EVENT: &str = "document-exit-requested";
 
-#[derive(Debug)]
+#[cfg(target_os = "macos")]
+const QUIT_MENU_ID: &str = "quit-document-window";
+
+#[derive(Debug, Default)]
 struct AppState {
     session: Mutex<DocumentSession>,
-}
-
-impl Default for AppState {
-    fn default() -> Self {
-        Self {
-            session: Mutex::new(DocumentSession::default()),
-        }
-    }
+    exit_approved: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -56,6 +64,7 @@ struct DocumentSession {
     document: Document,
     undo: UndoStack,
     current_path: Option<PathBuf>,
+    protected_odt_path: Option<PathBuf>,
     dirty: bool,
     recent_documents: Vec<RecentEntry>,
     next_recent_id: u64,
@@ -67,11 +76,86 @@ impl Default for DocumentSession {
             document: Document::new_untitled(),
             undo: UndoStack::default(),
             current_path: None,
+            protected_odt_path: None,
             dirty: false,
             recent_documents: Vec::new(),
             next_recent_id: 1,
         }
     }
+}
+
+impl DocumentSession {
+    fn replace(&mut self, document: Document, dirty: bool) -> Document {
+        self.document = document;
+        self.undo = UndoStack::default();
+        self.current_path = None;
+        self.protected_odt_path = None;
+        self.dirty = dirty;
+        self.document.clone()
+    }
+
+    fn open_odt(&mut self, path: PathBuf) -> Result<Document, String> {
+        let document = read_document_from_path(&path)?;
+        let (path, protected_path) = if document.warnings.is_empty() {
+            (path, None)
+        } else {
+            let canonical_path = fs::canonicalize(&path).map_err(safe_io_error)?;
+            (canonical_path.clone(), Some(canonical_path))
+        };
+        let document = self.replace(document, false);
+        self.protected_odt_path = protected_path;
+        self.current_path = Some(path.clone());
+        remember_recent_path(self, path);
+        Ok(document)
+    }
+
+    fn save_odt(
+        &mut self,
+        path: PathBuf,
+        recovery_root: &Path,
+    ) -> Result<DocumentFileState, String> {
+        if self.is_protected_odt_destination(&path)? {
+            return Err(PROTECTED_ODT_ERROR.to_string());
+        }
+
+        write_document_to_path(&self.document, &path)?;
+        self.current_path = Some(path.clone());
+        self.dirty = false;
+        remember_recent_path(self, path);
+        Ok(document_file_state_from_session(self, recovery_root))
+    }
+
+    fn is_protected_odt_destination(&self, path: &Path) -> Result<bool, String> {
+        let Some(protected) = &self.protected_odt_path else {
+            return Ok(false);
+        };
+        if path == protected {
+            return Ok(true);
+        }
+        match fs::canonicalize(path) {
+            Ok(destination) => {
+                Ok(destination == *protected || aliases_same_file(protected, &destination))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(safe_io_error(error)),
+        }
+    }
+
+    fn apply_commands(&mut self, commands: Vec<DocumentCommand>) -> Result<Document, String> {
+        let changed = self
+            .undo
+            .apply_commands(&mut self.document, commands)
+            .map_err(|error| error.to_string())?;
+        self.dirty |= changed;
+        Ok(self.document.clone())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DocumentExitAction {
+    Close,
+    Quit,
 }
 
 #[derive(Debug, Clone)]
@@ -148,9 +232,11 @@ struct RecoverySnapshotEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DocumentFileState {
     pub has_current_path: bool,
+    pub overwrite_protected: bool,
     pub dirty: bool,
     pub recent_documents: Vec<RecentDocumentSummary>,
     pub recovery_documents: Vec<RecoveryDocumentSummary>,
+    pub recovery_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -186,6 +272,14 @@ pub struct SpellCheckResult {
 pub struct ExportFileResult {
     pub format: String,
     pub byte_len: u64,
+    pub warnings: Vec<ExportWarning>,
+    pub encoding_replacement_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportWarning {
+    pub codepoint: u32,
+    pub count: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -214,10 +308,27 @@ impl Default for Settings {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    desktop_builder()
+        .build(tauri::generate_context!())
+        .expect("error while building 900Word")
+        .run(handle_run_event);
+}
+
+pub fn desktop_builder() -> tauri::Builder<tauri::Wry> {
+    let builder = printing::configure(tauri::Builder::default())
         .manage(AppState::default())
         .plugin(tauri_plugin_dialog::init())
+        .on_window_event(|window, event| {
+            if window.label() == MAIN_WINDOW {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ =
+                        window.emit_to(MAIN_WINDOW, DOCUMENT_EXIT_EVENT, DocumentExitAction::Close);
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
+            complete_document_exit,
             new_document,
             new_document_from_template,
             list_templates,
@@ -235,6 +346,7 @@ pub fn run() {
             discard_recovery,
             get_document_state,
             apply_document_command,
+            apply_document_commands,
             import_image,
             undo,
             redo,
@@ -247,6 +359,7 @@ pub fn run() {
             export_pdf_to_path,
             export_docx_to_path,
             prepare_print_html,
+            printing::print_document,
             check_spelling,
             add_to_personal_dictionary,
             list_personal_dictionary_words,
@@ -257,19 +370,83 @@ pub fn run() {
             get_settings,
             update_settings,
             reset_settings,
-        ])
-        .run(tauri::generate_context!())
-        .expect("error while running 900Word");
+        ]);
+    #[cfg(target_os = "macos")]
+    let builder = builder.menu(document_menu).on_menu_event(|app, event| {
+        if event.id() == QUIT_MENU_ID {
+            app.exit(0);
+        }
+    });
+    builder
+}
+
+#[cfg(target_os = "macos")]
+fn document_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{Menu, MenuItem};
+
+    // The predefined Quit item calls AppKit directly, without a Tauri exit request.
+    // Preserve the rest of the default menu and route Cmd-Q through our exit guard.
+    let menu = Menu::default(app)?;
+    let items = menu.items()?;
+    let app_menu = items
+        .first()
+        .and_then(tauri::menu::MenuItemKind::as_submenu)
+        .ok_or_else(|| std::io::Error::other("default application menu is missing"))?;
+    let app_items = app_menu.items()?;
+    let default_quit = app_items
+        .last()
+        .and_then(tauri::menu::MenuItemKind::as_predefined_menuitem)
+        .ok_or_else(|| std::io::Error::other("default Quit menu item is missing"))?;
+    let quit = MenuItem::with_id(app, QUIT_MENU_ID, default_quit.text()?, true, Some("Cmd+Q"))?;
+    app_menu.remove_at(app_items.len() - 1)?;
+    app_menu.append(&quit)?;
+    Ok(menu)
+}
+
+pub fn handle_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
+    if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+        let Some(window) = app.get_webview_window(MAIN_WINDOW) else {
+            return;
+        };
+        if code.is_some()
+            && app
+                .state::<AppState>()
+                .exit_approved
+                .swap(false, Ordering::AcqRel)
+        {
+            return;
+        }
+        api.prevent_exit();
+        let _ = window.emit_to(MAIN_WINDOW, DOCUMENT_EXIT_EVENT, DocumentExitAction::Quit);
+    }
+}
+
+#[tauri::command]
+fn complete_document_exit(
+    action: DocumentExitAction,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    if window.label() != MAIN_WINDOW {
+        return Err("only the document window can complete an exit request".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    printing::close(window.app_handle());
+    match action {
+        DocumentExitAction::Close => window
+            .destroy()
+            .map_err(|_| "document window could not be closed".to_string()),
+        DocumentExitAction::Quit => {
+            state.exit_approved.store(true, Ordering::Release);
+            window.app_handle().exit(0);
+            Ok(())
+        }
+    }
 }
 
 #[tauri::command]
 fn new_document(state: State<'_, AppState>) -> Result<Document, String> {
-    let mut session = lock_session(&state)?;
-    session.document = Document::new_untitled();
-    session.undo = UndoStack::default();
-    session.current_path = None;
-    session.dirty = false;
-    Ok(session.document.clone())
+    Ok(lock_session(&state)?.replace(Document::new_untitled(), false))
 }
 
 #[tauri::command]
@@ -283,12 +460,7 @@ fn new_document_from_template(
         ensure_user_template_dir(&user_root)?;
         read_user_template_document_from_dir(&template_id, &user_root)
     })?;
-    let mut session = lock_session(&state)?;
-    session.document = document;
-    session.undo = UndoStack::default();
-    session.current_path = None;
-    session.dirty = false;
-    Ok(session.document.clone())
+    Ok(lock_session(&state)?.replace(document, false))
 }
 
 #[tauri::command]
@@ -327,15 +499,7 @@ fn delete_user_template(template_id: String, app: tauri::AppHandle) -> Result<()
 #[tauri::command]
 fn open_document(path: String, state: State<'_, AppState>) -> Result<Document, String> {
     let path = validate_path(&path, "odt")?;
-    let document = read_document_from_path(&path)?;
-
-    let mut session = lock_session(&state)?;
-    session.document = document;
-    session.undo = UndoStack::default();
-    session.current_path = Some(path.clone());
-    session.dirty = false;
-    remember_recent_path(&mut session, path);
-    Ok(session.document.clone())
+    lock_session(&state)?.open_odt(path)
 }
 
 #[tauri::command]
@@ -343,33 +507,19 @@ fn open_docx_document(path: String, state: State<'_, AppState>) -> Result<Docume
     let path = validate_path(&path, "docx")?;
     let document = read_docx_document_from_path(&path)?;
 
-    let mut session = lock_session(&state)?;
-    session.document = document;
-    session.undo = UndoStack::default();
-    session.current_path = None;
-    session.dirty = true;
-    Ok(session.document.clone())
+    Ok(lock_session(&state)?.replace(document, true))
 }
 
 #[tauri::command]
 fn open_recent_document(token: String, state: State<'_, AppState>) -> Result<Document, String> {
-    let path = {
-        let session = lock_session(&state)?;
-        session
-            .recent_documents
-            .iter()
-            .find(|entry| entry.token == token)
-            .map(|entry| entry.path.clone())
-            .ok_or_else(|| "recent document is unavailable".to_string())?
-    };
-    let document = read_document_from_path(&path)?;
     let mut session = lock_session(&state)?;
-    session.document = document;
-    session.undo = UndoStack::default();
-    session.current_path = Some(path.clone());
-    session.dirty = false;
-    remember_recent_path(&mut session, path);
-    Ok(session.document.clone())
+    let path = session
+        .recent_documents
+        .iter()
+        .find(|entry| entry.token == token)
+        .map(|entry| entry.path.clone())
+        .ok_or_else(|| "recent document is unavailable".to_string())?;
+    session.open_odt(path)
 }
 
 #[tauri::command]
@@ -379,21 +529,13 @@ fn save_document(state: State<'_, AppState>) -> Result<DocumentFileState, String
         .current_path
         .clone()
         .ok_or_else(|| "no current document path; use save_document_as".to_string())?;
-    write_document_to_path(&session.document, &path)?;
-    session.dirty = false;
-    remember_recent_path(&mut session, path);
-    document_file_state_from_session(&session)
+    session.save_odt(path, &recovery_dir())
 }
 
 #[tauri::command]
 fn save_document_as(path: String, state: State<'_, AppState>) -> Result<DocumentFileState, String> {
     let path = validate_path(&path, "odt")?;
-    let mut session = lock_session(&state)?;
-    write_document_to_path(&session.document, &path)?;
-    session.current_path = Some(path.clone());
-    session.dirty = false;
-    remember_recent_path(&mut session, path);
-    document_file_state_from_session(&session)
+    lock_session(&state)?.save_odt(path, &recovery_dir())
 }
 
 #[tauri::command]
@@ -405,7 +547,7 @@ fn autosave_document(state: State<'_, AppState>) -> Result<RecoveryDocumentSumma
 #[tauri::command]
 fn get_document_file_state(state: State<'_, AppState>) -> Result<DocumentFileState, String> {
     let session = lock_session(&state)?;
-    document_file_state_from_session(&session)
+    Ok(document_file_state_from_session(&session, &recovery_dir()))
 }
 
 #[tauri::command]
@@ -426,6 +568,9 @@ fn discard_recovery(token: String) -> Result<(), String> {
 
 fn discard_recovery_from_dir(token: &str, dir: &Path) -> Result<(), String> {
     let path = recovery_path_for_token_in_dir(token, dir)?;
+    if !recovery_directory_exists(dir)? {
+        return Ok(());
+    }
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -444,15 +589,15 @@ fn apply_document_command(
     command: DocumentCommand,
     state: State<'_, AppState>,
 ) -> Result<Document, String> {
-    let mut session = lock_session(&state)?;
-    let mut document = session.document.clone();
-    session
-        .undo
-        .apply(&mut document, command)
-        .map_err(|err: DocumentError| err.to_string())?;
-    session.document = document;
-    session.dirty = true;
-    Ok(session.document.clone())
+    lock_session(&state)?.apply_commands(vec![command])
+}
+
+#[tauri::command]
+fn apply_document_commands(
+    commands: Vec<DocumentCommand>,
+    state: State<'_, AppState>,
+) -> Result<Document, String> {
+    lock_session(&state)?.apply_commands(commands)
 }
 
 #[tauri::command]
@@ -518,7 +663,9 @@ fn export_pdf(
 ) -> Result<Vec<u8>, String> {
     let session = lock_session(&state)?;
     let options = pdf_export_options_from_request(options)?;
-    word_export::export_pdf_with_options(&session.document, options).map_err(safe_pdf_export_error)
+    word_export::export_pdf_with_options(&session.document, options)
+        .map(|result| result.bytes)
+        .map_err(safe_pdf_export_error)
 }
 
 #[tauri::command]
@@ -552,9 +699,7 @@ fn export_pdf_to_path(
     let path = validate_path(&path, "pdf")?;
     let session = lock_session(&state)?;
     let options = pdf_export_options_from_request(options)?;
-    let pdf = word_export::export_pdf_with_options(&session.document, options)
-        .map_err(safe_pdf_export_error)?;
-    write_export_bytes_to_path("pdf", &path, &pdf)
+    write_pdf_to_path(&session.document, options, &path)
 }
 
 #[tauri::command]
@@ -1097,10 +1242,7 @@ fn save_user_template_document_to_dir(
         return Err("template limit reached".to_string());
     }
 
-    let bytes = word_odf::write_odt_bytes(document).map_err(|_| "template could not be saved")?;
-    if bytes.len() as u64 > MAX_DOCUMENT_BYTES {
-        return Err("template could not be saved".to_string());
-    }
+    let bytes = write_native_odt_bytes(document).map_err(|_| "template could not be saved")?;
 
     for _ in 0..3 {
         let id = new_user_template_id();
@@ -1193,11 +1335,7 @@ fn validate_user_template_metadata_file(path: &Path) -> Result<(), String> {
 
 fn validate_user_template_odt_package(path: &Path) -> Result<(), String> {
     let bytes = fs::read(path).map_err(|_| TEMPLATE_UNAVAILABLE_ERROR.to_string())?;
-    let limits = word_odf::PackageLimits {
-        max_package_size: MAX_DOCUMENT_BYTES,
-        ..Default::default()
-    };
-    word_odf::validate_odt_package(&bytes, limits)
+    word_odf::validate_odt_package(&bytes, native_odt_limits())
         .map_err(|_| TEMPLATE_UNAVAILABLE_ERROR.to_string())
 }
 
@@ -1669,6 +1807,9 @@ fn read_validated_image(path: &Path) -> Result<(&'static str, &'static str, Vec<
     if detected_media_type != expected_media_type {
         return Err("image file is unsupported".to_string());
     }
+    if !image_dimensions_within_limits(&bytes, detected_media_type) {
+        return Err("image file is unsupported".to_string());
+    }
     if detected_media_type == "image/jpeg" {
         bytes = strip_jpeg_import_metadata(&bytes)
             .ok_or_else(|| "image file is unsupported".to_string())?;
@@ -1831,22 +1972,147 @@ fn detect_image_media_type(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
+fn image_dimensions_within_limits(bytes: &[u8], media_type: &str) -> bool {
+    match media_type {
+        "image/png" => dimensions_within_limits(png_pixel_dimensions(bytes)),
+        "image/jpeg" => dimensions_within_limits(word_core::jpeg_dimensions(bytes)),
+        "image/webp" => dimensions_within_limits(webp_pixel_dimensions(bytes)),
+        _ => true,
+    }
+}
+
+fn dimensions_within_limits(dimensions: Option<(u32, u32)>) -> bool {
+    match dimensions {
+        Some((width, height)) => {
+            width > 0
+                && height > 0
+                && width <= MAX_IMAGE_DIMENSION
+                && height <= MAX_IMAGE_DIMENSION
+                && u64::from(width) * u64::from(height) <= MAX_IMAGE_PIXELS
+        }
+        None => false,
+    }
+}
+
+fn png_pixel_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    Some((width, height))
+}
+
+fn webp_pixel_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return None;
+    }
+    let mut index = 12;
+    while index + 8 <= bytes.len() {
+        let chunk_type = &bytes[index..index + 4];
+        let chunk_length = u32::from_le_bytes([
+            bytes[index + 4],
+            bytes[index + 5],
+            bytes[index + 6],
+            bytes[index + 7],
+        ]) as usize;
+        index += 8;
+        let chunk_end = index.checked_add(chunk_length)?;
+        if chunk_end > bytes.len() {
+            return None;
+        }
+        let data = &bytes[index..chunk_end];
+        match chunk_type {
+            b"VP8X" => return vp8x_pixel_dimensions(data),
+            b"VP8 " => return vp8_keyframe_pixel_dimensions(data),
+            b"VP8L" => return vp8_lossless_pixel_dimensions(data),
+            _ => {}
+        }
+        index = chunk_end + chunk_length % 2;
+    }
+    None
+}
+
+fn vp8x_pixel_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 10 {
+        return None;
+    }
+    let width = 1 + (u32::from(data[4]) | u32::from(data[5]) << 8 | u32::from(data[6]) << 16);
+    let height = 1 + (u32::from(data[7]) | u32::from(data[8]) << 8 | u32::from(data[9]) << 16);
+    Some((width, height))
+}
+
+fn vp8_keyframe_pixel_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 10 || data[3..6] != [0x9d, 0x01, 0x2a] {
+        return None;
+    }
+    let width = u32::from(u16::from_le_bytes([data[6], data[7]]) & 0x3FFF);
+    let height = u32::from(u16::from_le_bytes([data[8], data[9]]) & 0x3FFF);
+    Some((width, height))
+}
+
+fn vp8_lossless_pixel_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 5 || data[0] != 0x2f {
+        return None;
+    }
+    let bits = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
+    let width = (bits & 0x3FFF) + 1;
+    let height = ((bits >> 14) & 0x3FFF) + 1;
+    Some((width, height))
+}
+
 fn write_document_to_path(document: &Document, path: &Path) -> Result<(), String> {
-    let bytes = word_odf::write_odt_bytes(document).map_err(|err| err.to_string())?;
+    let bytes = write_native_odt_bytes(document).map_err(|err| err.to_string())?;
     write_bytes_atomically(path, &bytes, false)
 }
 
+fn write_native_odt_bytes(document: &Document) -> Result<Vec<u8>, word_odf::OdtError> {
+    word_odf::write_odt_bytes_with_limits(document, native_odt_limits())
+}
+
+fn native_odt_limits() -> word_odf::PackageLimits {
+    word_odf::PackageLimits {
+        max_package_size: MAX_DOCUMENT_BYTES,
+        ..Default::default()
+    }
+}
+
+#[cfg(unix)]
+fn aliases_same_file(path: &Path, other: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    match (fs::metadata(path), fs::metadata(other)) {
+        (Ok(metadata), Ok(other_metadata)) => {
+            metadata.dev() == other_metadata.dev() && metadata.ino() == other_metadata.ino()
+        }
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn aliases_same_file(_path: &Path, _other: &Path) -> bool {
+    false
+}
+
 fn read_document_from_path(path: &Path) -> Result<Document, String> {
-    let metadata = std::fs::metadata(path).map_err(safe_io_error)?;
+    let metadata = std::fs::symlink_metadata(path).map_err(safe_io_error)?;
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() || !file_type.is_file() {
+        return Err("document could not be opened".to_string());
+    }
     if metadata.len() > MAX_DOCUMENT_BYTES {
         return Err("document exceeds supported bootstrap size limit".to_string());
     }
     let bytes = std::fs::read(path).map_err(safe_io_error)?;
-    word_odf::read_odt_bytes(&bytes).map_err(|err| err.to_string())
+    word_odf::read_odt_bytes_with_limits(&bytes, native_odt_limits()).map_err(|err| err.to_string())
 }
 
 fn read_docx_document_from_path(path: &Path) -> Result<Document, String> {
-    let metadata = std::fs::metadata(path).map_err(safe_io_error)?;
+    let metadata = std::fs::symlink_metadata(path).map_err(safe_io_error)?;
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() || !file_type.is_file() {
+        return Err("document could not be opened".to_string());
+    }
     if metadata.len() > MAX_DOCUMENT_BYTES {
         return Err("document exceeds supported bootstrap size limit".to_string());
     }
@@ -1911,7 +2177,28 @@ fn safe_pdf_export_error(error: word_export::ExportError) -> String {
     match error {
         word_export::ExportError::EmptyDocument => "document has no sections".to_string(),
         word_export::ExportError::InvalidPdfPageRange => "PDF page range is invalid".to_string(),
+        layout @ word_export::ExportError::PdfLayout { .. } => layout.to_string(),
     }
+}
+
+fn write_pdf_to_path(
+    document: &Document,
+    options: PdfExportOptions,
+    path: &Path,
+) -> Result<ExportFileResult, String> {
+    let pdf =
+        word_export::export_pdf_with_options(document, options).map_err(safe_pdf_export_error)?;
+    let mut result = write_export_bytes_to_path("pdf", path, &pdf.bytes)?;
+    result.encoding_replacement_count = pdf.encoding_replacement_count;
+    result.warnings = pdf
+        .encoding_warnings
+        .into_iter()
+        .map(|warning| ExportWarning {
+            codepoint: u32::from(warning.example),
+            count: warning.count,
+        })
+        .collect();
+    Ok(result)
 }
 
 fn write_export_bytes_to_path(
@@ -1923,6 +2210,8 @@ fn write_export_bytes_to_path(
     Ok(ExportFileResult {
         format: format.to_string(),
         byte_len: bytes.len() as u64,
+        warnings: Vec::new(),
+        encoding_replacement_count: 0,
     })
 }
 
@@ -1948,13 +2237,22 @@ fn remember_recent_path(session: &mut DocumentSession, path: PathBuf) {
 
 fn document_file_state_from_session(
     session: &DocumentSession,
-) -> Result<DocumentFileState, String> {
-    Ok(DocumentFileState {
+    recovery_root: &Path,
+) -> DocumentFileState {
+    let (recovery_documents, recovery_warning) = match list_recovery_documents_in_dir(recovery_root)
+    {
+        Ok(documents) => (documents, None),
+        Err(_) => (Vec::new(), Some(RECOVERY_STORAGE_ERROR.to_string())),
+    };
+    DocumentFileState {
         has_current_path: session.current_path.is_some(),
+        overwrite_protected: session.protected_odt_path.is_some()
+            && session.current_path == session.protected_odt_path,
         dirty: session.dirty,
         recent_documents: recent_summaries(session),
-        recovery_documents: list_recovery_documents_from_disk()?,
-    })
+        recovery_documents,
+        recovery_warning,
+    }
 }
 
 fn recent_summaries(session: &DocumentSession) -> Vec<RecentDocumentSummary> {
@@ -1977,7 +2275,7 @@ fn write_recovery_document_in_dir(
     document: &Document,
     dir: &Path,
 ) -> Result<RecoveryDocumentSummary, String> {
-    let bytes = word_odf::write_odt_bytes(document).map_err(|err| err.to_string())?;
+    let bytes = write_native_odt_bytes(document).map_err(|err| err.to_string())?;
     ensure_private_recovery_dir_at(dir)?;
 
     for _ in 0..3 {
@@ -2014,7 +2312,7 @@ fn list_recovery_documents_in_dir(dir: &Path) -> Result<Vec<RecoveryDocumentSumm
 }
 
 fn recovery_snapshot_entries_in_dir(dir: &Path) -> Result<Vec<RecoverySnapshotEntry>, String> {
-    if !dir.exists() {
+    if !recovery_directory_exists(dir)? {
         return Ok(Vec::new());
     }
 
@@ -2159,9 +2457,22 @@ fn recovery_dir() -> PathBuf {
 }
 
 fn ensure_private_recovery_dir_at(dir: &Path) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(dir).map_err(safe_io_error)?;
+    if !recovery_directory_exists(dir)? {
+        std::fs::create_dir_all(dir).map_err(safe_io_error)?;
+    }
+    if !recovery_directory_exists(dir)? {
+        return Err(RECOVERY_STORAGE_ERROR.to_string());
+    }
     set_private_directory_permissions(dir)?;
     Ok(dir.to_path_buf())
+}
+
+fn recovery_directory_exists(dir: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(dir) {
+        Ok(metadata) if metadata.file_type().is_dir() => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        _ => Err(RECOVERY_STORAGE_ERROR.to_string()),
+    }
 }
 
 fn recover_document_from_dir(
@@ -2170,13 +2481,12 @@ fn recover_document_from_dir(
     session: &mut DocumentSession,
 ) -> Result<Document, String> {
     let path = recovery_path_for_token_in_dir(token, dir)?;
+    if !recovery_directory_exists(dir)? {
+        return Err("file not found".to_string());
+    }
     validate_recovery_regular_file(&path)?;
     let document = read_document_from_path(&path)?;
-    session.document = document;
-    session.undo = UndoStack::default();
-    session.current_path = None;
-    session.dirty = true;
-    Ok(session.document.clone())
+    Ok(session.replace(document, true))
 }
 
 fn validate_recovery_regular_file(path: &Path) -> Result<(), String> {
@@ -2527,6 +2837,35 @@ mod tests {
     }
 
     #[test]
+    fn pdf_file_result_reports_substitutions_for_the_requested_pages() {
+        let dir = tempfile::tempdir().expect("temp dir should be created");
+        let path = dir.path().join("export.pdf");
+        let mut document = Document::new_untitled();
+        document.sections[0].blocks = vec![
+            paragraph_block("李李"),
+            Block::PageBreak,
+            paragraph_block("Cafe"),
+        ];
+
+        let full = write_pdf_to_path(&document, PdfExportOptions::default(), &path)
+            .expect("full export should succeed");
+        assert_eq!(full.encoding_replacement_count, 2);
+        assert_eq!(full.warnings.len(), 1);
+        assert_eq!(full.warnings[0].codepoint, u32::from('李'));
+        assert_eq!(full.warnings[0].count, 2);
+        assert_eq!(full.byte_len, fs::metadata(&path).unwrap().len());
+
+        let options = PdfExportOptions {
+            page_range: Some(PdfPageRange { start: 2, end: 2 }),
+        };
+        let clean = write_pdf_to_path(&document, options, &path)
+            .expect("second page should export without substitutions");
+        assert_eq!(clean.encoding_replacement_count, 0);
+        assert!(clean.warnings.is_empty());
+        assert_eq!(clean.byte_len, fs::metadata(path).unwrap().len());
+    }
+
+    #[test]
     fn image_import_embeds_asset_without_path_or_filename() {
         let dir = tempfile::tempdir().expect("temp dir should be created");
         let image_path = dir.path().join("private-client-logo.png");
@@ -2613,6 +2952,19 @@ mod tests {
         assert_eq!(extension, "jpg");
         assert_eq!(media_type, "image/jpeg");
         assert_eq!(bytes, tiny_jpeg());
+    }
+
+    #[test]
+    fn image_import_accepts_jpeg_marker_fill_and_normalizes_it() {
+        let dir = tempfile::tempdir().expect("temp dir should be created");
+        let path = dir.path().join("padded.jpg");
+        let original = tiny_jpeg();
+        let mut padded = original.clone();
+        padded.splice(8..8, [0xff, 0xff]);
+        fs::write(&path, padded).expect("padded jpeg should write");
+
+        let (_, _, sanitized) = read_validated_image(&path).expect("marker fill should import");
+        assert_eq!(sanitized, original);
     }
 
     #[test]
@@ -2727,6 +3079,96 @@ mod tests {
         let err = read_validated_image(&image_path).expect_err("oversized image should fail");
         assert_eq!(err, IMAGE_TOO_LARGE_ERROR);
         assert!(!err.contains("large.png"));
+    }
+
+    #[test]
+    fn image_import_rejects_huge_dimension_payloads() {
+        let dir = tempfile::tempdir().expect("temp dir should be created");
+
+        let png_path = dir.path().join("huge.png");
+        std::fs::write(&png_path, png_with_dimensions(65535, 65535)).expect("png should write");
+        assert_eq!(
+            read_validated_image(&png_path).expect_err("huge png should fail"),
+            "image file is unsupported"
+        );
+
+        let jpeg_path = dir.path().join("huge.jpg");
+        std::fs::write(&jpeg_path, jpeg_with_dimensions(65535, 65535)).expect("jpeg should write");
+        assert_eq!(
+            read_validated_image(&jpeg_path).expect_err("huge jpeg should fail"),
+            "image file is unsupported"
+        );
+
+        let webp_path = dir.path().join("huge.webp");
+        std::fs::write(
+            &webp_path,
+            webp_with_chunk(b"VP8X", &vp8x_payload(16385, 1)),
+        )
+        .expect("webp should write");
+        assert_eq!(
+            read_validated_image(&webp_path).expect_err("huge webp should fail"),
+            "image file is unsupported"
+        );
+    }
+
+    #[test]
+    fn image_import_enforces_pixel_area_cap() {
+        let dir = tempfile::tempdir().expect("temp dir should be created");
+
+        let png_path = dir.path().join("area.png");
+        std::fs::write(&png_path, png_with_dimensions(8001, 8000)).expect("png should write");
+        assert_eq!(
+            read_validated_image(&png_path).expect_err("png pixel area should fail"),
+            "image file is unsupported"
+        );
+
+        let jpeg_path = dir.path().join("area.jpg");
+        std::fs::write(&jpeg_path, jpeg_with_dimensions(16384, 16384)).expect("jpeg should write");
+        assert_eq!(
+            read_validated_image(&jpeg_path).expect_err("jpeg pixel area should fail"),
+            "image file is unsupported"
+        );
+
+        let boundary_path = dir.path().join("boundary.png");
+        std::fs::write(&boundary_path, png_with_dimensions(8000, 8000)).expect("png should write");
+        let (_, media_type, _) =
+            read_validated_image(&boundary_path).expect("exact pixel cap should import");
+        assert_eq!(media_type, "image/png");
+    }
+
+    #[test]
+    fn image_import_accepts_small_webp_and_rejects_malformed_webp() {
+        let dir = tempfile::tempdir().expect("temp dir should be created");
+
+        let payloads = [
+            ("vp8x.webp", webp_with_chunk(b"VP8X", &vp8x_payload(4, 4))),
+            (
+                "vp8.webp",
+                webp_with_chunk(
+                    b"VP8 ",
+                    &[0x30, 0x01, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x00, 0x01, 0x00],
+                ),
+            ),
+            (
+                "vp8l.webp",
+                webp_with_chunk(b"VP8L", &[0x2f, 0x0f, 0x00, 0x00, 0x00]),
+            ),
+        ];
+        for (name, bytes) in payloads {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).expect("webp should write");
+            let (extension, media_type, _) =
+                read_validated_image(&path).expect("small webp should import");
+            assert_eq!(extension, "webp");
+            assert_eq!(media_type, "image/webp");
+        }
+
+        let malformed = dir.path().join("malformed.webp");
+        std::fs::write(&malformed, webp_with_chunk(b"VP8X", &[0u8; 4])).expect("webp should write");
+        assert_eq!(
+            read_validated_image(&malformed).expect_err("truncated vp8x should fail"),
+            "image file is unsupported"
+        );
     }
 
     #[test]
@@ -2916,9 +3358,11 @@ mod tests {
         assert_eq!(summaries[0].label, "Recovery draft 1");
         assert!(!summaries[0].label.contains("Untitled"));
 
-        let mut session = DocumentSession::default();
-        session.current_path = Some(PathBuf::from("document.odt"));
-        session.dirty = false;
+        let mut session = DocumentSession {
+            current_path: Some(PathBuf::from("document.odt")),
+            dirty: false,
+            ..Default::default()
+        };
         let recovered = recover_document_from_dir(&legacy_token, dir.path(), &mut session)
             .expect("legacy recovery should recover");
 
@@ -2958,6 +3402,54 @@ mod tests {
         assert!(session.current_path.is_none());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn recovery_dir_rejects_symlink_root() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("temp dir should be created");
+        let external = tempfile::tempdir().expect("external temp dir should be created");
+        let recovery_root = dir.path().join(RECOVERY_DIR_NAME);
+        symlink(external.path(), &recovery_root).expect("symlink should write");
+
+        assert_eq!(
+            ensure_private_recovery_dir_at(&recovery_root)
+                .expect_err("recovery dir symlink should fail"),
+            RECOVERY_STORAGE_ERROR
+        );
+        assert_eq!(
+            write_recovery_document_in_dir(&Document::new_untitled(), &recovery_root)
+                .expect_err("recovery write should refuse symlinked dir"),
+            RECOVERY_STORAGE_ERROR
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_document_read_paths_reject_symlinked_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("temp dir should be created");
+        let external = tempfile::tempdir().expect("external temp dir should be created");
+        let document = Document::new_untitled();
+        let bytes = word_odf::write_odt_bytes(&document).expect("document should write as ODT");
+        let target = external.path().join("target.odt");
+        std::fs::write(&target, bytes).expect("external target should write");
+        let odt_link = dir.path().join("document.odt");
+        symlink(&target, &odt_link).expect("odt symlink should write");
+        let docx_link = dir.path().join("document.docx");
+        symlink(&target, &docx_link).expect("docx symlink should write");
+
+        assert_eq!(
+            read_document_from_path(&odt_link).expect_err("odt symlink should not open"),
+            "document could not be opened"
+        );
+        assert_eq!(
+            read_docx_document_from_path(&docx_link).expect_err("docx symlink should not open"),
+            "document could not be opened"
+        );
+    }
+
     #[test]
     fn recovery_open_keeps_draft_dirty_and_unsaved() {
         let dir = tempfile::tempdir().expect("temp dir should be created");
@@ -2965,9 +3457,11 @@ mod tests {
         document.id = uuid::Uuid::from_u128(0x00000000_0000_4000_8000_000000000041);
         let summary = write_recovery_document_in_dir(&document, dir.path())
             .expect("recovery snapshot should write");
-        let mut session = DocumentSession::default();
-        session.current_path = Some(PathBuf::from("document.odt"));
-        session.dirty = false;
+        let mut session = DocumentSession {
+            current_path: Some(PathBuf::from("document.odt")),
+            dirty: false,
+            ..Default::default()
+        };
 
         let recovered = recover_document_from_dir(&summary.token, dir.path(), &mut session)
             .expect("recovery snapshot should open");
@@ -3037,20 +3531,334 @@ mod tests {
 
     #[test]
     fn file_state_reports_dirty_without_path_details() {
-        let mut session = DocumentSession::default();
-        session.dirty = true;
+        let dir = tempfile::tempdir().expect("temp dir should be created");
+        let mut session = DocumentSession {
+            dirty: true,
+            ..Default::default()
+        };
         remember_recent_path(&mut session, PathBuf::from("private-draft.odt"));
 
-        let state = DocumentFileState {
-            has_current_path: session.current_path.is_some(),
-            dirty: session.dirty,
-            recent_documents: recent_summaries(&session),
-            recovery_documents: Vec::new(),
-        };
+        let state = document_file_state_from_session(&session, dir.path());
 
         assert!(state.dirty);
         assert!(!state.has_current_path);
         assert_eq!(state.recent_documents[0].label, "Recent document 1");
+    }
+
+    #[test]
+    fn blank_document_edits_formatting_save_and_reopen_preserve_the_draft() {
+        let dir = tempfile::tempdir().expect("temp dir should be created");
+        let target = dir.path().join("draft.odt");
+        let recovery = dir.path().join("recovery");
+        let mut session = DocumentSession::default();
+        let draft_id = session.document.id;
+        assert_eq!(session.document.stats().word_count, 0);
+
+        let mut formatted = paragraph_block("A local draft");
+        let Block::Paragraph(paragraph) = &mut formatted else {
+            panic!("draft text should be in a paragraph");
+        };
+        paragraph.inlines[0].marks.push(word_core::InlineMark::Bold);
+
+        let typed = DocumentCommand::ReplaceBlock {
+            section_index: 0,
+            block_index: 0,
+            block: paragraph_block("A local draft"),
+        };
+        let format = DocumentCommand::ReplaceBlock {
+            section_index: 0,
+            block_index: 0,
+            block: formatted.clone(),
+        };
+        session
+            .apply_commands(vec![typed])
+            .expect("type in blank draft");
+        session.apply_commands(vec![format]).expect("format draft");
+        assert!(session.dirty);
+
+        let missing_parent = dir.path().join("missing/failed.odt");
+        assert!(session.save_odt(missing_parent, &recovery).is_err());
+        assert!(session.dirty);
+        assert!(session.current_path.is_none());
+        assert_eq!(session.document.sections[0].blocks, vec![formatted.clone()]);
+
+        let saved = session
+            .save_odt(target.clone(), &recovery)
+            .expect("save draft as ODT");
+        assert!(!saved.dirty);
+        assert!(saved.has_current_path);
+        assert!(saved.recovery_warning.is_none());
+        assert_eq!(saved.recent_documents.len(), 1);
+        let original_bytes = fs::read(&target).expect("saved bytes are present");
+
+        session
+            .apply_commands(vec![DocumentCommand::UpdateTitle {
+                title: "Unsaved title".to_string(),
+            }])
+            .expect("edit saved draft");
+        assert!(session.open_odt(dir.path().join("missing.odt")).is_err());
+        assert_eq!(session.document.id, draft_id);
+        assert_eq!(session.current_path.as_ref(), Some(&target));
+        assert_eq!(session.document.meta.title, "Unsaved title");
+        assert!(session.dirty);
+        assert_eq!(
+            fs::read(&target).expect("previous save is intact"),
+            original_bytes
+        );
+        drop(session);
+
+        let mut reopened_session = DocumentSession::default();
+        let reopened = reopened_session
+            .open_odt(target)
+            .expect("reopen after closing draft");
+        assert_eq!(reopened.sections[0].blocks, vec![formatted]);
+        assert_eq!(reopened.meta.title, "Untitled Document");
+        assert!(!reopened_session.dirty);
+    }
+
+    #[test]
+    fn completed_save_reports_recovery_enumeration_error_as_separate_warning() {
+        let dir = tempfile::tempdir().expect("temp dir should be created");
+        let target = dir.path().join("draft.odt");
+        let recovery = dir.path().join("private-recovery-folder");
+        fs::write(&recovery, b"not a directory").expect("unusable recovery root should exist");
+        let mut session = DocumentSession::default();
+        let block = paragraph_block("Saved despite the recovery warning");
+        session
+            .apply_commands(vec![DocumentCommand::ReplaceBlock {
+                section_index: 0,
+                block_index: 0,
+                block: block.clone(),
+            }])
+            .expect("document should be editable");
+
+        assert!(list_recovery_documents_in_dir(&recovery).is_err());
+        let state = session
+            .save_odt(target.clone(), &recovery)
+            .expect("save succeeds anyway");
+        assert!(state.has_current_path);
+        assert!(!state.dirty);
+        assert_eq!(
+            state.recovery_warning.as_deref(),
+            Some(RECOVERY_STORAGE_ERROR)
+        );
+        assert!(state.recovery_documents.is_empty());
+        assert_eq!(session.current_path.as_ref(), Some(&target));
+        let reopened = read_document_from_path(&target).expect("saved file must reopen");
+        assert_eq!(reopened.sections[0].blocks, vec![block]);
+        assert!(!serde_json::to_string(&state)
+            .unwrap()
+            .contains("private-recovery-folder"));
+    }
+
+    #[test]
+    fn lossy_odt_import_protects_the_source_and_allows_editing_a_copy() {
+        use std::io::Cursor;
+        use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
+
+        let content = br#"<office:document-content
+            xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.3">
+          <office:body><office:text>
+            <text:p>Before</text:p>
+            <text:section text:name="Section1"><text:p>Inside</text:p></text:section>
+            <text:p>After</text:p>
+          </office:text></office:body>
+        </office:document-content>"#;
+        let mut package = ZipWriter::new(Cursor::new(Vec::new()));
+        let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        package.start_file("mimetype", stored).unwrap();
+        package
+            .write_all(b"application/vnd.oasis.opendocument.text")
+            .unwrap();
+        package.start_file("content.xml", stored).unwrap();
+        package.write_all(content).unwrap();
+        let foreign = package.finish().unwrap().into_inner();
+
+        let dir = tempfile::tempdir().expect("temp dir should be created");
+        let source = dir.path().join("original.odt");
+        let copy = dir.path().join("copy.odt");
+        let recovery = dir.path().join("recovery");
+        fs::write(&source, &foreign).expect("foreign ODT should write");
+        let mut session = DocumentSession::default();
+        let imported = session
+            .open_odt(source.clone())
+            .expect("foreign section should open");
+        assert!(!imported.warnings.is_empty());
+        assert_eq!(imported.sections[0].blocks.len(), 3);
+        assert!(document_file_state_from_session(&session, &recovery).overwrite_protected);
+
+        session
+            .apply_commands(vec![DocumentCommand::UpdateTitle {
+                title: "Edited copy".to_string(),
+            }])
+            .expect("edit imported document");
+        assert_eq!(
+            session.save_odt(source.clone(), &recovery).unwrap_err(),
+            PROTECTED_ODT_ERROR
+        );
+        assert!(session.dirty);
+        assert_eq!(fs::read(&source).unwrap(), foreign);
+        #[cfg(unix)]
+        {
+            let alias = dir.path().join("alias.odt");
+            fs::hard_link(&source, &alias).expect("source hard link should be possible");
+            assert_eq!(
+                session.save_odt(alias, &recovery).unwrap_err(),
+                PROTECTED_ODT_ERROR
+            );
+        }
+
+        let saved = session
+            .save_odt(copy.clone(), &recovery)
+            .expect("different path is safe");
+        assert!(!saved.dirty);
+        assert!(!saved.overwrite_protected);
+        assert_eq!(
+            session.save_odt(source.clone(), &recovery).unwrap_err(),
+            PROTECTED_ODT_ERROR
+        );
+        assert_eq!(fs::read(&source).unwrap(), foreign);
+        let reopened = read_document_from_path(&copy).expect("copy should reopen");
+        assert_eq!(reopened.sections[0].blocks, imported.sections[0].blocks);
+        assert_eq!(reopened.meta.title, "Edited copy");
+
+        let snapshot = write_recovery_document_in_dir(&session.document, &recovery)
+            .expect("protective recovery copy should write");
+        let restored = recover_document_from_dir(&snapshot.token, &recovery, &mut session)
+            .expect("recovery copy should reopen separately from the original");
+        assert_eq!(restored.sections[0].blocks, imported.sections[0].blocks);
+        assert!(session.current_path.is_none());
+        assert!(session.dirty);
+
+        let templates = dir.path().join("templates");
+        let template = save_user_template_document_to_dir(&restored, "Section copy", &templates)
+            .expect("local template copy should write");
+        let template = read_user_template_document_from_dir(&template.id, &templates)
+            .expect("local template copy should reopen");
+        session.replace(template, false);
+        assert_eq!(
+            session.document.sections[0].blocks,
+            imported.sections[0].blocks
+        );
+        assert!(session.current_path.is_none());
+        assert_eq!(fs::read(&source).unwrap(), foreign);
+    }
+
+    #[test]
+    fn save_and_autosave_refuse_an_unreadable_odt_before_replacing_files() {
+        let dir = tempfile::tempdir().expect("temp dir should be created");
+        let path = dir.path().join("draft.odt");
+        let recovery = dir.path().join("recovery");
+        let templates = dir.path().join("templates");
+        let mut session = DocumentSession::default();
+        for image_number in 1..=6 {
+            let id = format!("image-{image_number}.png");
+            let mut bytes = png_with_dimensions(2048, 1024);
+            // Pad a small PNG header to exercise the ZIP entry and aggregate byte limits
+            // without making the outcome depend on a particular encoder or compression ratio.
+            bytes.resize(6_293_028, 0);
+            session.document.assets.insert(
+                id.clone(),
+                AssetRef {
+                    id: id.clone(),
+                    media_type: "image/png".to_string(),
+                    byte_len: bytes.len(),
+                    bytes,
+                    original_name: None,
+                },
+            );
+            session.document.sections[0]
+                .blocks
+                .push(Block::Image(ImageBlock {
+                    asset_id: id,
+                    presentation: ImagePresentation::default(),
+                    alt_text: None,
+                }));
+            session.dirty = true;
+            if image_number == 5 {
+                session
+                    .save_odt(path.clone(), &recovery)
+                    .expect("five images should save");
+            }
+        }
+        let prior = fs::read(&path).expect("five-image ODT should exist");
+        let reopened = read_document_from_path(&path).expect("five-image save must reopen");
+        assert_eq!(reopened.assets.len(), 5);
+        let prior_snapshot = write_recovery_document_in_dir(&reopened, &recovery)
+            .expect("five-image recovery draft should write");
+
+        let error = session.save_odt(path.clone(), &recovery).unwrap_err();
+        assert_eq!(error, word_odf::OdtError::ExpandedSizeTooLarge.to_string());
+        assert!(session.dirty);
+        assert_eq!(session.current_path.as_ref(), Some(&path));
+        assert_eq!(fs::read(&path).unwrap(), prior);
+        assert!(write_recovery_document_in_dir(&session.document, &recovery).is_err());
+        assert!(
+            save_user_template_document_to_dir(&session.document, "Too large", &templates).is_err()
+        );
+        let recovery_documents = list_recovery_documents_in_dir(&recovery).unwrap();
+        assert_eq!(recovery_documents.len(), 1);
+        assert_eq!(recovery_documents[0].token, prior_snapshot.token);
+        assert!(regular_files_in(&templates).is_empty());
+    }
+
+    #[test]
+    fn save_as_refuses_oversized_content_xml_and_preserves_existing_destination() {
+        let dir = tempfile::tempdir().expect("temp dir should be created");
+        let path = dir.path().join("prior.odt");
+        let mut session = DocumentSession::default();
+        write_document_to_path(&session.document, &path).expect("prior document should write");
+        let prior = fs::read(&path).unwrap();
+        let max_xml_bytes = word_odf::PackageLimits::default().max_entry_size as usize;
+        session.document.sections[0].blocks = vec![paragraph_block(&"w".repeat(max_xml_bytes))];
+        session.dirty = true;
+
+        assert_eq!(
+            session
+                .save_odt(path.clone(), &dir.path().join("recovery"))
+                .unwrap_err(),
+            word_odf::OdtError::EntryTooLarge {
+                name: "content.xml".to_string()
+            }
+            .to_string()
+        );
+        assert!(session.dirty);
+        assert!(session.current_path.is_none());
+        assert_eq!(fs::read(&path).unwrap(), prior);
+    }
+
+    #[test]
+    fn document_session_keeps_batch_and_history_unchanged_on_invalid_command() {
+        let mut session = DocumentSession::default();
+        let initial = session.document.clone();
+        let rename = DocumentCommand::UpdateTitle {
+            title: "Draft".to_string(),
+        };
+        let invalid = DocumentCommand::DeleteBlock {
+            section_index: 0,
+            block_index: 5,
+        };
+        assert!(session
+            .apply_commands(vec![rename.clone(), invalid])
+            .is_err());
+        assert_eq!(session.document, initial);
+        assert!(!session.dirty);
+        assert!(session.undo.undo(&mut session.document).is_err());
+        assert_eq!(session.apply_commands(Vec::new()).unwrap(), initial);
+        assert!(!session.dirty);
+
+        let insert = DocumentCommand::InsertBlock {
+            section_index: 0,
+            block_index: 1,
+            block: paragraph_block("One history entry"),
+        };
+        let edited = session.apply_commands(vec![rename, insert]).unwrap();
+        assert_eq!(edited.meta.title, "Draft");
+        assert_eq!(edited.sections[0].blocks.len(), 2);
+        assert!(session.dirty);
+        session.undo.undo(&mut session.document).unwrap();
+        assert_eq!(session.document, initial);
     }
 
     #[test]
@@ -4286,5 +5094,66 @@ mod tests {
         output.extend_from_slice(payload);
         output.extend_from_slice(&jpeg[2..]);
         output
+    }
+
+    fn png_with_dimensions(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = tiny_png();
+        bytes[16..20].copy_from_slice(&width.to_be_bytes());
+        bytes[20..24].copy_from_slice(&height.to_be_bytes());
+        bytes
+    }
+
+    fn jpeg_with_dimensions(width: u16, height: u16) -> Vec<u8> {
+        vec![
+            0xff,
+            0xd8,
+            0xff,
+            0xc0,
+            0x00,
+            0x0b,
+            0x08,
+            (height >> 8) as u8,
+            (height & 0xff) as u8,
+            (width >> 8) as u8,
+            (width & 0xff) as u8,
+            0x01,
+            0x01,
+            0x11,
+            0x00,
+            0xff,
+            0xd9,
+        ]
+    }
+
+    fn webp_with_chunk(chunk_type: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        let riff_length = (4 + 8 + payload.len() + payload.len() % 2) as u32;
+        bytes.extend_from_slice(&riff_length.to_le_bytes());
+        bytes.extend_from_slice(b"WEBP");
+        bytes.extend_from_slice(chunk_type);
+        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            bytes.push(0);
+        }
+        bytes
+    }
+
+    fn vp8x_payload(width: u32, height: u32) -> Vec<u8> {
+        let width_minus_one = width - 1;
+        let height_minus_one = height - 1;
+        vec![
+            0,
+            0,
+            0,
+            0,
+            (width_minus_one & 0xff) as u8,
+            ((width_minus_one >> 8) & 0xff) as u8,
+            ((width_minus_one >> 16) & 0xff) as u8,
+            (height_minus_one & 0xff) as u8,
+            ((height_minus_one >> 8) & 0xff) as u8,
+            ((height_minus_one >> 16) & 0xff) as u8,
+        ]
     }
 }

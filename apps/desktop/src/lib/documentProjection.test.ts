@@ -1,4 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { EditorState } from 'prosemirror-state';
+import { supportedSchema } from './editorSchema';
+import rustUntitled from './fixtures/untitled-rust.json';
 import {
   buildEditorSyncCommands,
   canEditProjectedDocument,
@@ -18,6 +21,69 @@ import {
   trackedChangesInDocument,
   type DocumentState
 } from './documentProjection';
+
+it('round-trips edits to a Rust-serialized untitled document with omitted style properties', () => {
+  const document = rustUntitled as DocumentState;
+  expect(document.styles?.body.properties).toBeUndefined();
+  const doc = supportedSchema.nodeFromJSON(documentToEditorDoc(document));
+  const edited = EditorState.create({ doc }).tr.insertText('Draft').doc;
+  const blocks = editorDocToWordCoreBlocks(edited.toJSON(), document.styles);
+  expect(buildEditorSyncCommands(document, blocks)).toEqual([{
+    type: 'replace_block',
+    section_index: 0,
+    block_index: 0,
+    block: {
+      type: 'Paragraph',
+      value: { style: 'body', inlines: [{ text: 'Draft', marks: [], link: null }] }
+    }
+  }]);
+});
+
+it('projects invalid model text consistently in either direction', () => {
+  const document: DocumentState = {
+    meta: { title: 'Control characters' },
+    sections: [{ blocks: [{ type: 'Paragraph', value: { inlines: [{ text: 'A\f😀\uFFFFB' }] } }] }]
+  };
+  const doc = supportedSchema.nodeFromJSON(documentToEditorDoc(document));
+  expect(doc.textContent).toBe('A😀B');
+  const edited = EditorState.create({ doc }).tr.insertText('\u007FC', 1).doc;
+  expect(JSON.stringify(editorDocToWordCoreBlocks(edited.toJSON()))).toContain('CA😀B');
+});
+
+it('projects paragraph splits and joins with comment anchors and note references in the moved block', () => {
+  const firstText = { text: 'Intro ', marks: [], link: null };
+  const commented = { text: 'Claim', marks: [], link: null, comment_ids: ['cmt-audit'] };
+  const note = {
+    text: '1',
+    marks: [],
+    link: null,
+    note_reference: { id: 'note-audit', kind: 'footnote' as const, label: '1' }
+  };
+  const combined = { type: 'Paragraph' as const, value: { style: 'body', inlines: [firstText, commented, note] } };
+  const document: DocumentState = {
+    ...rustUntitled as DocumentState,
+    sections: [{ blocks: [combined] }]
+  };
+  const doc = supportedSchema.nodeFromJSON(documentToEditorDoc(document));
+  const boundary = 1 + firstText.text.length;
+  const split = EditorState.create({ doc }).tr.split(boundary).doc;
+  const splitBlocks = editorDocToWordCoreBlocks(split.toJSON(), document.styles);
+  expect(buildEditorSyncCommands(document, splitBlocks)).toEqual([
+    { type: 'replace_block', section_index: 0, block_index: 0, block: {
+      type: 'Paragraph', value: { style: 'body', inlines: [firstText] }
+    } },
+    { type: 'insert_block', section_index: 0, block_index: 1, block: {
+      type: 'Paragraph', value: { style: 'body', inlines: [commented, note] }
+    } }
+  ]);
+
+  const splitDocument = { ...document, sections: [{ blocks: splitBlocks }] };
+  const joined = EditorState.create({ doc: split }).tr.join(boundary + 1).doc;
+  expect(buildEditorSyncCommands(splitDocument, editorDocToWordCoreBlocks(joined.toJSON(), document.styles))).toEqual([
+    { type: 'delete_block', section_index: 0, block_index: 1 },
+    { type: 'replace_block', section_index: 0, block_index: 0, block: combined }
+  ]);
+});
 
 describe('documentToText', () => {
   it('projects supported blocks to plain text', () => {

@@ -6,6 +6,7 @@ import {
   clearEditorDirectFormattingTransaction,
   continueListOnEnterTransaction,
   editorDocPlainText,
+  editorDocSpellText,
   editorStateSelectionFormatting,
   editTableStructureTransaction,
   imageScalePercentFromResizeDrag,
@@ -20,6 +21,9 @@ import {
   removeEditorNoteReferenceTransaction,
   removeEditorLinkTransaction,
   removeEditorBlockBookmarkTransaction,
+  replaceAllEditorText,
+  replaceEditorSpellIssue,
+  sanitizeEditorTextTransaction,
   setEditorParagraphFormatTransaction,
   setEditorBlockBookmarkTransaction,
   setSelectedImageAttrsTransaction,
@@ -41,6 +45,32 @@ import { supportedSchema } from './editorSchema';
 import { editorDocToWordCoreBlocks } from './documentProjection';
 
 describe('findEditorDocMatches', () => {
+  it('replaces only the matched original characters after a lowercase expansion', () => {
+    const doc = supportedSchema.node('doc', null, [
+      supportedSchema.node('paragraph', null, [supportedSchema.text('İa😀a')]),
+      supportedSchema.node('paragraph', null, [supportedSchema.text('a')])
+    ]);
+    const view = editingView(EditorState.create({ doc }));
+    const ranges = findEditorDocMatches(doc, 'a');
+
+    expect(ranges.map(({ from, to }) => doc.textBetween(from, to))).toEqual(['a', 'a', 'a']);
+    expect(replaceAllEditorText(view.asEditorView, ranges, 'X')).toBe(true);
+    expect(editorDocPlainText(view.state.doc)).toBe('İX😀X\nX');
+  });
+
+  it('does not replace a range that crosses an inline note reference', () => {
+    const doc = supportedSchema.node('doc', null, [
+      supportedSchema.node('paragraph', null, [
+        supportedSchema.text('ab'),
+        supportedSchema.node('note_reference', { id: 'note-one', kind: 'footnote', label: '1' }),
+        supportedSchema.text('cd')
+      ])
+    ]);
+
+    expect(findEditorDocMatches(doc, 'b c')).toEqual([]);
+    expect(findEditorDocMatches(doc, 'bc')).toEqual([]);
+    expect(findEditorDocMatches(doc, 'cd').map(({ from, to }) => doc.textBetween(from, to))).toEqual(['cd']);
+  });
   it('does not match across paragraph boundaries', () => {
     const doc = supportedSchema.nodeFromJSON({
       type: 'doc',
@@ -1941,7 +1971,120 @@ describe('findEditorDocMatches', () => {
     expect(ranges[0].word).toBe('qwerty');
     expect(ranges[0].to).toBeGreaterThan(ranges[0].from);
   });
+
+  it('checks original UTF-8 bytes after empty blocks and preserves mixed marks on correction', () => {
+    const doc = supportedSchema.node('doc', null, [
+      supportedSchema.node('paragraph', null, [supportedSchema.text('é😀')]),
+      supportedSchema.node('paragraph'),
+      supportedSchema.node('paragraph', null, [
+        supportedSchema.text('x '),
+        supportedSchema.text('he', [supportedSchema.mark('italic')]),
+        supportedSchema.text('lo', [supportedSchema.mark('bold')]),
+        supportedSchema.text(' rest')
+      ])
+    ]);
+    const text = editorDocSpellText(doc);
+    const issue = { word: 'helo', byte_start: 10, byte_end: 14, suggestions: ['hello'] };
+    const [range] = mapSpellIssuesToEditorRanges(doc, [issue], text);
+
+    expect(text).toBe('é😀\n\nx helo rest');
+    expect(doc.textBetween(range.from, range.to)).toBe('helo');
+    expect(mapSpellIssuesToEditorRanges(doc, [issue], text.replace('\n\n', '\n'))).toEqual([]);
+    expect(mapSpellIssuesToEditorRanges(doc, [
+      { word: 'é', byte_start: 0, byte_end: 1 },
+      { ...issue, byte_end: 100 },
+      { ...issue, word: 'else' }
+    ], text)).toEqual([]);
+
+    const view = editingView(EditorState.create({ doc }));
+    expect(replaceEditorSpellIssue(view.asEditorView, range, 'hello')).toBe(true);
+    expect(editorDocSpellText(view.state.doc)).toBe('é😀\n\nx hello rest');
+    const corrected = view.state.doc.child(2);
+    expect(corrected.child(1).text).toBe('he');
+    expect(corrected.child(1).marks.map((mark) => mark.type.name)).toEqual(['italic']);
+    expect(corrected.child(2).text).toBe('llo');
+    expect(corrected.child(2).marks.map((mark) => mark.type.name)).toEqual(['bold']);
+    expect(replaceEditorSpellIssue(view.asEditorView, range, 'help')).toBe(false);
+
+    const editedMarks = EditorState.create({ doc }).tr.addMark(range.from, range.to, supportedSchema.mark('underline'));
+    const sameTextView = editingView(EditorState.create({ doc: editedMarks.doc }));
+    expect(editorDocSpellText(sameTextView.state.doc)).toBe(text);
+    expect(replaceEditorSpellIssue(sameTextView.asEditorView, range, 'help')).toBe(false);
+  });
+
+  it('uses the same text and positions inside table cells with note references', () => {
+    const doc = supportedSchema.node('doc', null, [
+      supportedSchema.node('table', null, [
+        supportedSchema.node('table_row', null, [
+          supportedSchema.node('table_cell', null, [supportedSchema.node('paragraph')]),
+          supportedSchema.node('table_cell', null, [supportedSchema.node('paragraph', null, [
+            supportedSchema.text('One'),
+            supportedSchema.node('note_reference', { id: 'note-one', kind: 'footnote', label: '1' }),
+            supportedSchema.text('helo')
+          ])])
+        ])
+      ])
+    ]);
+    const text = editorDocSpellText(doc);
+    expect(text).toBe('\nOne helo');
+    const ranges = mapSpellIssuesToEditorRanges(doc, [
+      { word: 'helo', byte_start: 5, byte_end: 9 },
+      { word: 'One helo', byte_start: 1, byte_end: 9 }
+    ], text);
+    expect(ranges).toHaveLength(1);
+    expect(doc.textBetween(ranges[0].from, ranges[0].to)).toBe('helo');
+  });
+
+  it('keeps a comment and link on a word when correction replaces every character', () => {
+    const marks = [
+      supportedSchema.mark('comment', { id: 'cmt-one' }),
+      supportedSchema.mark('link', { href: 'https://example.invalid' })
+    ];
+    const doc = supportedSchema.node('doc', null, [
+      supportedSchema.node('paragraph', null, [supportedSchema.text('foo', marks)])
+    ]);
+    const [range] = mapSpellIssuesToEditorRanges(doc, [{ word: 'foo', byte_start: 0, byte_end: 3 }], 'foo');
+    const view = editingView(EditorState.create({ doc }));
+
+    expect(replaceEditorSpellIssue(view.asEditorView, range, 'bar')).toBe(true);
+    expect(view.state.doc.textContent).toBe('bar');
+    expect(view.state.doc.firstChild?.firstChild?.marks.map((mark) => mark.type.name)).toEqual(['link', 'comment']);
+  });
+
+  it('uses the core word-count policy for a selected multilingual text range', () => {
+    const text = 'hello\u0085world こんにちは 한글 ก\u0E49';
+    const doc = supportedSchema.node('doc', null, [supportedSchema.node('paragraph', null, [supportedSchema.text(text)])]);
+    const state = EditorState.create({ doc, selection: TextSelection.create(doc, 1, 1 + text.length) });
+    expect(editorStateSelectionFormatting(state).selectionWordCount).toBe(10);
+  });
+
+  it('removes invalid text before a transaction can diverge from the core model', () => {
+    const doc = supportedSchema.node('doc', null, [supportedSchema.node('paragraph', null, [supportedSchema.text('abc')])]);
+    const state = EditorState.create({ doc });
+    const invalidOnly = state.tr.insertText('\f\u007F', 2);
+    sanitizeEditorTextTransaction(invalidOnly);
+    expect(invalidOnly.doc.eq(doc)).toBe(true);
+
+    const mixed = state.tr.insertText('😀\uFFFEx\f\uD800y', 2);
+    sanitizeEditorTextTransaction(mixed);
+    expect(mixed.doc.textContent).toBe('a😀xybc');
+  });
 });
+
+function editingView(state: EditorState) {
+  const view = {
+    editable: true,
+    state,
+    dispatch(transaction: Transaction) {
+      this.state = this.state.apply(transaction);
+    },
+    focus() {}
+  };
+  return {
+    asEditorView: view as unknown as Parameters<typeof replaceEditorSpellIssue>[0],
+    get state() { return view.state; }
+  };
+}
 
 function textRange(doc: ReturnType<typeof supportedSchema.nodeFromJSON>, text: string) {
   let range: { from: number; to: number } | undefined;

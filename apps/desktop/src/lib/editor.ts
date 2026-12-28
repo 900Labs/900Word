@@ -14,9 +14,10 @@ import {
   type EditorProjectedChange,
   type NoteKind
 } from './documentProjection';
+import { countWords } from './documentStats';
 import { findTextRanges, type FindRange } from './findReplace';
 import { supportedSchema } from './editorSchema';
-import { sanitizeBookmarkId, sanitizeEditorHref } from './editorSecurity';
+import { disallowedModelTextMatches, sanitizeBookmarkId, sanitizeEditorHref, sanitizeModelText } from './editorSecurity';
 import { smartTypingEnabled, smartTypingReplacement, type SmartTypingSettings } from './smartTyping';
 
 export type SupportedMarkName =
@@ -124,6 +125,7 @@ export interface EditorSpellIssue {
 export interface EditorSpellIssueRange extends EditorSpellIssue {
   from: number;
   to: number;
+  document: ProseMirrorNode;
 }
 
 export interface ImageResizeDragSnapshot {
@@ -180,12 +182,16 @@ export function createEditor(
       return spellDecorations.value;
     },
     handleTextInput(editorView, from, to, text) {
+      const safeText = sanitizeModelText(text);
+      if (text !== safeText && safeText.length === 0) {
+        return true;
+      }
       if (!options.trackChanges?.recording) {
         const smartTypingTransaction = smartTypingInputTransaction(
           editorView.state,
           from,
           to,
-          text,
+          safeText,
           options.smartTyping?.()
         );
         if (smartTypingTransaction) {
@@ -194,11 +200,15 @@ export function createEditor(
         }
       }
       if (!options.trackChanges?.recording) {
-        return false;
+        if (safeText === text) {
+          return false;
+        }
+        editorView.dispatch(editorView.state.tr.insertText(safeText, from, to).scrollIntoView());
+        return true;
       }
       const transaction = recordTextInsertionTransaction(
         editorView.state,
-        text,
+        safeText,
         { from, to, empty: from === to },
         options.trackChanges.author
       );
@@ -235,8 +245,13 @@ export function createEditor(
       editorView.dispatch(transaction.scrollIntoView());
       return true;
     },
-    handlePaste(editorView, event) {
+    transformPastedText: sanitizeModelText,
+    handlePaste(editorView, event, slice) {
       const text = event.clipboardData?.getData('text/plain') ?? '';
+      if (slice.size === 0 && text && !sanitizeModelText(text)) {
+        event.preventDefault();
+        return true;
+      }
       const transaction = pastePlainTextAsBlocksTransaction(editorView.state, text);
       if (!transaction) {
         return false;
@@ -264,12 +279,20 @@ export function createEditor(
       }
     },
     dispatchTransaction(transaction) {
+      const previousDocument = view.state.doc;
+      if (transaction.docChanged) {
+        sanitizeEditorTextTransaction(transaction);
+      }
       const nextState = view.state.apply(transaction);
+      const documentChanged = !previousDocument.eq(nextState.doc);
+      if (documentChanged) {
+        spellDecorations.value = DecorationSet.empty;
+      }
       view.updateState(nextState);
       if (transaction.selectionSet || transaction.getMeta(REFRESH_SELECTION_FORMATTING_META) === true) {
         options.onSelectionChange?.(snapshotEditorSelection(view));
       }
-      if (!transaction.docChanged) {
+      if (!documentChanged) {
         return;
       }
       onChange({
@@ -282,6 +305,40 @@ export function createEditor(
   spellDecorationStore.set(view, spellDecorations);
   options.onSelectionChange?.(snapshotEditorSelection(view));
   return view;
+}
+
+export function flushPendingEditorChanges(view: EditorView | undefined): void {
+  if (!view?.editable || view.isDestroyed) {
+    return;
+  }
+
+  // ProseMirror can queue a DOM change on blur before it dispatches the editor transaction.
+  // Its public API has no synchronous drain. Isolate the observer here and fail before saving
+  // or replacing a draft if a future version removes these methods.
+  const { domObserver } = view as EditorView & {
+    domObserver?: { forceFlush?: () => void; flush?: () => void };
+  };
+  if (typeof domObserver?.forceFlush !== 'function' || typeof domObserver.flush !== 'function') {
+    throw new Error('Pending editor changes could not be synchronized.');
+  }
+  domObserver.forceFlush();
+  domObserver.flush();
+}
+
+export function sanitizeEditorTextTransaction(transaction: Transaction): void {
+  const invalidPositions: number[] = [];
+  transaction.doc.descendants((node, pos) => {
+    if (node.isText) {
+      for (const match of disallowedModelTextMatches(node.text ?? '')) {
+        if (match.index !== undefined) {
+          invalidPositions.push(pos + match.index);
+        }
+      }
+    }
+  });
+  for (const position of invalidPositions.reverse()) {
+    transaction.delete(position, position + 1);
+  }
 }
 
 export function snapshotEditorSelection(view: EditorView): EditorSelectionSnapshot {
@@ -1719,7 +1776,7 @@ export function pastePlainTextAsBlocksTransaction(
     return undefined;
   }
 
-  const parsed = parsePlainTextBlocks(text);
+  const parsed = parsePlainTextBlocks(sanitizeModelText(text));
   if (parsed.length === 0) {
     return undefined;
   }
@@ -1811,14 +1868,72 @@ export function mapSpellIssuesToEditorRanges(
   issues: EditorSpellIssue[],
   plainText: string
 ): EditorSpellIssueRange[] {
+  if (issues.length === 0) {
+    return [];
+  }
+  const blocks = editorTextblocks(doc);
+  if (spellTextFromBlocks(blocks) !== plainText) {
+    return [];
+  }
+  const positions = spellBytePositions(blocks, issues);
   return issues
     .map((issue) => {
-      const start = utf8ByteOffsetToStringIndex(plainText, issue.byte_start);
-      const end = utf8ByteOffsetToStringIndex(plainText, issue.byte_end);
-      const range = mapPlainTextRangeInsideDoc(doc, start, end);
-      return range ? { ...issue, ...range } : undefined;
+      const from = positions.get(issue.byte_start);
+      const to = positions.get(issue.byte_end);
+      if (from === undefined || to === undefined || !textRangeMatches(doc, from, to, issue.word)) {
+        return undefined;
+      }
+      return { ...issue, from, to, document: doc };
     })
     .filter((issue): issue is EditorSpellIssueRange => issue !== undefined);
+}
+
+export function editorDocSpellText(doc: ProseMirrorNode): string {
+  return spellTextFromBlocks(editorTextblocks(doc));
+}
+
+export function replaceEditorSpellIssue(
+  view: EditorView | undefined,
+  issue: EditorSpellIssueRange,
+  suggestion: string
+): boolean {
+  if (!view?.editable || view.state.doc !== issue.document ||
+      !textRangeMatches(view.state.doc, issue.from, issue.to, issue.word)) {
+    return false;
+  }
+  const safeSuggestion = sanitizeModelText(suggestion);
+  if (!safeSuggestion || safeSuggestion === issue.word) {
+    return false;
+  }
+  // Keep the marks on unchanged characters, including when a word spans several text nodes.
+  const original = Array.from(issue.word);
+  const replacement = Array.from(safeSuggestion);
+  let from = issue.from;
+  let to = issue.to;
+  let start = 0;
+  let originalEnd = original.length;
+  let replacementEnd = replacement.length;
+  while (start < originalEnd && start < replacementEnd && original[start] === replacement[start]) {
+    from += original[start].length;
+    start += 1;
+  }
+  while (originalEnd > start && replacementEnd > start && original[originalEnd - 1] === replacement[replacementEnd - 1]) {
+    originalEnd -= 1;
+    replacementEnd -= 1;
+    to -= original[originalEnd].length;
+  }
+  const text = replacement.slice(start, replacementEnd).join('');
+  const transaction = view.state.tr;
+  if (text) {
+    const position = transaction.doc.resolve(from);
+    const neighbor = from < issue.to ? position.nodeAfter : position.nodeBefore;
+    transaction.replaceWith(from, to, supportedSchema.text(text, neighbor?.marks));
+  } else {
+    transaction.delete(from, to);
+  }
+  view.dispatch(transaction.scrollIntoView());
+  view.focus();
+  return true;
 }
 
 export function findEditorTextMatches(
@@ -1840,26 +1955,21 @@ export function findEditorDocMatches(
 
   const matches: EditorFindMatch[] = [];
   let documentTextIndex = 0;
-  doc.descendants((node, pos) => {
-    if (!node.isTextblock) {
-      return true;
-    }
-
-    const blockText = node.textContent;
-    for (const range of findTextRanges(blockText, query, caseSensitive)) {
-      const mapped = mapTextRangeInsideTextblock(node, pos, range.index, range.length);
-      if (mapped) {
+  for (const block of editorTextblocks(doc)) {
+    for (const range of findTextRanges(block.text, query, caseSensitive)) {
+      const from = block.from + range.index;
+      const to = from + range.length;
+      if (textRangeMatches(doc, from, to, block.text.slice(range.index, range.index + range.length))) {
         matches.push({
           index: documentTextIndex + range.index,
           length: range.length,
-          from: mapped.from,
-          to: mapped.to
+          from,
+          to
         });
       }
     }
-    documentTextIndex += blockText.length + 1;
-    return false;
-  });
+    documentTextIndex += block.text.length + 1;
+  }
 
   return matches;
 }
@@ -1932,7 +2042,7 @@ export function replaceEditorTextRange(
   to: number,
   replacement: string
 ): boolean {
-  if (!view) {
+  if (!view?.editable) {
     return false;
   }
 
@@ -1940,7 +2050,11 @@ export function replaceEditorTextRange(
     return false;
   }
 
-  view.dispatch(view.state.tr.insertText(replacement, from, to).scrollIntoView());
+  const safeReplacement = sanitizeModelText(replacement);
+  if (replacement && !safeReplacement) {
+    return false;
+  }
+  view.dispatch(view.state.tr.insertText(safeReplacement, from, to).scrollIntoView());
   view.focus();
   return true;
 }
@@ -1950,7 +2064,12 @@ export function replaceAllEditorText(
   ranges: EditorFindMatch[],
   replacement: string
 ): boolean {
-  if (!view || ranges.length === 0) {
+  if (!view?.editable || ranges.length === 0) {
+    return false;
+  }
+
+  const safeReplacement = sanitizeModelText(replacement);
+  if (replacement && !safeReplacement) {
     return false;
   }
 
@@ -1964,7 +2083,7 @@ export function replaceAllEditorText(
 
   let transaction = view.state.tr;
   for (const range of mappedRanges) {
-    transaction = transaction.insertText(replacement, range.from, range.to);
+    transaction = transaction.insertText(safeReplacement, range.from, range.to);
   }
   view.dispatch(transaction.scrollIntoView());
   view.focus();
@@ -3078,11 +3197,7 @@ function countSelectionWords(transaction: Transaction): number {
   if (transaction.selection.empty) {
     return 0;
   }
-  return transaction.doc
-    .textBetween(transaction.selection.from, transaction.selection.to, '\n', ' ')
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean).length;
+  return countWords(transaction.doc.textBetween(transaction.selection.from, transaction.selection.to, '\n'));
 }
 
 function assignDefinedParagraphAttrs(target: SupportedParagraphAttrs, attrs: SupportedParagraphAttrs) {
@@ -3102,48 +3217,55 @@ function assignDefinedParagraphAttrs(target: SupportedParagraphAttrs, attrs: Sup
   }
 }
 
-function mapPlainTextRangeInsideDoc(
-  doc: ProseMirrorNode,
-  fromIndex: number,
-  toIndex: number
-): { from: number; to: number } | undefined {
-  let documentTextIndex = 0;
-  let mapped: { from: number; to: number } | undefined;
-  doc.descendants((node, pos) => {
-    if (mapped || !node.isTextblock) {
-      return !mapped;
-    }
-
-    const blockText = node.textContent;
-    const blockStart = documentTextIndex;
-    const blockEnd = blockStart + blockText.length;
-    if (fromIndex >= blockStart && toIndex <= blockEnd) {
-      mapped = mapTextRangeInsideTextblock(node, pos, fromIndex - blockStart, toIndex - fromIndex);
-      return false;
-    }
-    documentTextIndex = blockEnd + 1;
-    return false;
-  });
-  return mapped;
+interface EditorTextblock {
+  text: string;
+  from: number;
 }
 
-function utf8ByteOffsetToStringIndex(text: string, byteOffset: number): number {
-  if (byteOffset <= 0) {
-    return 0;
-  }
-
-  const encoder = new TextEncoder();
-  let bytes = 0;
-  let index = 0;
-  for (const char of text) {
-    const nextBytes = bytes + encoder.encode(char).length;
-    if (nextBytes > byteOffset) {
-      return index;
+function editorTextblocks(doc: ProseMirrorNode): EditorTextblock[] {
+  const blocks: EditorTextblock[] = [];
+  doc.descendants((node, pos) => {
+    if (!node.isTextblock) {
+      return true;
     }
-    bytes = nextBytes;
-    index += char.length;
+    // Inside a textblock each supported inline atom occupies one editor position.
+    blocks.push({ text: node.textBetween(0, node.content.size, '', ' '), from: pos + 1 });
+    return false;
+  });
+  return blocks;
+}
+
+function spellTextFromBlocks(blocks: EditorTextblock[]): string {
+  return blocks.map((block) => block.text).join('\n');
+}
+
+function spellBytePositions(blocks: EditorTextblock[], issues: EditorSpellIssue[]): Map<number, number> {
+  const requestedOffsets = new Set(issues.flatMap((issue) => [issue.byte_start, issue.byte_end]));
+  const positions = new Map<number, number>();
+  let bytes = 0;
+  for (const block of blocks) {
+    let position = block.from;
+    for (const character of block.text) {
+      if (requestedOffsets.has(bytes)) {
+        positions.set(bytes, position);
+      }
+      bytes += utf8CharacterLength(character);
+      position += character.length;
+    }
+    if (requestedOffsets.has(bytes)) {
+      positions.set(bytes, position);
+    }
+    bytes += 1; // The newline between textblocks.
   }
-  return text.length;
+  return positions;
+}
+
+function utf8CharacterLength(character: string): number {
+  if (character.length === 2) {
+    return 4;
+  }
+  const codeUnit = character.charCodeAt(0);
+  return codeUnit < 0x80 ? 1 : codeUnit < 0x800 ? 2 : 3;
 }
 
 function compactTextStyleAttrs(attrs: SupportedTextStyleAttrs): Record<string, string | number> {
@@ -3196,36 +3318,12 @@ function textStyleAttrsNearSelection(
   return found;
 }
 
-function mapTextRangeInsideTextblock(
-  textblock: ProseMirrorNode,
-  textblockPos: number,
-  index: number,
-  length: number
-): { from: number; to: number } | undefined {
-  const end = index + length;
-  let textOffset = 0;
-  let from: number | undefined;
-  let to: number | undefined;
-
-  textblock.descendants((node, pos) => {
-    if (!node.isText) {
-      return true;
-    }
-
-    const text = node.text ?? '';
-    const nextOffset = textOffset + text.length;
-    if (from === undefined && index >= textOffset && index <= nextOffset) {
-      from = textblockPos + 1 + pos + (index - textOffset);
-    }
-    if (to === undefined && end >= textOffset && end <= nextOffset) {
-      to = textblockPos + 1 + pos + (end - textOffset);
-      return false;
-    }
-    textOffset = nextOffset;
-    return true;
-  });
-
-  return from === undefined || to === undefined ? undefined : { from, to };
+function textRangeMatches(doc: ProseMirrorNode, from: number, to: number, text: string): boolean {
+  if (from >= to || to - from !== text.length || !isValidDocumentRange(doc, from, to)) {
+    return false;
+  }
+  const start = doc.resolve(from);
+  return start.parent.isTextblock && start.sameParent(doc.resolve(to)) && doc.textBetween(from, to, '', () => '') === text;
 }
 
 function isValidDocumentRange(doc: ProseMirrorNode, from: number, to: number): boolean {

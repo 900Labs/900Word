@@ -1,19 +1,23 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
+  import { listen } from '@tauri-apps/api/event';
   import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import {
     addEditorCommentToSelection,
     createEditor,
     createEditorBookmarkId,
     createEditorCommentId,
     createEditorNoteId,
+    editorDocSpellText,
     editorTopLevelInsertionIndex,
     editTableStructure,
     findEditorTextMatches,
+    flushPendingEditorChanges,
     insertEditorNoteReference,
     insertTable as insertEditorTable,
     replaceAllEditorText,
+    replaceEditorSpellIssue,
     replaceEditorTextRange,
     removeEditorNoteReferenceFromDocument,
     removeEditorLink,
@@ -105,6 +109,7 @@
     type DocumentInspectorSavedStatus,
     type DocumentInspectorSummary
   } from './lib/documentInspector';
+  import { printIsolatedHtml, substitutionSummary, type PdfSubstitution } from './lib/printWorkflow';
   import {
     buildPdfExportOptions,
     type PdfExportOptions,
@@ -127,6 +132,7 @@
     type ToolbarActivationState
   } from './lib/toolbarActivation';
   import { buildTemplateCardMetadata } from './lib/creationWorkspace';
+  import { createDraftWorkflow, type DraftDecision } from './lib/draftWorkflow';
 
   interface SpellIssue {
     word: string;
@@ -144,6 +150,8 @@
 
   interface ExportFileResult {
     format: string;
+    warnings: PdfSubstitution[];
+    encoding_replacement_count: number;
     byte_len: number;
   }
 
@@ -185,8 +193,10 @@
   interface DocumentFileState {
     has_current_path: boolean;
     dirty: boolean;
+    overwrite_protected: boolean;
     recent_documents: RecentDocumentSummary[];
     recovery_documents: RecoveryDocumentSummary[];
+    recovery_warning: string | null;
   }
 
   interface TemplateSummary {
@@ -327,8 +337,10 @@
   let fileState = $state<DocumentFileState>({
     has_current_path: false,
     dirty: false,
+    overwrite_protected: false,
     recent_documents: [],
-    recovery_documents: []
+    recovery_documents: [],
+    recovery_warning: null
   });
   let templates = $state<TemplateSummary[]>([]);
   let selectedTemplateId = $state('blank');
@@ -433,7 +445,7 @@
   );
   let canSaveUserTemplate = $derived(userTemplateName.trim().length > 0);
   const shortcutPlatform = shortcutPlatformFromNavigator();
-  let documentState: DocumentState | undefined;
+  let documentState = $state.raw<DocumentState | undefined>(undefined);
   let editorEditable = $derived(documentState ? canEditProjectedDocument(documentState) : false);
   let commentThreads = $derived(sortedCommentThreads(documentState));
   let noteSummaries = $derived(noteSummariesInDocument(documentState));
@@ -536,6 +548,13 @@
   let editorSyncQueue = Promise.resolve();
   let editorLoadGeneration = 0;
   let editorSyncError: string | null = null;
+  let extraEditorCommand: DocumentCommand | undefined;
+  let spellCheckRequestId = 0;
+  let documentActionBusy = $state(false);
+  let documentActionFocusTarget: HTMLElement | null = null;
+  let restoreDocumentActionSelection: (() => boolean) | undefined;
+  let draftDialog: HTMLDialogElement;
+  let resolveDraftDecision: ((choice: DraftDecision) => void) | undefined;
   let tableRows = $state(2);
   let tableColumns = $state(2);
   let lastEditorSelection = $state<EditorSelectionSnapshot | undefined>();
@@ -543,17 +562,131 @@
   let editorIsEmpty = $state(true);
   let editorHost: HTMLDivElement;
   let printFrame: HTMLIFrameElement;
+  let sharingDialog: HTMLDialogElement;
+  let pdfWarning = $state('');
   let findInput = $state<HTMLInputElement | undefined>();
   let replaceInput = $state<HTMLInputElement | undefined>();
   let commentBodyInput = $state<HTMLTextAreaElement | undefined>();
   let linkInput = $state<HTMLInputElement | undefined>();
   let mainMenuRoot = $state<HTMLElement | undefined>();
   let linkToolsRoot = $state<HTMLDivElement | undefined>();
-  let view: ReturnType<typeof createEditor> | undefined;
+  let view = $state.raw<ReturnType<typeof createEditor> | undefined>(undefined);
   const toolbarActivationState: ToolbarActivationState = { pointerCommandHandled: false };
+  const draftWorkflow = createDraftWorkflow({
+    drainEdits: drainEditorSyncQueue,
+    hasUnsavedChanges: () => fileState.dirty || editorSyncError !== null,
+    decide: askDraftDecision,
+    save: saveDraft,
+    setBusy: setDocumentActionBusy
+  });
 
-  async function newDocument(openEditor = true) {
-    await waitForEditorSync();
+  $effect(() => {
+    const editable = editorEditable;
+    const editorLabel = tr('documentEditor');
+    view?.setProps({
+      attributes: {
+        role: 'textbox',
+        'aria-label': editorLabel,
+        'aria-multiline': 'true',
+        'aria-readonly': String(!editable),
+        spellcheck: 'true',
+        autocapitalize: 'sentences'
+      }
+    });
+  });
+
+  $effect(() => {
+    settings.language_tag;
+    untrack(clearSpellDecorations);
+  });
+
+  function setDocumentActionBusy(busy: boolean) {
+    if (busy === documentActionBusy) {
+      return;
+    }
+    if (busy) {
+      documentActionFocusTarget = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const currentView = view;
+      const editorDocument = currentView?.state.doc;
+      const selection = snapshotEditorDomSelection(currentView) ?? lastEditorSelection;
+      restoreDocumentActionSelection = () => {
+        if (!currentView || view !== currentView || view.state.doc !== editorDocument ||
+            activeView !== 'editor' || !selection || selection.empty) {
+          return false;
+        }
+        restoreEditorSelection(currentView, selection);
+        currentView.focus();
+        return true;
+      };
+    }
+    documentActionBusy = busy;
+    if (!busy) {
+      const target = documentActionFocusTarget;
+      const restoreSelection = restoreDocumentActionSelection;
+      documentActionFocusTarget = null;
+      restoreDocumentActionSelection = undefined;
+      void tick().then(() => {
+        requestAnimationFrame(() => {
+          if (documentActionBusy || document.querySelector('dialog[open]') ||
+              restoreSelection?.() || document.activeElement !== document.body) {
+            return;
+          }
+          if (target?.isConnected && target.getClientRects().length > 0) {
+            target.focus({ preventScroll: true });
+          } else if (activeView === 'editor') {
+            view?.focus();
+          }
+        });
+      });
+    }
+  }
+
+  function askDraftDecision(): Promise<DraftDecision> {
+    draftDialog.returnValue = 'cancel';
+    draftDialog.showModal();
+    draftDialog.querySelector<HTMLButtonElement>('[value="cancel"]')?.focus();
+    return new Promise((resolve) => {
+      resolveDraftDecision = resolve;
+    });
+  }
+
+  function finishDraftDecision() {
+    const choice = draftDialog.returnValue;
+    resolveDraftDecision?.(choice === 'save' || choice === 'discard' ? choice : 'cancel');
+    resolveDraftDecision = undefined;
+  }
+
+  function navigateDecision(event: KeyboardEvent) {
+    if (event.key !== 'Tab') {
+      return;
+    }
+    const dialog = event.currentTarget;
+    if (!(dialog instanceof HTMLDialogElement)) return;
+    const buttons = Array.from(dialog.querySelectorAll('button'));
+    const current = buttons.findIndex((button) => button === document.activeElement);
+    const next = current === -1 ? (event.shiftKey ? buttons.length - 1 : 0) :
+      wrapIndex(current + (event.shiftKey ? -1 : 1), buttons.length);
+    event.preventDefault();
+    buttons[next]?.focus();
+  }
+
+  async function replaceCurrentDocument(action: () => Promise<void>) {
+    return draftWorkflow.transition(async () => {
+      if (!await draftWorkflow.allowReplacement()) {
+        return false;
+      }
+      await action();
+      return true;
+    });
+  }
+
+  function guardDocumentMutation<Args extends unknown[]>(action: (...args: Args) => Promise<void>) {
+    return async (...args: Args) => {
+      await draftWorkflow.mutate(() => action(...args)).catch(setStatusFromError);
+    };
+  }
+
+  async function loadNewDocument(openEditor: boolean) {
     const document = await invoke<DocumentState>('new_document');
     await loadDocumentIntoEditor(document, '');
     await refreshFileState();
@@ -562,19 +695,24 @@
     }
   }
 
-  async function newDocumentFromTemplate() {
-    await waitForEditorSync();
-    const document = await invoke<DocumentState>('new_document_from_template', {
-      templateId: selectedTemplateId
-    });
-    await loadDocumentIntoEditor(document, tr('templateLoaded'));
-    await refreshFileState();
-    activeView = 'editor';
+  async function newDocument() {
+    await replaceCurrentDocument(() => loadNewDocument(true)).catch(setStatusFromError);
   }
 
-  async function newDocumentFromTemplateId(templateId: string) {
-    selectedTemplateId = templateId;
-    await newDocumentFromTemplate();
+  async function newDocumentFromTemplate(templateId = selectedTemplateId) {
+    await replaceCurrentDocument(async () => {
+      const document = await invoke<DocumentState>('new_document_from_template', { templateId });
+      await loadDocumentIntoEditor(document, tr('templateLoaded'));
+      await refreshFileState();
+      selectedTemplateId = templateId;
+      activeView = 'editor';
+    }).catch(setStatusFromError);
+  }
+
+  async function requestDocumentExit(action: 'close' | 'quit') {
+    await replaceCurrentDocument(async () => {
+      await invoke('complete_document_exit', { action });
+    }).catch(setStatusFromError);
   }
 
   async function refreshTemplates(preferredTemplateId = selectedTemplateId) {
@@ -587,7 +725,7 @@
     }
   }
 
-  async function saveCurrentDocumentAsTemplate() {
+  const saveCurrentDocumentAsTemplate = guardDocumentMutation(async () => {
     if (!canSaveUserTemplate) {
       return;
     }
@@ -602,7 +740,7 @@
     } catch {
       status = tr('templateSaveFailed');
     }
-  }
+  });
 
   async function deleteSelectedUserTemplate() {
     if (!selectedTemplate?.deletable) {
@@ -623,6 +761,7 @@
     editorLoadGeneration += 1;
     editorSyncQueue = Promise.resolve();
     editorSyncError = null;
+    spellCheckRequestId += 1;
     documentState = document;
     if (activeCommentId && !document.comments?.[activeCommentId]) {
       activeCommentId = null;
@@ -649,16 +788,19 @@
     firstHeaderText = pageRegionToText(pageRegions.first_header);
     firstFooterText = pageRegionToText(pageRegions.first_footer);
     differentFirstPage = Boolean(pageRegions.different_first_page);
-    stats = await invoke<CoreDocumentStats>('get_document_stats');
     projectionWarnings = collectDocumentWarnings(document);
     spellIssues = [];
     spellIssueRanges = [];
     spellPopover = null;
-    const editable = canEditProjectedDocument(document);
-    status = editable ? nextStatus : tr('editorReadOnly');
+    activeSpellIssueKey = null;
+    lastSpellCheckDictionary = '';
+    lastSpellCheckWarnings = [];
+    ignoredSpellInstances = new Set();
+    lastEditorSelection = undefined;
+    status = nextStatus;
     view?.destroy();
     view = createEditor(editorHost, document, handleEditorChange, {
-      editable,
+      editable: editorEditable,
       trackChanges: {
         recording: Boolean(document.track_changes?.recording),
         author: localTrackedChangeAuthor
@@ -672,6 +814,7 @@
     });
     refreshSelectionFormatting();
     refreshFindState();
+    await refreshDocumentStats();
   }
 
   function handleEditorChange(change: EditorProjectedChange) {
@@ -683,10 +826,10 @@
     refreshFindState();
     clearSpellDecorations();
     refreshSelectionFormatting();
-    editorSyncError = null;
     const generation = editorLoadGeneration;
+    const additionalCommand = extraEditorCommand;
     editorSyncQueue = editorSyncQueue
-      .then(() => syncEditorChange(change, generation))
+      .then(() => syncEditorChange(change, generation, additionalCommand))
       .then(() => {
         editorSyncError = null;
       })
@@ -696,25 +839,24 @@
       });
   }
 
-  async function syncEditorChange(change: EditorProjectedChange, generation: number) {
-    if (!documentState || !canEditProjectedDocument(documentState)) {
+  async function syncEditorChange(
+    change: EditorProjectedChange,
+    generation: number,
+    additionalCommand: DocumentCommand | undefined
+  ) {
+    if (generation !== editorLoadGeneration || !documentState || !editorEditable) {
       return;
     }
 
     const commands = buildEditorSyncCommands(documentState, change.blocks);
+    if (additionalCommand) {
+      commands.push(additionalCommand);
+    }
     if (commands.length === 0) {
       return;
     }
 
-    let nextDocument = documentState;
-    for (const command of commands) {
-      if (generation !== editorLoadGeneration) {
-        return;
-      }
-      nextDocument = await invoke<DocumentState>('apply_document_command', {
-        command
-      });
-    }
+    const nextDocument = await invoke<DocumentState>('apply_document_commands', { commands });
     if (generation !== editorLoadGeneration) {
       return;
     }
@@ -723,22 +865,48 @@
     linkTargets = documentLinkTargets(nextDocument);
     projectionWarnings = collectDocumentWarnings(nextDocument);
     fileState = { ...fileState, dirty: true };
-    stats = await invoke<CoreDocumentStats>('get_document_stats');
+    await refreshDocumentStats();
+  }
+
+  function applyEditorEditWithCommand(command: DocumentCommand, applyEdit: () => boolean) {
+    extraEditorCommand = command;
+    try {
+      return applyEdit();
+    } finally {
+      extraEditorCommand = undefined;
+    }
+  }
+
+  async function refreshDocumentStats() {
+    try {
+      stats = await invoke<CoreDocumentStats>('get_document_stats');
+    } catch (error) {
+      setStatusFromError(error);
+    }
   }
 
   async function refreshFileState() {
     fileState = await invoke<DocumentFileState>('get_document_file_state');
   }
 
+  async function drainEditorSyncQueue() {
+    flushPendingEditorChanges(view);
+    let pending: Promise<void>;
+    do {
+      pending = editorSyncQueue;
+      await pending;
+      flushPendingEditorChanges(view);
+    } while (pending !== editorSyncQueue);
+  }
+
   async function waitForEditorSync() {
-    await editorSyncQueue;
+    await drainEditorSyncQueue();
     if (editorSyncError) {
       throw new Error(editorSyncError);
     }
   }
 
   async function openDocumentAtPath(path: string) {
-    await waitForEditorSync();
     const isDocx = path.trim().toLocaleLowerCase().endsWith('.docx');
     const document = await invoke<DocumentState>(isDocx ? 'open_docx_document' : 'open_document', {
       path
@@ -749,59 +917,63 @@
   }
 
   async function openDocumentWithDialog() {
-    const selected = await openDialog({
-      multiple: false,
-      filters: documentFileFilters
-    });
-    if (typeof selected !== 'string') {
-      return;
-    }
-    await openDocumentAtPath(selected);
+    await draftWorkflow.transition(async () => {
+      const selected = await openDialog({
+        multiple: false,
+        filters: documentFileFilters
+      });
+      if (typeof selected !== 'string' || !await draftWorkflow.allowReplacement()) {
+        return false;
+      }
+      await openDocumentAtPath(selected);
+      return true;
+    }).catch(setStatusFromError);
   }
 
   async function openRecentDocument(token: string) {
+    await replaceCurrentDocument(async () => {
+      const document = await invoke<DocumentState>('open_recent_document', { token });
+      await loadDocumentIntoEditor(document, tr('documentOpened'));
+      await refreshFileState();
+      activeView = 'editor';
+    }).catch(setStatusFromError);
+  }
+
+  async function saveDraft(saveAs = false): Promise<boolean> {
     await waitForEditorSync();
-    const document = await invoke<DocumentState>('open_recent_document', {
-      token
-    });
-    await loadDocumentIntoEditor(document, tr('documentOpened'));
-    await refreshFileState();
-    activeView = 'editor';
+    if (saveAs || !fileState.has_current_path || fileState.overwrite_protected) {
+      const selected = await saveDialog({
+        defaultPath: defaultDocumentFileName(),
+        filters: odtFileFilters
+      });
+      if (!selected) {
+        return false;
+      }
+      fileState = await invoke<DocumentFileState>('save_document_as', { path: selected });
+      status = tr('documentSavedAs');
+    } else {
+      fileState = await invoke<DocumentFileState>('save_document');
+      status = tr('documentSaved');
+    }
+    return true;
   }
 
   async function saveCurrentDocument() {
-    await waitForEditorSync();
-    fileState = await invoke<DocumentFileState>('save_document');
-    status = tr('documentSaved');
-  }
-
-  async function saveDocumentAsPath(path: string) {
-    await waitForEditorSync();
-    fileState = await invoke<DocumentFileState>('save_document_as', {
-      path
-    });
-    status = tr('documentSavedAs');
+    await draftWorkflow.mutate(() => saveDraft());
   }
 
   async function saveDocumentAsWithDialog() {
-    const selected = await saveDialog({
-      defaultPath: defaultDocumentFileName(),
-      filters: odtFileFilters
-    });
-    if (!selected) {
-      return;
-    }
-    await saveDocumentAsPath(selected);
+    await draftWorkflow.mutate(() => saveDraft(true));
   }
 
-  async function autosaveDocument() {
+  const autosaveDocument = guardDocumentMutation(async () => {
     await waitForEditorSync();
     await invoke<RecoveryDocumentSummary>('autosave_document');
     await refreshFileState();
     status = tr('autosaveUpdated');
-  }
+  });
 
-  async function insertImageWithDialog() {
+  const insertImageWithDialog = guardDocumentMutation(async () => {
     if (!editorEditable) {
       status = tr('editorReadOnly');
       return;
@@ -830,25 +1002,24 @@
     } catch (error) {
       setStatusFromError(error);
     }
-  }
+  });
 
   async function recoverDocument(token: string) {
-    await waitForEditorSync();
-    const document = await invoke<DocumentState>('recover_document', {
-      token
-    });
-    await loadDocumentIntoEditor(document, tr('recoveryOpened'));
-    await refreshFileState();
-    activeView = 'editor';
+    await replaceCurrentDocument(async () => {
+      const document = await invoke<DocumentState>('recover_document', { token });
+      await loadDocumentIntoEditor(document, tr('recoveryOpened'));
+      await refreshFileState();
+      activeView = 'editor';
+    }).catch(setStatusFromError);
   }
 
-  async function discardRecovery(token: string) {
+  const discardRecovery = guardDocumentMutation(async (token: string) => {
     await invoke('discard_recovery', {
       token
     });
     await refreshFileState();
     status = tr('recoveryDiscarded');
-  }
+  });
 
   async function loadShellState() {
     settings = await invoke<Settings>('get_settings');
@@ -1032,108 +1203,89 @@
     }
   }
 
-  async function exportText() {
-    try {
-      const path = await chooseExportPath('txt');
-      if (!path) {
-        return;
-      }
-      await waitForEditorSync();
-      const result = await invoke<ExportFileResult>('export_txt_to_path', {
-        path
-      });
-      status = tr('exportTxtSaved', { bytes: result.byte_len });
-    } catch (error) {
-      setStatusFromError(error);
-    }
-  }
-
-  async function exportHtml() {
-    try {
-      const path = await chooseExportPath('html');
-      if (!path) {
-        return;
-      }
-      await waitForEditorSync();
-      const result = await invoke<ExportFileResult>('export_html_to_path', {
-        path
-      });
-      status = tr('exportHtmlSaved', { bytes: result.byte_len });
-    } catch (error) {
-      setStatusFromError(error);
-    }
-  }
-
-  async function exportPdf() {
-    try {
-      const options = pdfExportOptions();
-      if (!options) {
-        status = tr('exportPdfInvalidRange');
-        return;
-      }
-      const path = await chooseExportPath('pdf');
-      if (!path) {
-        return;
-      }
-      await waitForEditorSync();
-      const result = await invoke<ExportFileResult>('export_pdf_to_path', {
-        path,
-        options
-      });
-      status = tr('exportPdfSaved', { bytes: result.byte_len });
-    } catch (error) {
-      setStatusFromError(error);
-    }
+  async function showSharingDialog(warning = '') {
+    pdfWarning = warning;
+    await tick();
+    sharingDialog.returnValue = 'cancel';
+    const closed = new Promise<boolean>((resolve) => {
+      sharingDialog.addEventListener('close', () => resolve(sharingDialog.returnValue === 'continue'), { once: true });
+    });
+    sharingDialog.showModal();
+    sharingDialog.querySelector('button')?.focus();
+    return closed;
   }
 
   function pdfExportOptions(): PdfExportOptions | null {
     return buildPdfExportOptions(pdfPageRangeMode, pdfPageStartInput, pdfPageEndInput);
   }
 
-  async function exportDocx() {
+  const exportSuccess: Record<ExportFormat, UiStringKey> = {
+    txt: 'exportTxtSaved', html: 'exportHtmlSaved', docx: 'exportDocxSaved', pdf: 'exportPdfSaved'
+  };
+
+  async function shareDocument(format: ExportFormat | 'print') {
     try {
-      const path = await chooseExportPath('docx');
-      if (!path) {
-        return;
-      }
-      await waitForEditorSync();
-      const result = await invoke<ExportFileResult>('export_docx_to_path', {
-        path
+      await draftWorkflow.mutate(async () => {
+        pdfWarning = '';
+        const options = format === 'pdf' ? pdfExportOptions() : {};
+        if (!options) {
+          status = tr('exportPdfInvalidRange');
+          return;
+        }
+        await waitForEditorSync();
+        if (trackedChanges.some((change) => change.kind === 'deletion') && !await showSharingDialog()) {
+          return;
+        }
+        if (format === 'print') {
+          const html = await invoke<string | null>('print_document');
+          if (html !== null) await printIsolatedHtml(printFrame, html);
+          status = tr('printPrepared');
+          return;
+        }
+        const path = await chooseExportPath(format);
+        if (!path) return;
+        const result = await invoke<ExportFileResult>(`export_${format}_to_path`,
+          format === 'pdf' ? { path, options } : { path });
+        status = tr(exportSuccess[format], { bytes: result.byte_len });
+        if (format === 'pdf' && result.encoding_replacement_count > 0) {
+          const { examples } = substitutionSummary(result.warnings);
+          await showSharingDialog(tr('pdfReplacements', { count: result.encoding_replacement_count, examples }));
+        }
       });
-      status = tr('exportDocxSaved', { bytes: result.byte_len });
     } catch (error) {
-      setStatusFromError(error);
+      if (String(error) === 'print preview already open') status = tr('closePrintPreview');
+      else if ((error instanceof Error && error.message === 'print unavailable') || error === 'print unavailable') {
+        status = tr('printUnavailable');
+      } else setStatusFromError(error);
     }
   }
 
-  async function runExportPdfShortcut() {
-    await exportPdf();
-  }
-
-  async function printDocument() {
-    try {
-      await waitForEditorSync();
-      const html = await invoke<string>('prepare_print_html');
-      printFrame.srcdoc = html;
-      await new Promise((resolve) => window.setTimeout(resolve, 75));
-      printFrame.contentWindow?.focus();
-      printFrame.contentWindow?.print();
-      status = tr('printPrepared');
-    } catch (error) {
-      setStatusFromError(error);
-    }
-  }
+  const exportText = () => shareDocument('txt');
+  const exportHtml = () => shareDocument('html');
+  const exportPdf = () => shareDocument('pdf');
+  const exportDocx = () => shareDocument('docx');
+  const printDocument = () => shareDocument('print');
 
   async function checkSpelling() {
+    const activeEditor = view;
+    if (!activeEditor) {
+      return false;
+    }
+    const editorDocument = activeEditor.state.doc;
+    const text = editorDocSpellText(editorDocument);
+    const languageTag = settings.language_tag;
+    const requestId = ++spellCheckRequestId;
+    const isCurrent = () => requestId === spellCheckRequestId && view === activeEditor &&
+      view.state.doc === editorDocument && settings.language_tag === languageTag;
     try {
-      const result = await invoke<SpellCheckResult>('check_spelling', {
-        text: plainText,
-        languageTag: settings.language_tag
-      });
+      const result = await invoke<SpellCheckResult>('check_spelling', { text, languageTag });
+      if (!isCurrent()) {
+        return false;
+      }
       lastSpellCheckDictionary = result.dictionary_display_name;
       lastSpellCheckWarnings = result.warnings;
       spellIssues = result.issues.filter((issue) => !spellIssueIgnored(issue));
-      spellIssueRanges = setEditorSpellIssues(view, spellIssues, plainText);
+      spellIssueRanges = setEditorSpellIssues(activeEditor, spellIssues, text);
       syncActiveSpellIssue(spellIssueRanges);
       spellPopover = null;
       if (result.warnings.length > 0) {
@@ -1144,25 +1296,30 @@
             ? tr('statusNoSpellingIssues')
             : tr('spellIssueCount', { count: spellIssues.length });
       }
+      return true;
     } catch (error) {
-      setStatusFromError(error);
+      if (isCurrent()) {
+        setStatusFromError(error);
+      }
+      return false;
     }
   }
 
   async function runSpellingPanelCheck() {
     spellingPanelOpen = true;
     activeView = 'editor';
-    await checkSpelling();
-    if (activeSpellIssue) {
+    if (await checkSpelling() && activeSpellIssue) {
       jumpToSpellIssue(activeSpellIssue);
     }
   }
 
   function clearSpellDecorations() {
+    spellCheckRequestId += 1;
     spellIssues = [];
-    spellIssueRanges = setEditorSpellIssues(view, [], plainText);
+    spellIssueRanges = setEditorSpellIssues(view, [], '');
     spellPopover = null;
     activeSpellIssueKey = null;
+    lastSpellCheckDictionary = '';
     lastSpellCheckWarnings = [];
     ignoredSpellInstances = new Set();
   }
@@ -1202,14 +1359,18 @@
   }
 
   async function replaceSpellIssue(suggestion: string, issue = spellPopover?.issue ?? activeSpellIssue) {
-    if (!issue) {
+    if (!issue || !editorEditable) {
       return;
     }
-    if (replaceEditorTextRange(view, issue.from, issue.to, suggestion)) {
+    if (replaceEditorSpellIssue(view, issue, suggestion)) {
       spellPopover = null;
       status = tr('spellingSuggestionApplied');
-      await waitForEditorSync();
-      await checkSpelling();
+      try {
+        await waitForEditorSync();
+        await checkSpelling();
+      } catch (error) {
+        setStatusFromError(error);
+      }
     }
   }
 
@@ -1253,7 +1414,7 @@
 
   function refreshVisibleSpellIssues() {
     spellIssues = spellIssues.filter((issue) => !spellIssueIgnored(issue));
-    spellIssueRanges = setEditorSpellIssues(view, spellIssues, plainText);
+    spellIssueRanges = view ? setEditorSpellIssues(view, spellIssues, editorDocSpellText(view.state.doc)) : [];
     syncActiveSpellIssue(spellIssueRanges);
     spellPopover = null;
   }
@@ -1515,7 +1676,7 @@
     editorHasStarted = true;
   }
 
-  async function updateStyleFromSelection() {
+  const updateStyleFromSelection = guardDocumentMutation(async () => {
     if (!editorEditable || !documentState) {
       status = tr('editorReadOnly');
       return;
@@ -1553,7 +1714,7 @@
     } catch (error) {
       setStatusFromError(error);
     }
-  }
+  });
 
   function paragraphAttrsToWordCoreFormat(attrs: SupportedParagraphAttrs) {
     const format: Record<string, string | number | null> = {};
@@ -1680,7 +1841,7 @@
       : tr('paragraphUnchanged');
   }
 
-  async function insertOrUpdateTableOfContents() {
+  const insertOrUpdateTableOfContents = guardDocumentMutation(async () => {
     if (!documentState) {
       return;
     }
@@ -1705,7 +1866,7 @@
     } catch (error) {
       setStatusFromError(error);
     }
-  }
+  });
 
   function tableOfContentsBlockIndex(document: DocumentState): number {
     return document.sections[0]?.blocks.findIndex((block) => block.type === 'TableOfContents') ?? -1;
@@ -1793,7 +1954,7 @@
     status = changed ? tr('linkRemoved') : tr('linkUnchanged');
   }
 
-  async function insertNote(kind: NoteKind) {
+  const insertNote = guardDocumentMutation(async (kind: NoteKind) => {
     if (!editorEditable) {
       status = tr('editorReadOnly');
       return;
@@ -1815,30 +1976,27 @@
 
     const id = createEditorNoteId();
     const label = nextNoteLabel(kind);
-    if (!insertEditorNoteReference(view, id, kind, label, lastEditorSelection)) {
+    if (!applyEditorEditWithCommand(
+      { type: 'add_note', id, kind, body },
+      () => insertEditorNoteReference(view, id, kind, label, lastEditorSelection)
+    )) {
       status = tr('noteInsertionUnavailable');
       return;
     }
 
     try {
       await waitForEditorSync();
-      const document = await invoke<DocumentState>('apply_document_command', {
-        command: {
-          type: 'add_note',
-          id,
-          kind,
-          body
-        }
-      });
-      await loadDocumentIntoEditor(document, kind === 'footnote' ? tr('footnoteInserted') : tr('endnoteInserted'));
-      await refreshFileState();
+      status = kind === 'footnote' ? tr('footnoteInserted') : tr('endnoteInserted');
+      if (!settings.low_resource) {
+        notesPanelOpen = true;
+      }
     } catch (error) {
       if (removeEditorNoteReferenceFromDocument(view, id)) {
         await waitForEditorSync().catch(() => undefined);
       }
       setStatusFromError(error);
     }
-  }
+  });
 
   function nextNoteLabel(kind: NoteKind) {
     return nextNoteLabelInDocument(documentState, kind);
@@ -1848,7 +2006,7 @@
     return note.kind === 'footnote' ? tr('insertFootnote') : tr('insertEndnote');
   }
 
-  async function addCommentToSelection() {
+  const addCommentToSelection = guardDocumentMutation(async () => {
     if (!editorEditable) {
       status = tr('editorReadOnly');
       return;
@@ -1870,32 +2028,26 @@
     }
 
     const id = createEditorCommentId();
-    if (!addEditorCommentToSelection(view, id, lastEditorSelection)) {
+    if (!applyEditorEditWithCommand(
+      { type: 'add_comment', id, author: localCommentAuthor, body },
+      () => addEditorCommentToSelection(view, id, lastEditorSelection)
+    )) {
       status = tr('commentSelectionRequired');
       return;
     }
 
     try {
       await waitForEditorSync();
-      const document = await invoke<DocumentState>('apply_document_command', {
-        command: {
-          type: 'add_comment',
-          id,
-          author: localCommentAuthor,
-          body
-        }
-      });
       newCommentBody = '';
       activeCommentId = id;
       commentsPanelOpen = true;
-      await loadDocumentIntoEditor(document, tr('commentAdded'));
-      await refreshFileState();
+      status = tr('commentAdded');
     } catch (error) {
       removeEditorCommentFromDocument(view, id);
       await waitForEditorSync().catch(() => undefined);
       setStatusFromError(error);
     }
-  }
+  });
 
   async function openCommentsPanelForShortcut() {
     if (!editorEditable && commentThreads.length === 0) {
@@ -1915,7 +2067,11 @@
     }
   }
 
-  async function setCommentResolved(comment: CommentThread, resolved: boolean) {
+  const setCommentResolved = guardDocumentMutation(async (comment: CommentThread, resolved: boolean) => {
+    if (!editorEditable) {
+      status = tr('editorReadOnly');
+      return;
+    }
     try {
       await waitForEditorSync();
       const document = await invoke<DocumentState>('apply_document_command', {
@@ -1931,9 +2087,13 @@
     } catch (error) {
       setStatusFromError(error);
     }
-  }
+  });
 
-  async function deleteComment(comment: CommentThread) {
+  const deleteComment = guardDocumentMutation(async (comment: CommentThread) => {
+    if (!editorEditable) {
+      status = tr('editorReadOnly');
+      return;
+    }
     try {
       await waitForEditorSync();
       const document = await invoke<DocumentState>('apply_document_command', {
@@ -1948,7 +2108,7 @@
     } catch (error) {
       setStatusFromError(error);
     }
-  }
+  });
 
   function jumpToComment(comment: CommentThread) {
     activeView = 'editor';
@@ -1968,7 +2128,7 @@
     jumpToComment(filteredCommentThreads[nextIndex]);
   }
 
-  async function setTrackChangesRecording(enabled: boolean) {
+  const setTrackChangesRecording = guardDocumentMutation(async (enabled: boolean) => {
     if (!documentState || !editorEditable) {
       status = tr('editorReadOnly');
       return;
@@ -1987,7 +2147,7 @@
     } catch (error) {
       setStatusFromError(error);
     }
-  }
+  });
 
   async function acceptTrackedChange(change: TrackedChangeSummary) {
     await resolveTrackedChangeCommand({ type: 'accept_tracked_change', id: change.id }, tr('trackedChangeAccepted'));
@@ -2005,7 +2165,7 @@
     await resolveTrackedChangeCommand({ type: 'reject_all_tracked_changes' }, tr('allTrackedChangesRejected'));
   }
 
-  async function resolveTrackedChangeCommand(command: DocumentCommand, nextStatus: string) {
+  const resolveTrackedChangeCommand = guardDocumentMutation(async (command: DocumentCommand, nextStatus: string) => {
     if (!documentState || !editorEditable) {
       status = tr('editorReadOnly');
       return;
@@ -2025,7 +2185,7 @@
     } catch (error) {
       setStatusFromError(error);
     }
-  }
+  });
 
   function jumpToTrackedChange(change: TrackedChangeSummary) {
     activeView = 'editor';
@@ -2124,7 +2284,11 @@
     }
   }
 
-  async function undoDocument() {
+  const undoDocument = guardDocumentMutation(async () => {
+    if (!editorEditable) {
+      status = tr('editorReadOnly');
+      return;
+    }
     try {
       await waitForEditorSync();
       const document = await invoke<DocumentState>('undo');
@@ -2133,9 +2297,13 @@
     } catch (error) {
       setStatusFromError(error);
     }
-  }
+  });
 
-  async function redoDocument() {
+  const redoDocument = guardDocumentMutation(async () => {
+    if (!editorEditable) {
+      status = tr('editorReadOnly');
+      return;
+    }
     try {
       await waitForEditorSync();
       const document = await invoke<DocumentState>('redo');
@@ -2144,7 +2312,7 @@
     } catch (error) {
       setStatusFromError(error);
     }
-  }
+  });
 
   function refreshFindState() {
     findRanges = findEditorTextMatches(view, findQuery, findCaseSensitive);
@@ -2381,7 +2549,11 @@
     }
   }
 
-  async function applyPageSetup() {
+  const applyPageSetup = guardDocumentMutation(async () => {
+    if (!editorEditable) {
+      status = tr('editorReadOnly');
+      return;
+    }
     try {
       await waitForEditorSync();
       const document = await invoke<DocumentState>('apply_document_command', {
@@ -2396,10 +2568,11 @@
     } catch (error) {
       setStatusFromError(error);
     }
-  }
+  });
 
-  async function applyPageRegions() {
-    if (!documentState) {
+  const applyPageRegions = guardDocumentMutation(async () => {
+    if (!editorEditable) {
+      status = tr('editorReadOnly');
       return;
     }
     if (pageRegionsReadOnly()) {
@@ -2409,7 +2582,6 @@
 
     try {
       await waitForEditorSync();
-      let document = documentState;
       const commands: DocumentCommand[] = [
         {
           type: 'update_page_region',
@@ -2441,17 +2613,13 @@
           enabled: differentFirstPage
         }
       ];
-      for (const command of commands) {
-        document = await invoke<DocumentState>('apply_document_command', {
-          command
-        });
-      }
+      const document = await invoke<DocumentState>('apply_document_commands', { commands });
       await loadDocumentIntoEditor(document, tr('pageRegionsUpdated'));
       await refreshFileState();
     } catch (error) {
       setStatusFromError(error);
     }
-  }
+  });
 
   function insertPageFieldToken(region: PageRegionKind, field: PageField) {
     const token = pageFieldTokens[field];
@@ -2645,6 +2813,12 @@
   }
 
   function handleGlobalKeydown(event: KeyboardEvent) {
+    if (documentActionBusy || document.querySelector('dialog[open]')) {
+      if (identifyGlobalShortcut(event)) {
+        event.preventDefault();
+      }
+      return;
+    }
     if (event.key === 'Escape' && linkPanelOpen) {
       event.preventDefault();
       linkPanelOpen = false;
@@ -2731,7 +2905,7 @@
         adjustListLevel(-1);
         break;
       case 'exportPdf':
-        runExportPdfShortcut().catch(setStatusFromError);
+        exportPdf().catch(setStatusFromError);
         break;
     }
   }
@@ -2789,13 +2963,27 @@
   }
 
   onMount(() => {
+    let active = true;
+    let unlistenExit: (() => void) | undefined;
     window.addEventListener('keydown', handleGlobalKeydown);
     window.addEventListener('click', handleWindowClick);
-    Promise.all([newDocument(false), loadShellState()]).catch((error: unknown) => {
-      status = error instanceof Error ? error.message : String(error);
-    });
+    void listen<'close' | 'quit'>('document-exit-requested', ({ payload }) => {
+      if (active && (payload === 'close' || payload === 'quit')) {
+        void requestDocumentExit(payload);
+      }
+    }, { target: 'main' }).then((unlisten) => {
+      if (active) {
+        unlistenExit = unlisten;
+      } else {
+        unlisten();
+      }
+    }).catch(setStatusFromError);
+    Promise.all([draftWorkflow.mutate(() => loadNewDocument(false)), loadShellState()]).catch(setStatusFromError);
 
     return () => {
+      active = false;
+      unlistenExit?.();
+      resolveDraftDecision?.('cancel');
       window.removeEventListener('keydown', handleGlobalKeydown);
       window.removeEventListener('click', handleWindowClick);
       view?.destroy();
@@ -2807,6 +2995,54 @@
   }
 </script>
 
+<style>
+  .document-status,
+  .document-notices p {
+    margin: 0.25rem 0 0;
+    overflow-wrap: anywhere;
+    font-size: 0.85rem;
+  }
+
+  .document-status:empty {
+    margin: 0;
+  }
+
+  .draft-dialog {
+    width: min(27rem, calc(100vw - 2rem));
+    padding: 1.25rem;
+    color: #20242c;
+    background: #fff;
+    border: 1px solid currentColor;
+    border-radius: 0.75rem;
+  }
+
+  .draft-dialog::backdrop {
+    background: rgb(0 0 0 / 45%);
+  }
+
+  .draft-dialog h2 {
+    margin: 0;
+    font-size: 1.2rem;
+  }
+
+  .draft-dialog form {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 0.5rem;
+  }
+
+  .app-shell[data-large-toolbar="true"] .draft-dialog button {
+    min-height: 44px;
+  }
+
+  @media (min-width: 961px) {
+    .start-primary {
+      grid-row: span 3;
+    }
+  }
+</style>
+
 <main
   class:high-contrast={settings.high_contrast}
   class="app-shell"
@@ -2814,13 +3050,27 @@
   data-low-resource={settings.low_resource ? 'true' : 'false'}
   data-reduced-motion={settings.reduced_motion ? 'true' : 'false'}
   dir={uiDirection}
+  inert={documentActionBusy}
   lang={settings.ui_locale}
 >
   <header class="topbar">
     <div>
       <h1>{title}</h1>
+      <div class="document-status" role="status">{status}</div>
+      <div class="document-notices" aria-live="polite">
+        {#if documentState && !editorEditable}
+          <p>{tr('editorReadOnly')}</p>
+        {/if}
+        {#if fileState.overwrite_protected}
+          <p>{tr('sourceOverwriteProtected')}</p>
+        {/if}
+        {#if fileState.recovery_warning}
+          <p>{tr('recoveryListUnavailable')}</p>
+        {/if}
+      </div>
     </div>
   </header>
+
 
   <nav bind:this={mainMenuRoot} class="menu-strip" aria-label={tr('mainMenu')}>
     <div class="menu-bar" role="menubar">
@@ -2860,7 +3110,7 @@
 
           <button
             class="menu-command"
-            disabled={!fileState.has_current_path}
+            disabled={!documentState}
             type="button"
             onclick={() => runFileMenuAction(saveCurrentDocument)}
           >
@@ -3029,12 +3279,12 @@
             <div class="menu-popover-header" aria-hidden="true">
               <span>{tr('edit')}</span>
             </div>
-            <button class="menu-command" type="button" onclick={() => runFileMenuAction(undoDocument)}>
+            <button class="menu-command" disabled={!editorEditable} type="button" onclick={() => runFileMenuAction(undoDocument)}>
               <span class="menu-glyph glyph-undo" aria-hidden="true"></span>
               <span class="menu-command-main"><span class="menu-command-label">{tr('undo')}</span></span>
               <span class="menu-shortcut">{shortcut('undo')}</span>
             </button>
-            <button class="menu-command" type="button" onclick={() => runFileMenuAction(redoDocument)}>
+            <button class="menu-command" disabled={!editorEditable} type="button" onclick={() => runFileMenuAction(redoDocument)}>
               <span class="menu-glyph glyph-redo" aria-hidden="true"></span>
               <span class="menu-command-main"><span class="menu-command-label">{tr('redo')}</span></span>
               <span class="menu-shortcut">{shortcut('redo')}</span>
@@ -3633,8 +3883,8 @@
 
     <div class="ribbon-groups">
     <div class:hidden-ribbon={activeRibbonTab !== 'home'} class="tool-group" role="group" aria-label={tr('history')}>
-      <button title={shortcutTitle(tr('undo'), 'undo')} type="button" onclick={undoDocument}>{tr('undo')}</button>
-      <button title={shortcutTitle(tr('redo'), 'redo')} type="button" onclick={redoDocument}>{tr('redo')}</button>
+      <button disabled={!editorEditable} title={shortcutTitle(tr('undo'), 'undo')} type="button" onclick={undoDocument}>{tr('undo')}</button>
+      <button disabled={!editorEditable} title={shortcutTitle(tr('redo'), 'redo')} type="button" onclick={redoDocument}>{tr('redo')}</button>
     </div>
 
     <div class:hidden-ribbon={activeRibbonTab !== 'view'} class="tool-group view-mode-tools" role="group" aria-label={tr('viewMode')}>
@@ -3705,6 +3955,7 @@
         {tr('pageSize')}
         <select
           aria-label={tr('pageSize')}
+          disabled={!editorEditable}
           value={currentPageFormatId()}
           onchange={(event) => updatePageFormat(event.currentTarget.value)}
         >
@@ -3718,6 +3969,7 @@
         {tr('margins')}
         <select
           aria-label={tr('margins')}
+          disabled={!editorEditable}
           value={currentMarginPresetId()}
           onchange={(event) => updatePageMarginsPreset(event.currentTarget.value)}
         >
@@ -3728,7 +3980,7 @@
         </select>
       </label>
       <button type="button" onclick={toggleLayoutPanel}>{tr('layoutStructure')}</button>
-      <button type="button" onclick={applyPageSetup}>{tr('applyPage')}</button>
+      <button disabled={!editorEditable} type="button" onclick={applyPageSetup}>{tr('applyPage')}</button>
     </div>
 
     <div class:hidden-ribbon={activeRibbonTab !== 'home'} class="tool-group style-tools" role="group" aria-label={tr('styles')}>
@@ -4472,7 +4724,7 @@
           <option value={template.id}>{template.name}</option>
         {/each}
       </select>
-      <button type="button" onclick={newDocumentFromTemplate}>{tr('useTemplate')}</button>
+      <button type="button" onclick={() => newDocumentFromTemplate()}>{tr('useTemplate')}</button>
       <input
         aria-label={tr('templateName')}
         bind:value={userTemplateName}
@@ -4727,6 +4979,7 @@
                 {tr('pageSize')}
                 <select
                   aria-label={tr('pageSize')}
+                  disabled={!editorEditable}
                   value={currentPageFormatId()}
                   onchange={(event) => updatePageFormat(event.currentTarget.value)}
                 >
@@ -4740,6 +4993,7 @@
                 {tr('margins')}
                 <select
                   aria-label={tr('margins')}
+                  disabled={!editorEditable}
                   value={currentMarginPresetId()}
                   onchange={(event) => updatePageMarginsPreset(event.currentTarget.value)}
                 >
@@ -4757,6 +5011,7 @@
                   aria-pressed={currentMarginPresetId() === preset.id}
                   class:active-filter={currentMarginPresetId() === preset.id}
                   type="button"
+                  disabled={!editorEditable}
                   onclick={() => updatePageMarginsPreset(preset.id)}
                 >
                   {tr(preset.labelKey)}
@@ -4771,6 +5026,7 @@
                   min="50"
                   max="500"
                   type="number"
+                  disabled={!editorEditable}
                   value={pageSetup.width_mm}
                   oninput={(event) => updatePageSetupField('width_mm', event.currentTarget.valueAsNumber)}
                 />
@@ -4781,6 +5037,7 @@
                   min="50"
                   max="500"
                   type="number"
+                  disabled={!editorEditable}
                   value={pageSetup.height_mm}
                   oninput={(event) => updatePageSetupField('height_mm', event.currentTarget.valueAsNumber)}
                 />
@@ -4791,6 +5048,7 @@
                   min="0"
                   max="100"
                   type="number"
+                  disabled={!editorEditable}
                   value={pageSetup.margin_top_mm}
                   oninput={(event) => updatePageSetupField('margin_top_mm', event.currentTarget.valueAsNumber)}
                 />
@@ -4801,6 +5059,7 @@
                   min="0"
                   max="100"
                   type="number"
+                  disabled={!editorEditable}
                   value={pageSetup.margin_right_mm}
                   oninput={(event) => updatePageSetupField('margin_right_mm', event.currentTarget.valueAsNumber)}
                 />
@@ -4811,6 +5070,7 @@
                   min="0"
                   max="100"
                   type="number"
+                  disabled={!editorEditable}
                   value={pageSetup.margin_bottom_mm}
                   oninput={(event) => updatePageSetupField('margin_bottom_mm', event.currentTarget.valueAsNumber)}
                 />
@@ -4821,6 +5081,7 @@
                   min="0"
                   max="100"
                   type="number"
+                  disabled={!editorEditable}
                   value={pageSetup.margin_left_mm}
                   oninput={(event) => updatePageSetupField('margin_left_mm', event.currentTarget.valueAsNumber)}
                 />
@@ -4828,7 +5089,7 @@
             </div>
 
             <div class="layout-action-row">
-              <button type="button" onclick={applyPageSetup}>{tr('applyPage')}</button>
+              <button disabled={!editorEditable} type="button" onclick={applyPageSetup}>{tr('applyPage')}</button>
               <button
                 disabled={!editorEditable || navigatorHeadings.length === 0}
                 type="button"
@@ -5303,10 +5564,10 @@
                       <span class="comment-body">{comment.body}</span>
                     </button>
                     <div class="comment-actions">
-                      <button type="button" onclick={() => setCommentResolved(comment, !comment.resolved)}>
+                      <button disabled={!editorEditable} type="button" onclick={() => setCommentResolved(comment, !comment.resolved)}>
                         {comment.resolved ? tr('reopen') : tr('resolve')}
                       </button>
-                      <button type="button" onclick={() => deleteComment(comment)}>{tr('deleteComment')}</button>
+                      <button disabled={!editorEditable} type="button" onclick={() => deleteComment(comment)}>{tr('deleteComment')}</button>
                     </div>
                   </li>
                 {/each}
@@ -5390,7 +5651,7 @@
                 <div class="spell-suggestions" aria-label={tr('spellingSuggestions')}>
                   {#if activeSpellIssue.suggestions && activeSpellIssue.suggestions.length > 0}
                     {#each activeSpellIssue.suggestions as suggestion}
-                      <button type="button" onclick={() => replaceSpellIssue(suggestion, activeSpellIssue)}>
+                      <button disabled={!editorEditable} type="button" onclick={() => replaceSpellIssue(suggestion, activeSpellIssue)}>
                         {suggestion}
                       </button>
                     {/each}
@@ -5570,7 +5831,7 @@
                 class={`template-card template-kind-${card.metadata.previewKind} template-tone-${card.metadata.tone}`}
                 role="listitem"
               >
-                <button type="button" onclick={() => newDocumentFromTemplateId(card.template.id)}>
+                <button type="button" onclick={() => newDocumentFromTemplate(card.template.id)}>
                   <span class="template-preview" aria-hidden="true">
                     <span class="template-preview-paper">
                       <span class="template-preview-title" style={`--line-width: ${card.metadata.titleWidthPercent}%`}></span>
@@ -5641,7 +5902,7 @@
           {/if}
           <div
             bind:this={editorHost}
-            class:empty-document={!editorHasStarted && editorIsEmpty}
+            class:empty-document={editorEditable && !editorHasStarted && editorIsEmpty}
             class="editor-host"
             data-placeholder={tr('startWriting')}
           ></div>
@@ -5657,7 +5918,7 @@
           <div class="spell-popover-title">{spellPopover.issue.word}</div>
           {#if spellPopover.issue.suggestions && spellPopover.issue.suggestions.length > 0}
             {#each spellPopover.issue.suggestions as suggestion}
-              <button type="button" onclick={() => replaceSpellIssue(suggestion)}>{suggestion}</button>
+              <button disabled={!editorEditable} type="button" onclick={() => replaceSpellIssue(suggestion)}>{suggestion}</button>
             {/each}
           {:else}
             <span class="spell-muted">{tr('noSuggestions')}</span>
@@ -6110,6 +6371,7 @@
                     class:active-preset={currentPageFormatId() === format.id}
                     class="page-format-preset"
                     type="button"
+                    disabled={!editorEditable}
                     onclick={() => updatePageFormat(format.id)}
                   >
                     <span class="preset-page-icon" style={pageFormatPreviewStyle(format)} aria-hidden="true">
@@ -6135,6 +6397,7 @@
                     class:active-preset={currentMarginPresetId() === preset.id}
                     class="margin-preset"
                     type="button"
+                    disabled={!editorEditable}
                     onclick={() => updatePageMarginsPreset(preset.id)}
                   >
                     <span class={`margin-preset-icon margin-preset-${preset.id}`} aria-hidden="true">
@@ -6156,6 +6419,7 @@
                 min="50"
                 max="500"
                 type="number"
+                disabled={!editorEditable}
                 value={pageSetup.width_mm}
                 oninput={(event) => updatePageSetupField('width_mm', event.currentTarget.valueAsNumber)}
               />
@@ -6166,6 +6430,7 @@
                 min="50"
                 max="500"
                 type="number"
+                disabled={!editorEditable}
                 value={pageSetup.height_mm}
                 oninput={(event) => updatePageSetupField('height_mm', event.currentTarget.valueAsNumber)}
               />
@@ -6176,6 +6441,7 @@
                 min="0"
                 max="100"
                 type="number"
+                disabled={!editorEditable}
                 value={pageSetup.margin_top_mm}
                 oninput={(event) => updatePageSetupField('margin_top_mm', event.currentTarget.valueAsNumber)}
               />
@@ -6186,6 +6452,7 @@
                 min="0"
                 max="100"
                 type="number"
+                disabled={!editorEditable}
                 value={pageSetup.margin_right_mm}
                 oninput={(event) => updatePageSetupField('margin_right_mm', event.currentTarget.valueAsNumber)}
               />
@@ -6196,6 +6463,7 @@
                 min="0"
                 max="100"
                 type="number"
+                disabled={!editorEditable}
                 value={pageSetup.margin_bottom_mm}
                 oninput={(event) => updatePageSetupField('margin_bottom_mm', event.currentTarget.valueAsNumber)}
               />
@@ -6206,18 +6474,19 @@
                 min="0"
                 max="100"
                 type="number"
+                disabled={!editorEditable}
                 value={pageSetup.margin_left_mm}
                 oninput={(event) => updatePageSetupField('margin_left_mm', event.currentTarget.valueAsNumber)}
               />
             </label>
-            <button type="button" onclick={applyPageSetup}>{tr('applyPage')}</button>
+            <button disabled={!editorEditable} type="button" onclick={applyPageSetup}>{tr('applyPage')}</button>
           </div>
         </section>
 
         <section class="settings-group" aria-labelledby="page-regions-heading">
           <h3 id="page-regions-heading">{tr('headersFooters')}</h3>
           <label class="check-row">
-            <input bind:checked={differentFirstPage} disabled={pageRegionsReadOnly()} type="checkbox" />
+            <input bind:checked={differentFirstPage} disabled={!editorEditable || pageRegionsReadOnly()} type="checkbox" />
             {tr('differentFirstPage')}
           </label>
           <div class="page-regions-grid">
@@ -6225,28 +6494,28 @@
               {tr('header')}
               <textarea
                 bind:value={headerText}
-                disabled={pageRegionsReadOnly()}
+                disabled={!editorEditable || pageRegionsReadOnly()}
                 rows="2"
               ></textarea>
             </label>
             <div class="field-button-row" role="group" aria-label={tr('headerFields')}>
-              <button disabled={pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('header', 'page_number')}>{tr('pageNumber')}</button>
-              <button disabled={pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('header', 'page_count')}>{tr('pageCount')}</button>
-              <button disabled={pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('header', 'date')}>{tr('dateField')}</button>
+              <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('header', 'page_number')}>{tr('pageNumber')}</button>
+              <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('header', 'page_count')}>{tr('pageCount')}</button>
+              <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('header', 'date')}>{tr('dateField')}</button>
             </div>
 
             <label>
               {tr('footer')}
               <textarea
                 bind:value={footerText}
-                disabled={pageRegionsReadOnly()}
+                disabled={!editorEditable || pageRegionsReadOnly()}
                 rows="2"
               ></textarea>
             </label>
             <div class="field-button-row" role="group" aria-label={tr('footerFields')}>
-              <button disabled={pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('footer', 'page_number')}>{tr('pageNumber')}</button>
-              <button disabled={pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('footer', 'page_count')}>{tr('pageCount')}</button>
-              <button disabled={pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('footer', 'date')}>{tr('dateField')}</button>
+              <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('footer', 'page_number')}>{tr('pageNumber')}</button>
+              <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('footer', 'page_count')}>{tr('pageCount')}</button>
+              <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('footer', 'date')}>{tr('dateField')}</button>
             </div>
 
             {#if differentFirstPage}
@@ -6254,32 +6523,32 @@
                 {tr('firstHeader')}
                 <textarea
                   bind:value={firstHeaderText}
-                  disabled={pageRegionsReadOnly()}
+                  disabled={!editorEditable || pageRegionsReadOnly()}
                   rows="2"
                 ></textarea>
               </label>
               <div class="field-button-row" role="group" aria-label={tr('firstHeaderFields')}>
-                <button disabled={pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('first_header', 'page_number')}>{tr('pageNumber')}</button>
-                <button disabled={pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('first_header', 'page_count')}>{tr('pageCount')}</button>
-                <button disabled={pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('first_header', 'date')}>{tr('dateField')}</button>
+                <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('first_header', 'page_number')}>{tr('pageNumber')}</button>
+                <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('first_header', 'page_count')}>{tr('pageCount')}</button>
+                <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('first_header', 'date')}>{tr('dateField')}</button>
               </div>
 
               <label>
                 {tr('firstFooter')}
                 <textarea
                   bind:value={firstFooterText}
-                  disabled={pageRegionsReadOnly()}
+                  disabled={!editorEditable || pageRegionsReadOnly()}
                   rows="2"
                 ></textarea>
               </label>
               <div class="field-button-row" role="group" aria-label={tr('firstFooterFields')}>
-                <button disabled={pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('first_footer', 'page_number')}>{tr('pageNumber')}</button>
-                <button disabled={pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('first_footer', 'page_count')}>{tr('pageCount')}</button>
-                <button disabled={pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('first_footer', 'date')}>{tr('dateField')}</button>
+                <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('first_footer', 'page_number')}>{tr('pageNumber')}</button>
+                <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('first_footer', 'page_count')}>{tr('pageCount')}</button>
+                <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('first_footer', 'date')}>{tr('dateField')}</button>
               </div>
             {/if}
           </div>
-          <button disabled={pageRegionsReadOnly()} type="button" onclick={applyPageRegions}>{tr('applyHeadersFooters')}</button>
+          <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={applyPageRegions}>{tr('applyHeadersFooters')}</button>
         </section>
 
         <section class="settings-group" aria-labelledby="dictionary-manager-heading">
@@ -6616,5 +6885,36 @@
     </div>
   </footer>
 
-  <iframe bind:this={printFrame} class="print-frame" title={tr('printFrame')} sandbox="allow-same-origin"></iframe>
+  <iframe bind:this={printFrame} class="print-frame" title={tr('printFrame')} tabindex="-1"
+    sandbox="allow-same-origin allow-modals"></iframe>
 </main>
+
+<dialog lang={settings.ui_locale} dir={uiDirection}
+  bind:this={draftDialog}
+  class="draft-dialog"
+  aria-labelledby="draft-decision-title"
+  aria-describedby="draft-decision-description"
+  onclose={finishDraftDecision}
+  onkeydown={navigateDecision}
+>
+  <h2 id="draft-decision-title">{tr('draftDecisionTitle')}</h2>
+  <p id="draft-decision-description">{tr('draftDecisionDescription')}</p>
+  <form method="dialog">
+    <button value="cancel">{tr('draftDecisionCancel')}</button>
+    <button value="discard">{tr('discard')}</button>
+    <button value="save">{tr('save')}</button>
+  </form>
+</dialog>
+
+<dialog lang={settings.ui_locale} dir={uiDirection} bind:this={sharingDialog} class="sharing-dialog" onkeydown={navigateDecision} aria-labelledby="share-title" aria-describedby="share-note">
+  <form method="dialog">
+    <h2 id="share-title">{tr(pdfWarning ? 'pdfReview' : 'shareReview')}</h2>
+    <p id="share-note">{pdfWarning || tr('pendingDeletions')}</p>
+    <div>
+      <button type="submit" value="cancel">{tr(pdfWarning ? 'close' : 'cancelShare')}</button>
+      {#if !pdfWarning}
+        <button type="submit" value="continue">{tr('shareAnyway')}</button>
+      {/if}
+    </div>
+  </form>
+</dialog>

@@ -4246,3 +4246,33 @@ select:focus-visible {
     gap: 0.12rem;
   }
 }
+
+.sharing-dialog {
+  max-width: min(29rem, calc(100vw - 2rem));
+  border: 1px solid #b9c0c6;
+  border-radius: 12px;
+  padding: 1.4rem;
+  color: inherit;
+  background: white;
+}
+
+.sharing-dialog::backdrop {
+  background: rgb(17 33 31 / 38%);
+}
+
+.sharing-dialog h2 {
+  margin: 0;
+  font-size: 1.15rem;
+}
+
+.sharing-dialog p {
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.sharing-dialog form > div {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.6rem;
+}

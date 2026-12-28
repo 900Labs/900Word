@@ -1,4 +1,4 @@
-import { sanitizeBookmarkId, sanitizeEditorHref } from './editorSecurity';
+import { sanitizeBookmarkId, sanitizeEditorHref, sanitizeModelText } from './editorSecurity';
 
 export interface Inline {
   text: string;
@@ -71,7 +71,7 @@ export interface DocumentStyle {
   name: string;
   kind: 'Paragraph' | 'Character' | 'Table' | 'Page';
   parent?: string | null;
-  properties: StyleProperties;
+  properties?: StyleProperties;
 }
 
 export interface ParagraphBlock {
@@ -1287,7 +1287,7 @@ function editorTextToInline(textNode: EditorTextNode): Inline {
   }
 
   const inline: Inline = {
-    text: textNode.text,
+    text: sanitizeModelText(textNode.text),
     marks,
     link
   };
@@ -1357,7 +1357,7 @@ function inlineToEditorInline(inline: Inline): EditorInlineNode {
 
   return {
     type: 'text',
-    text: inlineToPlainText(inline),
+    text: sanitizeModelText(inlineToPlainText(inline)),
     ...(marks.length > 0 ? { marks } : {})
   };
 }
@@ -1895,7 +1895,7 @@ function paragraphAttrsFromFormat(
   styles?: Record<string, DocumentStyle>
 ): EditorParagraphAttrs {
   const attrs: EditorParagraphAttrs = { style };
-  const styleFormat = styles?.[style]?.kind === 'Paragraph' ? styles?.[style]?.properties.paragraph : undefined;
+  const styleFormat = inheritedParagraphFormat(styles?.[style]);
   const merged = mergeParagraphFormats(styleFormat ?? undefined, format);
   if (merged.alignment !== undefined && merged.alignment !== null) attrs.align = merged.alignment;
   if (merged.line_spacing_per_mille !== undefined && merged.line_spacing_per_mille !== null) {
@@ -1933,12 +1933,13 @@ function editorParagraphAttrsToFormat(
   if (attrs?.firstLineIndent !== undefined && attrs.firstLineIndent !== null) {
     format.first_line_indent_mm = attrs.firstLineIndent;
   }
-  const inherited =
-    attrs?.style && styles?.[attrs.style]?.kind === 'Paragraph'
-      ? styles[attrs.style]?.properties.paragraph
-      : undefined;
-  const direct = subtractInheritedParagraphFormat(format, inherited ?? undefined);
+  const inherited = attrs?.style ? inheritedParagraphFormat(styles?.[attrs.style]) : undefined;
+  const direct = subtractInheritedParagraphFormat(format, inherited);
   return Object.keys(direct).length > 0 ? direct : undefined;
+}
+
+function inheritedParagraphFormat(style: DocumentStyle | undefined): ParagraphFormat | undefined {
+  return style?.kind === 'Paragraph' ? style.properties?.paragraph ?? undefined : undefined;
 }
 
 function mergeParagraphFormats(

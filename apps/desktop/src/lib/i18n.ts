@@ -105,6 +105,7 @@ export type UiStringKey =
   | 'dictionaryUnavailableOption'
   | 'differentFirstPage'
   | 'documentActions'
+  | 'documentEditor'
   | 'documentFormat'
   | 'documentInspector'
   | 'documentNavigation'
@@ -117,10 +118,15 @@ export type UiStringKey =
   | 'dirty'
   | 'discard'
   | 'deletion'
+  | 'draftDecisionCancel'
+  | 'draftDecisionDescription'
+  | 'draftDecisionTitle'
   | 'draftView'
   | 'edit'
   | 'editor'
   | 'editorReadOnly'
+  | 'recoveryListUnavailable'
+  | 'sourceOverwriteProtected'
   | 'editingToolbar'
   | 'emptyChangeText'
   | 'export'
@@ -331,6 +337,14 @@ export type UiStringKey =
   | 'printDescription'
   | 'printFrame'
   | 'printPrepared'
+  | 'pdfReview'
+  | 'pdfReplacements'
+  | 'shareReview'
+  | 'pendingDeletions'
+  | 'cancelShare'
+  | 'shareAnyway'
+  | 'printUnavailable'
+  | 'closePrintPreview'
   | 'properties'
   | 'privacyWarnings'
   | 'projection'
@@ -607,6 +621,12 @@ const english: UiStrings = {
   edit: 'Edit',
   editor: 'Editor',
   editorReadOnly: 'Editor is read-only',
+  documentEditor: 'Document editor',
+  draftDecisionCancel: 'Cancel',
+  draftDecisionDescription: 'Save your changes before leaving this document?',
+  draftDecisionTitle: 'Unsaved changes',
+  recoveryListUnavailable: 'The recovery list is unavailable. You can still save documents.',
+  sourceOverwriteProtected: 'Some content could not be imported. Use Save As to keep the original file safe.',
   editingToolbar: 'Editing toolbar',
   emptyChangeText: 'Empty text change',
   export: 'Export',
@@ -813,10 +833,18 @@ const english: UiStrings = {
   previousChange: 'Previous change',
   previousComment: 'Previous comment',
   previousIssue: 'Previous issue',
-  print: 'Prepare print',
+  print: 'Print',
   printDescription: 'Sanitized WebView/browser print prep',
   printFrame: 'Sanitized print view',
-  printPrepared: 'Sanitized print view prepared',
+  printPrepared: 'Print requested',
+  pdfReview: 'Check the exported PDF',
+  pdfReplacements: 'The PDF was saved. Unsupported characters ({examples}) were replaced with “?” in {count} places. Check the file before sharing or use Print to preserve the text.',
+  shareReview: 'Include pending deletions?',
+  pendingDeletions: 'Readers may see text marked for deletion. Cancel and accept the deletions first to remove that text from the copy.',
+  cancelShare: 'Cancel',
+  shareAnyway: 'Continue with deletions',
+  printUnavailable: 'Print could not start. Try again or export a copy.',
+  closePrintPreview: 'Close the previous print preview before printing again.',
   properties: 'Properties',
   privacyWarnings: 'Privacy warnings',
   projection: 'Projection',
@@ -1033,6 +1061,12 @@ const spanish: Partial<UiStrings> = {
   edit: 'Editar',
   editor: 'Editor',
   editorReadOnly: 'El editor es de solo lectura',
+  documentEditor: 'Editor de documentos',
+  draftDecisionCancel: 'Cancelar',
+  draftDecisionDescription: '¿Quieres guardar los cambios antes de salir de este documento?',
+  draftDecisionTitle: 'Cambios sin guardar',
+  recoveryListUnavailable: 'La lista de recuperación no está disponible. Puedes seguir guardando documentos.',
+  sourceOverwriteProtected: 'No se pudo importar parte del contenido. Usa Guardar como para conservar el archivo original.',
   editingToolbar: 'Barra de edicion',
   export: 'Exportar',
   exportDocxDescription: 'Conversion DOCX acotada',
@@ -1130,10 +1164,18 @@ const spanish: Partial<UiStrings> = {
   previousChange: 'Cambio anterior',
   previousComment: 'Comentario anterior',
   previousIssue: 'Problema anterior',
-  print: 'Preparar impresion',
+  print: 'Imprimir',
   printDescription: 'Preparacion de impresion WebView/navegador saneada',
   printFrame: 'Vista de impresion saneada',
-  printPrepared: 'Vista de impresion saneada preparada',
+  printPrepared: 'Se ha solicitado la impresión',
+  pdfReview: 'Revisa el PDF exportado',
+  pdfReplacements: 'Se guardó el PDF. Se sustituyeron caracteres no admitidos ({examples}) por “?” en {count} posiciones. Revisa el archivo antes de compartirlo o usa Imprimir para conservar el texto.',
+  shareReview: '¿Incluir las eliminaciones pendientes?',
+  pendingDeletions: 'El texto marcado para eliminación puede quedar visible. Cancela y acepta los cambios para quitar ese texto de la copia.',
+  cancelShare: 'Cancelar',
+  shareAnyway: 'Continuar con las eliminaciones',
+  printUnavailable: 'No se pudo iniciar la impresión. Vuelve a intentarlo o exporta una copia.',
+  closePrintPreview: 'Cierra la vista previa anterior antes de volver a imprimir.',
   properties: 'Propiedades',
   quickAccess: 'Acceso rapido',
   recent: 'Recientes',
@@ -1212,7 +1254,17 @@ const spanish: Partial<UiStrings> = {
 const dictionaries: Record<UiLocaleTag, Partial<UiStrings>> = {
   'en-US': english,
   'es-ES': spanish,
-  ar: {}
+  ar: {
+    discard: 'تجاهل',
+    documentEditor: 'محرر المستندات',
+    draftDecisionCancel: 'إلغاء',
+    draftDecisionDescription: 'هل تريد حفظ التغييرات قبل مغادرة هذا المستند؟',
+    draftDecisionTitle: 'تغييرات غير محفوظة',
+    editorReadOnly: 'المحرر للقراءة فقط',
+    recoveryListUnavailable: 'قائمة الاسترداد غير متاحة. لا يزال بإمكانك حفظ المستندات.',
+    save: 'حفظ',
+    sourceOverwriteProtected: 'تعذر استيراد بعض المحتوى. استخدم «حفظ باسم» للحفاظ على الملف الأصلي.'
+  }
 };
 
 export const uiLocales: UiLocaleInfo[] = [

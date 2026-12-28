@@ -10,6 +10,13 @@ describe('i18n', () => {
     expect(translate('es-ES', 'save')).toBe('Guardar');
   });
 
+  it('localizes the editor name and draft protection in both non-English locales', () => {
+    expect(translate('es-ES', 'documentEditor')).toBe('Editor de documentos');
+    expect(translate('es-ES', 'draftDecisionTitle')).toBe('Cambios sin guardar');
+    expect(translate('ar', 'editorReadOnly')).toBe('المحرر للقراءة فقط');
+    expect(translate('ar', 'draftDecisionCancel')).toBe('إلغاء');
+  });
+
   it('labels user template library controls with fallback', () => {
     expect(translate('en-US', 'saveTemplate')).toBe('Save Template');
     expect(translate('es-ES', 'deleteTemplate')).toBe('Eliminar plantilla');

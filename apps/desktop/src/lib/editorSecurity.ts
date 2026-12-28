@@ -1,5 +1,16 @@
 const allowedLinkProtocols = new Set(['http:', 'https:', 'mailto:']);
 
+// Match word-core's text rules and reject lone UTF-16 surrogates, which Rust strings cannot contain.
+const disallowedModelText = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\uD800-\uDFFF\uFFFE\uFFFF]/gu;
+
+export function sanitizeModelText(text: string): string {
+  return text.replace(disallowedModelText, '');
+}
+
+export function disallowedModelTextMatches(text: string): Iterable<RegExpMatchArray> {
+  return text.matchAll(disallowedModelText);
+}
+
 export function sanitizeEditorHref(href: string): string | undefined {
   const trimmed = href.trim();
   if (!trimmed) {

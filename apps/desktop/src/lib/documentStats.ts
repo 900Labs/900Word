@@ -48,6 +48,31 @@ export interface ExpandedDocumentStatsInput {
 const estimatedWordsPerPage = 500;
 const estimatedReadingWordsPerMinute = 200;
 
+const unspacedScriptCharacter = /[\u1100-\u11FF\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF\u0E00-\u0E7F]/u;
+const thaiCombiningMark = /[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E]/u;
+const unicodeWhitespace = /\p{White_Space}/u;
+
+export function countWords(text: string): number {
+  // Keep the selection count and word-core's document count on the same policy.
+  let count = 0;
+  let inWordRun = false;
+  for (const character of text.normalize('NFC')) {
+    if (thaiCombiningMark.test(character)) {
+      continue;
+    }
+    if (unspacedScriptCharacter.test(character)) {
+      count += 1;
+      inWordRun = false;
+    } else if (unicodeWhitespace.test(character)) {
+      inWordRun = false;
+    } else if (!inWordRun) {
+      count += 1;
+      inWordRun = true;
+    }
+  }
+  return count;
+}
+
 export function buildExpandedDocumentStats(input: ExpandedDocumentStatsInput): ExpandedDocumentStats {
   const notes = noteSummariesInDocument(input.document);
   const comments = Object.values(input.document?.comments ?? {});
