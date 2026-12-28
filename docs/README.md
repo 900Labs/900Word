@@ -2,7 +2,14 @@
 
 Start with the root [README](../README.md) for product overview and source-build instructions.
 
-## Current stabilization work
+## Published release and next priorities
+
+- [900Word v0.2.0 source and checksums](https://github.com/900Labs/900Word/releases/tag/v0.2.0)
+- [Audit, workarounds and test evidence](AUDIT-v0.2.0.md)
+- [Proposed Sprints 090–092](ROADMAP.md#proposed-sprints-090-to-092)
+- [What to check before sharing a file](FILE_FORMATS.md#checks-for-v020)
+
+## Work included in v0.2.0
 
 - [078 · Writing and draft protection](sprints/sprint-078-writing-workflow.md)
 - [079 · Document integrity](sprints/sprint-079-document-integrity.md)

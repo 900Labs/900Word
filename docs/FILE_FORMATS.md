@@ -4,6 +4,17 @@
 
 OpenDocument Text (`.odt`) is the native saved format.
 
+## Checks for v0.2.0
+
+Keep the original file and save a separate copy. These [audit findings](AUDIT-v0.2.0.md) apply even when a familiar sample opens correctly.
+
+- **ODT tables.** Count headings, rows and cells. Repeated content can collapse without a warning. A table header group can lose its text even when the body imports.
+- **Word text.** DOCX text marked Hidden (`w:vanish`) can become visible without a warning. The ODT rule for explicitly hidden spans does not cover this case. Inspect your source in its original editor before sharing.
+- **Numbering.** Some Writer numbering styles open as bullets. A nested bullet list can appear as a read-only placeholder. Direct DOCX export can turn a numbered Writer list into bullets. For two tested files, saving a new ODT and reopening that copy before exporting retained decimal markers. Check continued and mixed lists separately.
+- **Whitespace and styles.** Writer can collapse multiple spaces or tabs and drop inherited indents on paragraphs with direct formatting. Check the saved copy in Writer.
+- **Review.** Avoid Replace and spelling replacements with pending revisions. A replacement can bypass recording or remove a pending deletion. Finish each review in 900Word before converting.
+- **Output.** Compare soft line breaks and image dimensions in HTML, Print and PDF. Check cell boundaries in TXT. Print uses placeholder page fields and can group header variants together.
+
 ## Bootstrap Support
 
 - `.odt`: MVP read/write boundary for generated documents, covering paragraphs, headings, inline marks, safe links, safe paragraph/heading bookmarks, internal fragment links, generated table-of-contents blocks, supported footnote and endnote anchors and bodies, nested lists, tables, 900Word-authored table cell presentation metadata, bounded table column proportions, page breaks, metadata title, named paragraph styles, 900Word-authored paragraph style properties, basic page setup, 900Word-authored direct paragraph/text formatting, 900Word-authored headers/footers/page fields, allowlisted embedded image bytes, locally imported JPEG bytes with accepted pre-scan APP/COM marker segments stripped, supported image presentation metadata, 900Word-authored comments, and 900Word-authored text-only tracked changes.

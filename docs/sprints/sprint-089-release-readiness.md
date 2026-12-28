@@ -1,5 +1,9 @@
 # Sprint 089 · Prepare the v0.2.0 source release
 
+## Release outcome
+
+[PR 76](https://github.com/900Labs/900Word/pull/76) merged at [626b93941d](https://github.com/900Labs/900Word/commit/626b93941deb2ba4795eec15f5080bbf0e83eae7). [v0.2.0](https://github.com/900Labs/900Word/releases/tag/v0.2.0) shipped as source with an inventory and checksums. The [post-release audit](../AUDIT-v0.2.0.md) repeated the checks and found gaps outside the original samples. The [next three sprints](../ROADMAP.md#proposed-sprints-090-to-092) are proposed.
+
 ## Goal
 
 Give developers and early testers a verifiable source distribution. Keep the original document safe, explain the limits of exchanging reviewed drafts and distinguish automated checks from hands-on use. The [release notes](../releases/v0.2.0.md) summarize the changes since v0.1.0.

@@ -1,153 +1,90 @@
-<div align="center">
-  <h1>900Word</h1>
-  <p><strong>Offline-first word processing for low-resource environments.</strong></p>
-  <p>Free. Local. Open.</p>
+# 900Word
 
-  <a href="https://github.com/900Labs/900Word">Repository</a> -
-  <a href="#features">Features</a> -
-  <a href="#build-from-source">Build From Source</a> -
-  <a href="#documentation">Documentation</a> -
-  <a href="#contributing">Contributing</a>
-</div>
+900Word is an offline desktop word processor for macOS, Linux and Windows. Write and save locally in OpenDocument Text (ODT), review edits and exchange copies with Word or LibreOffice Writer. No account is required. Telemetry is off by default.
 
----
+**[v0.2.0 is a source release](https://github.com/900Labs/900Word/releases/tag/v0.2.0)** for developers and early testers. It adds draft prompts, revision history, recorded paste and editable tables of contents. There are no official installers or automatic updates.
 
-900Word is a local-first desktop word processor designed for communities where expensive subscriptions, constant connectivity, and high-end hardware are not realistic assumptions.
+[Build from source](#build-from-source) · [Everyday editing](#everyday-editing) · [Known limitations](#known-limitations) · [Release audit](docs/AUDIT-v0.2.0.md) · [Roadmap](docs/ROADMAP.md)
 
-The first release track focuses on safe local document editing with OpenDocument Text (`.odt`) as the native format. DOCX support is import/export conversion only. Network sync, real-time collaboration, runtime plugins, legacy binary `.doc`, and full encryption are intentionally deferred until their security and privacy designs are documented and tested.
+> **Keep the original.** Work on a copy of imported documents. v0.2.0 can omit repeated ODT table content and reveal text marked Hidden in DOCX without warning. Save under a new name if another application may have edited the file. [What to check before sharing](docs/FILE_FORMATS.md#checks-for-v020)
 
-## v0.2.0 source release
+## Build from source
 
-This release is for developers and early testers who build from source. [Read the release notes](docs/releases/v0.2.0.md) for changes since [v0.1.0](docs/releases/v0.1.0.md), including draft protection, revision history, recorded paste and editable tables of contents.
-
-Save in ODT to continue editing. Use a copy for DOCX conversion, check import warnings and resolve tracked edits in 900Word before sharing. Other editors can drop review information while keeping deleted text visible. TXT, sanitized HTML, lightweight PDF and WebView printing are available. Telemetry is off by default.
-
-The [evidence ledger](docs/RELEASE_EVIDENCE.md#sprint-089-source-candidate) lists the tested documents and environments. Build from the complete source tree. It includes [verified local changes to glib and Tao](vendor/README.md) for the Linux desktop.
-
-## Testing the current source
-
-[Writing and draft protection](docs/sprints/sprint-078-writing-workflow.md), [document integrity](docs/sprints/sprint-079-document-integrity.md), [output qualification](docs/sprints/sprint-080-output-qualification.md), [native acceptance](docs/sprints/sprint-081-native-acceptance.md), [Windows and Linux checks](docs/sprints/sprint-082-windows-acceptance.md), [DOCX round trips](docs/sprints/sprint-083-document-fidelity.md), [numbering, dates and images](docs/sprints/sprint-084-numbering-dates-images.md), [multi-page reports in Writer](docs/sprints/sprint-085-multipage-writer.md), [Writer fidelity and everyday editing](docs/sprints/sprint-086-writer-usability.md), [contents and revision history](docs/sprints/sprint-087-editing-writer.md) and [recorded paste, drag and Writer updates](docs/sprints/sprint-088-review-index.md) describe the changes since v0.1.0. See [release readiness](docs/sprints/sprint-089-release-readiness.md) for verification.
-
-- Press **Enter** on **Blank document** to start typing. Use **Home** for formatting, **Insert** for images, tables, notes and page breaks, and **Review → Notes → Edit** to revise an existing note.
-- **Enter** starts a paragraph and **Shift+Enter** inserts a line break. Use **Ctrl+Enter** or **Cmd+Enter** for a page break. **Find** stays available across the editor tabs. Press **Escape** to resume typing.
-- Paste with **Ctrl+V** or **Cmd+V**. To preview plain text, choose **Edit → Paste as plain text…** or the clipboard on **Home**. [Review a paste or move](docs/sprints/sprint-088-review-index.md) before sharing.
-- Apply **Heading 1**, **2** or **3** to section titles. Choose **Insert → Table of contents**. Use **Edit contents** for custom labels, levels and order. **Refresh contents** previews the current headings before you replace those edits. Follow a link to resume editing at its heading. Writer’s **Update Index** replaces custom rows with the current outline.
-- **Review → Revision history** shows up to 100 earlier edits in the current document session. Select one to preview it. **Restore** changes the draft and can be undone. Save to keep that draft. Reopening starts a new history.
-- Turn on **Review → Record changes** to keep supported text edits in the document for review. Resolve pending changes and check custom contents labels before sharing. [Writer can retain deleted text](docs/FILE_FORMATS.md#contents-and-review-in-writer).
-- **Save** opens a chooser if the document has no native path or the original ODT is protected after a warning. Keep the original and choose a different name. Export writes a separate copy.
-- **Autosave** is a manual local snapshot. Normal macOS Quit requests, including the AppKit path used by the Dock, now use the draft prompt. Save before logging out or shutting down. Force Quit can still discard work.
-- **Print** uses a fresh page for each request. Cancel the system dialog to return to the draft. The macOS preview closes automatically when the print operation ends.
-- In **Settings → Headers and footers**, turn on **Different even pages** for pages 2, 4 and so on. **Different first page** controls the opening page separately. Leave a field empty to suppress the regular text. Turning an option off keeps its text in your ODT. Clear unwanted text before sharing.
-- Choose **Date format**. Click **Date** to append a field to the desired region, then **Apply Headers and Footers**. Existing fields keep their format.
-- **Review before sharing.** Pending deleted text can appear in the copy. PDF reports substitutions for characters it cannot encode. Check the exported pages before sending them.
-- Use the [native workflow test](docs/QUALITY_GATE.md#native-editing-workflow) to exercise editing, draft prompts and real file I/O with temporary files.
-
-## Features
-
-Current foundation:
-
-- Tauri v2 desktop shell with a Rust backend and Svelte 5 frontend.
-- ProseMirror editing surface projected from a Rust-owned document model.
-- Editor, Settings, and About shell views for the desktop workspace.
-- Constrained ProseMirror schema for the current `word-core` projection.
-- ODT MVP package read/write for paragraphs, headings, inline marks, links, lists, tables, page breaks, metadata, named styles, and allowlisted embedded image bytes.
-- Bounded DOCX import/export conversion for paragraphs, Heading 1-3, basic inline marks, safe hyperlinks, simple lists, simple tables, simple page-region headers/footers/page fields, embedded PNG/JPEG/GIF/WebP image assets, simple anchored comments, simple text-only tracked insertions/deletions, and simple footnotes/endnotes, with warnings for degraded imports.
-- Local file workflow commands for new/open/save/save-as, autosave, recovery drafts, and privacy-preserving recent document tokens.
-- Editing toolbar controls for undo/redo, inline marks, paragraph/heading styles, find/replace, sanitized starter templates, ODT-backed page setup metadata, and keyboard-accessible view traversal.
-- Hunspell-shaped word-list spell-check loading with a generated minimal `en-US` bootstrap dictionary, user dictionary folder support, missing-dictionary fallback, and initial UI localization.
-- Local TXT, sanitized HTML, lightweight paginated PDF with page-range export, simple table boxes, bounded JPEG image embedding, visible figure placeholders for unsupported image payloads, and bounded safe external URI annotations, plus minimal DOCX export-to-path workflows and a WebView print flow using sanitized print HTML.
-- Rust workspace crates for document model, ODT/DOCX handling, spell-check boundaries, export, and sanitized fixtures.
-- Generated JSON fixtures with multilingual sample content only.
-- No telemetry by default.
-- Offline startup smoke tests for the desktop boot path.
-- GPL-3.0-or-later licensing.
-- Public-release privacy checks for local paths, hostnames, secrets, and generated artifacts.
-
-### Known limitations
-
-- No official signed installers, notarized packages, or automatic binary update channel.
-- No cloud sync, accounts, collaboration, remote document storage, or plugin runtime.
-- `.odt` is the canonical saved format; DOCX remains a conversion boundary and may degrade unsupported structures with warnings.
-- External office-suite compatibility claims are limited to evidence captured from generated or sanitized placeholder documents.
-- Deterministic pagination, full print-layout fidelity, broad Word/LibreOffice feature parity, legacy `.doc`, rich style management, mail merge, macros, and full-document encryption remain deferred.
-- Hunspell support is still bounded; full affix expansion, broader dictionary compatibility, and richer dictionary packaging remain future work.
-- Accessibility, keyboard navigation, localization, and high-contrast behavior need continued testing across platforms.
-
-## Architecture
-
-900Word uses one durable source of truth:
-
-1. `word-core` owns the normalized document model.
-2. ProseMirror is an editing projection in the desktop UI.
-3. ODT is the persisted package format for saved documents.
-4. Rust import/export code sanitizes external content before it reaches the frontend.
-
-Repository layout:
-
-```text
-900Word/
-├── apps/desktop/            # Tauri v2 + Svelte 5 desktop app
-├── crates/word-core/        # Document model, commands, undo/redo, stats
-├── crates/word-docx/        # DOCX import/export conversion boundary
-├── crates/word-odf/         # ODT package validation and read/write boundary
-├── crates/word-spell/       # Spell-check dictionary boundary
-├── crates/word-export/      # TXT, HTML, and lightweight PDF export adapters
-├── crates/word-fixtures/    # Sanitized generated fixtures only
-├── docs/                    # Public documentation, ADRs, sprint records
-└── scripts/                 # Validation and release-preflight scripts
-```
-
-## Build From Source
-
-Prerequisites:
-
-- Rust 1.88+
-- Node.js 20.19+, 22.12+, or 24+
-- Tauri v2 system dependencies for your operating system
+Install the [Tauri v2 system prerequisites](https://v2.tauri.app/start/prerequisites/) for your OS, Rust 1.88 or later, Node.js with npm (20.x from 20.19, 22.x from 22.12, or 24+) and the **Cargo Tauri CLI v2**. Use current stable Rust to install the CLI. Dependency installation needs network access.
 
 ```bash
-git clone https://github.com/900Labs/900Word.git
-cd 900Word
+cargo install tauri-cli --locked --version "^2.0.0"
+cargo tauri --version
+```
+
+Choose one way to get the release.
+
+- **Git** — Run `git clone --branch v0.2.0 --single-branch https://github.com/900Labs/900Word.git` and then `cd 900Word`. Omit `--branch v0.2.0 --single-branch` for current development.
+- **Archive** — Download the [source archive](https://github.com/900Labs/900Word/releases/download/v0.2.0/900Word-v0.2.0-src.tar.gz), [dependency inventory](https://github.com/900Labs/900Word/releases/download/v0.2.0/900word-sbom.json) and [checksums](https://github.com/900Labs/900Word/releases/download/v0.2.0/SHA256SUMS.txt) together. In a shell with `shasum` and `tar`, run `shasum -a 256 -c SHA256SUMS.txt`. Once both checks pass, run `tar -xzf 900Word-v0.2.0-src.tar.gz` and `cd 900Word-v0.2.0`.
+
+Keep the complete tree, including [the glib and Tao fixes](vendor/README.md). Run these commands from the repository or extracted source root.
+
+```bash
 npm ci
-npm run check
-cargo test --workspace --locked
 npm run tauri:dev
 ```
 
-Use the official Tauri prerequisite guide for OS-specific native packages: <https://v2.tauri.app/start/prerequisites/>.
+This starts the desktop application in development mode. Choose **Blank document** to start typing. [Build and test details](docs/QUALITY_GATE.md)
+
+## Everyday editing
+
+| Task | Where to find it |
+| --- | --- |
+| Write and format | Use **Home** for styles, lists and alignment. Enter starts a paragraph. Shift+Enter inserts a line break. |
+| Find text | **Find** stays visible across editor tabs. Escape returns to the document. Avoid Replace and spelling replacements while tracking or reviewing edits. |
+| Paste | Use **Edit → Paste as plain text…** to preview a multi-paragraph paste. Direct paste can change spacing or drop formatting. |
+| Structure a report | Use **Insert** for tables, images, footnotes and page breaks. Use **Review → Notes → Edit** to revise an existing note. |
+| Build a contents list | Apply **Heading 1–3**, then choose **Insert → Table of contents**. Edit labels and order with **Edit contents**. Refreshing from headings can replace custom rows. |
+| Set up pages | In **Settings**, apply page dimensions before typing headers. Apply header and footer edits separately. Use **Different first page** and **Different even pages** for alternate regions. |
+| Review edits | **Review → Record changes** tracks supported insertions and deletions. Resolve revisions in 900Word before exchange. Another editor can expose deleted text. |
+| Undo or restore | **Review → Revision history** previews up to 100 earlier edits in this session. Restore can be undone. Reopening starts a new history. |
+| Save and recover | Use **File → Save** or Ctrl+S (Cmd+S on Mac). Check that the save succeeded. **File → Autosave** creates one temporary recovery snapshot when selected. It does not run periodically. |
+
+See the [editing guide](docs/sprints/sprint-086-writer-usability.md#where-to-find-things), [contents and review examples](docs/sprints/sprint-087-editing-writer.md) and [paste and drag behavior](docs/sprints/sprint-088-review-index.md).
+
+## Features
+
+- Native ODT editing with paragraph and character formatting, links, lists, tables, images, notes, comments, page setup and headers and footers.
+- DOCX import and export for a [documented subset](docs/FILE_FORMATS.md). Save an ODT working copy and export DOCX for exchange.
+- Local TXT, sanitized HTML, lightweight PDF and system printing. Inspect output before sharing, especially image sizes, page numbers and multilingual text.
+- Starter templates, a basic English word list, local dictionaries, keyboard shortcuts, high contrast and a low-resource mode.
+
+## Known limitations
+
+- An import warning protects the original ODT from ordinary Save. Some conversions lose content silently. Avoid editing the same file in two applications at once.
+- Review coverage varies by command. Find and Replace can bypass recording and alter pending changes. DOCX conversion can lose tracked paragraph breaks.
+- The PDF exporter can substitute characters or use image placeholders. Print uses the system WebView. Layout and repeated page regions can differ from the editor and from PDF.
+- The app targets low-resource environments. Image-heavy revision history can consume substantial memory. Older physical hardware, additional assistive technologies and hands-on Windows use still need testing.
+- Cloud sync, live collaboration, runtime plugins, legacy binary `.doc`, macros and full-document encryption are outside the current scope.
+
+[Release notes](docs/releases/v0.2.0.md) · [Audit and workarounds](docs/AUDIT-v0.2.0.md) · [Compatibility tests](docs/COMPATIBILITY_TESTING.md)
 
 ## Validation
 
-Run the local quality gate before opening a pull request:
+[Release CI](https://github.com/900Labs/900Word/actions/runs/52372187600) exercised native editing on hosted Intel macOS, Ubuntu and Windows. The [release workflow](https://github.com/900Labs/900Word/actions/runs/52373998046) built the source archive, dependency inventory and checksums. The offline check inspects source and permissions. It does not measure runtime traffic.
 
-```bash
-./scripts/verify-local.sh
-```
+For a development checkout, run `npm run check` and `cargo test --workspace --locked`. Before a pull request, run `./scripts/verify-local.sh` with the [required tools](docs/QUALITY_GATE.md). The [public source scan](scripts/verify-public-release.sh) also runs as part of that check.
 
-Run the public-release privacy gate before changing repository visibility or publishing a release:
+## Architecture
 
-```bash
-./scripts/verify-public-release.sh
-```
+The [Rust document model](crates/word-core) owns document state. The [Svelte and Tauri app](apps/desktop) projects that state into ProseMirror. Separate crates implement [ODT](crates/word-odf), [DOCX](crates/word-docx), [exports](crates/word-export), [spelling](crates/word-spell) and [generated test documents](crates/word-fixtures).
 
 ## Documentation
 
-- [Documentation index](docs/README.md)
-- [Architecture](docs/ARCHITECTURE.md)
-- [Roadmap](docs/ROADMAP.md)
-- [Quality gate](docs/QUALITY_GATE.md)
-- [Public release checklist](docs/PUBLIC_RELEASE.md)
-- [Release evidence](docs/RELEASE_EVIDENCE.md)
-- [v0.2.0 release notes](docs/releases/v0.2.0.md)
-- [v0.1.0 release notes](docs/releases/v0.1.0.md)
-- [Threat model](docs/THREAT_MODEL.md)
-- [Privacy model](docs/PRIVACY_MODEL.md)
-- [File format security](docs/FILE_FORMAT_SECURITY.md)
+- [Documentation index](docs/README.md) and [architecture](docs/ARCHITECTURE.md)
+- [Roadmap](docs/ROADMAP.md) and [release evidence](docs/RELEASE_EVIDENCE.md)
+- [Accessibility](docs/ACCESSIBILITY.md) and [languages](docs/I18N.md)
+- [Privacy](docs/PRIVACY_MODEL.md), [threat model](docs/THREAT_MODEL.md) and [file handling](docs/FILE_FORMAT_SECURITY.md)
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Contributions must include matching documentation updates when behavior, workflows, public APIs, or contributor expectations change.
+See [CONTRIBUTING.md](CONTRIBUTING.md). Use generated examples for tests and update documentation when behavior changes.
 
 ## License
 
-900Word is licensed under GPL-3.0-or-later. See [LICENSE](LICENSE) and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+900Word is licensed under GPL-3.0-or-later. See [LICENSE](LICENSE) and [third-party licenses](THIRD_PARTY_LICENSES.md).

@@ -2,6 +2,10 @@
 
 All notable changes to 900Word are tracked here.
 
+## Unreleased
+
+- Clarify setup and safe editing in the README. Add the [v0.2.0 audit](docs/AUDIT-v0.2.0.md), known limitations and [proposed Sprints 090–092](docs/ROADMAP.md#proposed-sprints-090-to-092). Application behavior is unchanged.
+
 ## 0.2.0 - 2026-12-28
 
 ### Release preparation

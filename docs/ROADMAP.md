@@ -1,5 +1,49 @@
 # Roadmap
 
+## Proposed Sprints 090 to 092
+
+The [v0.2.0 audit](AUDIT-v0.2.0.md) covers the shipped source at `626b93941d`. These are recommendations. None of the fixes below ships in v0.2.0. Keep using generated documents, preserve original files and run the [native workflows](QUALITY_GATE.md#native-editing-workflow) on each change.
+
+### Sprint 090 — Protect original files and review decisions
+
+**Goal** — prevent a routine edit or conversion from silently destroying, exposing or overwriting content. Start here because a user may have no way to recover after closing the document. [F-021 to F-025](AUDIT-v0.2.0.md#protect-originals-and-review-decisions)
+
+1. Detect a changed or missing file before replacing it. Route Save, Save As, shortcuts and Quit through consistent error reporting. Keep the current draft available on failure or cancellation.
+2. Warn and protect the source when ODT row or cell repeats cannot be represented. Keep table header text. Handle explicitly hidden DOCX runs and report any omission.
+3. Guard Replace, Replace All and spelling corrections when recording or touching pending changes. Block unsupported operations with an explanation until they can be reviewed correctly.
+
+**Exit check** — open a generated invoice in two sessions, save a competing edit and verify both versions remain available. Check a failed toolbar save, a four-row table and hidden Word text. For each replacement, prove that both review outcomes survive reopen or that no mutation occurred. Add the regressions before considering a source patch release.
+
+### Sprint 091 — Keep long editing sessions recoverable
+
+**Goal** — make ordinary drafts affordable to edit and predictable to recover. [F-026 to F-031](AUDIT-v0.2.0.md#everyday-editing-and-recovery)
+
+1. Share immutable image bytes across history entries. Compare text-only and illustrated runs with [the same memory probe](AUDIT-v0.2.0.md#history-memory). Measure typing and save times on a named host.
+2. Label the manual recovery action accurately, confirm deletion and retain a consistent local snapshot identity across reopen. Test storage failures. Treat periodic storage as a separate privacy decision.
+3. Handle typing and Cut over pending insertions consistently. Preserve unapplied page and header inputs. If capacity permits, protect copied heading IDs and blank lines on direct paste.
+
+**Exit check** — run 130 edits with an unchanged image, keep the last 100 undo steps usable and show that memory no longer grows by an image per step. Restore and resave the draft after restarting in an isolated profile. Verify discarded snapshots, both settings orders and pending edits with real keyboard input.
+
+### Sprint 092 — Share a handout across Writer, Word and print
+
+**Goal** — preserve meaning when a reader receives a different format. Use one generated handout with numbered steps, nested bullets, an address, two images, an empty table cell and page fields. [F-032 to F-036](AUDIT-v0.2.0.md#exchange-and-output)
+
+1. Export directly from a Writer ODT and again after a native reopen. Preserve simple markers and detect changed numbering. Check the actual heading targets and whether list text is editable.
+2. Preserve significant whitespace through Writer, soft line breaks in HTML and Print, and cell boundaries in TXT. Check paragraph styles combined with direct overrides.
+3. Give images consistent dimensions and visible fallback notices. Compare the rendered result at 50%, 100% and 200% in HTML, print-to-file and PDF. Flag unsupported page behavior.
+
+**Exit check** — compare original, saved and exported copies for text, numbering, dimensions and warnings. Include a second save and a rendered comparison. Report missing suite or device runs explicitly. Do not claim general pagination or multilingual PDF parity.
+
+### Work across the three sprints
+
+- Check menus, focus return and save announcements at the minimum window size as controls change. Track the [accessibility, packaging and metadata findings](AUDIT-v0.2.0.md#access-packaging-and-filesystem-boundaries) separately. Verify destination metadata behavior alongside Sprint 090.
+- Review glib and Tao upstream status and the seven maintenance warnings before the next release. Recheck AppKit termination, GTK dismissal, WebView2 cleanup and Rust 1.88 after dependency changes.
+- Use hosted native jobs, local macOS and constrained Linux measurements. Hands-on Windows testing, older physical hardware and signing remain deferred. Binary distribution needs a separate decision and a working [package qualification path](PUBLIC_RELEASE.md#binary-packages).
+
+## Completed work
+
+The entries below describe what each sprint delivered and the limits at that point. Later sprints can supersede earlier deferrals.
+
 ## Sprint 000: Governance And Privacy Bootstrap
 
 Status: complete.
@@ -756,8 +800,6 @@ Merged after v0.1.0. See the [hardening record](sprints/sprint-077-security-hard
 
 [The illustrated survey](sprints/sprint-086-writer-usability.md) combines two pictures, a table with unequal columns, a footnote and an endnote. [Writer checks](COMPATIBILITY_TESTING.md#sprint-086-writer-odt-check) compare visible pages and editable content. Desktop checks cover first launch, common file actions, typing, formatting, finding text, adding and revising notes, inserting and removing page breaks, and the minimum window size.
 
-Next, prioritize the parts of a document that can look correct while losing editing behavior. Start with Writer contents links and review history. Test edited copies and a second save before extending support to other layouts.
-
 ## Sprint 087 — Editing, contents and revision history
 
 [Contents and history](sprints/sprint-087-editing-writer.md) make a heading index editable and an earlier in-session draft restorable. The [Writer matrix](COMPATIBILITY_TESTING.md#sprint-087-contents-and-review) now checks whether a recipient can follow the same links and independently accept or reject a proposed text edit. The editor restores focus for the next keystroke after Undo, Redo and review.
@@ -768,4 +810,4 @@ Next, prioritize the parts of a document that can look correct while losing edit
 
 ## Sprint 089 — Source release readiness
 
-The [v0.2.0 candidate](sprints/sprint-089-release-readiness.md) aligns the visible version, tests the source archive and records the [release checks](RELEASE_EVIDENCE.md#sprint-089-source-candidate). Review the Linux dependency risks before tagging. Follow up on desktop framework updates, richer revision exchange and physical input testing. Binary distribution remains a separate decision.
+[v0.2.0 was published as source](https://github.com/900Labs/900Word/releases/tag/v0.2.0) after [Sprint 089](sprints/sprint-089-release-readiness.md). The [release workflow](https://github.com/900Labs/900Word/actions/runs/52373998046) produced the checked archive, dependency inventory and checksums. See the [post-release audit](AUDIT-v0.2.0.md) for known issues and priorities.

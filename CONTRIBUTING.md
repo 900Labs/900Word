@@ -4,14 +4,16 @@
 
 ## Setup
 
+Install the [desktop prerequisites](README.md#build-from-source), including the Cargo Tauri CLI for launching the app. For the [local checks](docs/QUALITY_GATE.md), use a Bash shell with Git, ripgrep, rustfmt, Clippy and registry access. The clean release checks also require cargo-audit and cargo-deny.
+
 ```bash
 git clone https://github.com/YOUR_GITHUB_USERNAME/900Word.git
 cd 900Word
-npm install
+npm ci
 ./scripts/verify-local.sh
 ```
 
-Install Tauri system dependencies for your operating system from the official guide: <https://v2.tauri.app/start/prerequisites/>.
+Run `npm run tauri:dev` from the repository root to launch the desktop app.
 
 ## Development Rules
 
