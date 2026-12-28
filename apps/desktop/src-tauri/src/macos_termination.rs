@@ -1,11 +1,12 @@
 use crate::{DocumentExitAction, DOCUMENT_EXIT_EVENT, MAIN_WINDOW};
 use objc2::{
+    encode::Encode,
     ffi,
-    runtime::{AnyClass, AnyObject, AnyProtocol, Bool, Imp, NSObjectProtocol, Sel},
+    runtime::{AnyClass, AnyObject, Imp, NSObjectProtocol, Sel},
     sel, MainThreadMarker,
 };
 use objc2_app_kit::{NSApplication, NSApplicationTerminateReply};
-use std::{cell::RefCell, io, mem, panic::catch_unwind};
+use std::{cell::RefCell, ffi::CString, io, mem, panic::catch_unwind};
 use tauri::{plugin::TauriPlugin, AppHandle, Emitter, Manager, RunEvent, Wry};
 
 thread_local! {
@@ -56,18 +57,17 @@ fn install(app: &AppHandle) -> io::Result<()> {
 }
 
 fn add_termination_method(class: &AnyClass, selector: Sel) -> io::Result<()> {
-    let protocol = AnyProtocol::get(c"NSApplicationDelegate")
-        .ok_or_else(|| io::Error::other("macOS application delegate protocol unavailable"))?;
-
-    // SAFETY: The protocol and selector come from the loaded AppKit framework. This
-    // callback is the protocol's optional instance method with its typed AppKit return.
-    let method =
-        unsafe { ffi::protocol_getMethodDescription(protocol, selector, Bool::NO, Bool::YES) };
-    if method.name != Some(selector) || method.types.is_null() {
-        return Err(io::Error::other(
-            "macOS termination method encoding unavailable",
-        ));
-    }
+    // On macOS 15 the optional NSApplicationDelegate protocol metadata can be
+    // absent at runtime. Encode the declared AppKit signature just as objc2's
+    // ClassBuilder does, including the implicit receiver and selector.
+    let types = CString::new(format!(
+        "{}{}{}{}",
+        NSApplicationTerminateReply::ENCODING,
+        <&AnyObject>::ENCODING,
+        Sel::ENCODING,
+        <&NSApplication>::ENCODING,
+    ))
+    .map_err(io::Error::other)?;
 
     type TerminationMethod =
         extern "C-unwind" fn(&AnyObject, Sel, &NSApplication) -> NSApplicationTerminateReply;
@@ -81,7 +81,7 @@ fn add_termination_method(class: &AnyClass, selector: Sel) -> io::Result<()> {
             std::ptr::from_ref(class).cast_mut(),
             selector,
             implementation,
-            method.types,
+            types.as_ptr(),
         )
     };
     if !installed.as_bool() {
@@ -89,7 +89,9 @@ fn add_termination_method(class: &AnyClass, selector: Sel) -> io::Result<()> {
             "could not register macOS termination guard",
         ));
     }
-    Ok(())
+    class
+        .verify_sel::<(&NSApplication,), NSApplicationTerminateReply>(selector)
+        .map_err(|error| io::Error::other(format!("invalid termination signature: {error}")))
 }
 
 extern "C-unwind" fn application_should_terminate(
@@ -123,4 +125,23 @@ extern "C-unwind" fn application_should_terminate(
         Reply::TerminateCancel
     })
     .unwrap_or(Reply::TerminateCancel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2::{class, runtime::ClassBuilder};
+
+    #[test]
+    fn registers_typed_quit_method_without_protocol_metadata_and_refuses_replacement() {
+        let class = ClassBuilder::new(c"Word900TestQuitDelegate", class!(NSObject))
+            .unwrap()
+            .register();
+        let selector = sel!(applicationShouldTerminate:);
+        add_termination_method(class, selector).unwrap();
+        class
+            .verify_sel::<(&NSApplication,), NSApplicationTerminateReply>(selector)
+            .unwrap();
+        assert!(add_termination_method(class, selector).is_err());
+    }
 }

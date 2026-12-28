@@ -6,7 +6,7 @@
 
 The macOS application menu and Cmd-Q already used the Tauri exit guard. A normal Dock Quit can instead ask AppKit to terminate the application. Tao 0.35.3 supplies a delegate with a termination notification but no decision callback.
 
-The [macOS plugin](../../apps/desktop/src-tauri/src/macos_termination.rs) adds the optional `applicationShouldTerminate:` method only to the expected delegate class when the method is absent. It uses AppKit's protocol encoding, leaves existing selectors untouched and refuses initialization on a mismatched runtime. Recheck this assumption on every Tauri or Tao update.
+The [macOS plugin](../../apps/desktop/src-tauri/src/macos_termination.rs) adds the optional `applicationShouldTerminate:` method only to the expected delegate class when the method is absent. It leaves existing selectors untouched and refuses initialization on a mismatched runtime. [Sprint 089](sprint-089-release-readiness.md#hosted-verification-follow-up) replaced the optional runtime protocol lookup with a verified encoding from the AppKit bindings. Recheck this assumption on every Tauri or Tao update.
 
 The callback cancels the initial AppKit request, brings the document forward and sends the existing Quit event. The editor drains queued input and offers Save, Discard or Cancel when needed. Approval exits through Tauri. A canceled chooser or rejected write leaves the draft open. No automatic backup or change to recovery retention is involved.
 

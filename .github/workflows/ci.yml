@@ -66,6 +66,9 @@ jobs:
       - name: Edit, protect, save and reopen generated documents under Xvfb
         if: runner.os == 'Linux'
         run: dbus-run-session -- xvfb-run -a cargo run --locked -p nine-hundred-word --features tauri/custom-protocol --example native_workflow
+      - name: Verify the macOS termination callback signature and duplicate guard
+        if: runner.os == 'macOS'
+        run: cargo test --locked -p nine-hundred-word --features tauri/custom-protocol --lib macos_termination
       - name: Protect drafts during AppKit termination
         if: runner.os == 'macOS'
         run: cargo run --locked -p nine-hundred-word --features tauri/custom-protocol --example native_workflow -- --quit-test

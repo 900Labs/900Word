@@ -47,6 +47,8 @@ The [Arm macOS job](https://github.com/900Labs/900Word/actions/runs/52352905052/
 
 A later [Linux workflow](https://github.com/900Labs/900Word/actions/runs/52362052430/job/161956243990) dismissed both GTK dialogs but timed out before confirming Save As. The chooser probe now waits for the busy guard to release after formatting, Undo and Redo. The outer timeout allows the WebView to identify the failed step first. All four dialog interactions and the draft and history assertions remain required.
 
+On [macOS 15.8.3 Intel](https://github.com/900Labs/900Word/actions/runs/52362052430/job/161956244060) the app stopped during startup because the Objective-C runtime lacked the optional delegate protocol metadata. The [termination plugin](../../apps/desktop/src-tauri/src/macos_termination.rs) uses the AppKit bindings to encode the method types and verifies the registered selector. It still requires the expected Tao class and an unused selector. Exercise the native Quit paths on Intel and Apple silicon.
+
 ## Review corrections
 
 - Preserve intentionally blank native ODT cover regions from v0.1.0 while retaining Writer inheritance. Exclude spans with directly hidden character styles before processing annotations and revision ranges. Warn and protect the original. See [format limits](../FILE_FORMATS.md).

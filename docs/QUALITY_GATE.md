@@ -68,7 +68,7 @@ Check `pastePreviewApplied`, `trackedPasteReviewed` and `trackedDropRecorded` as
 
 Append `-- --minimum-layout-test` to run the workflow at the configured minimum window size. Both Start and the blank Home editor must expose at least 200 pixels of vertical workspace. The standard run also checks that typing can begin immediately, Find returns focus on Escape, Enter and Backspace split and join a paragraph, and editing a note can be undone.
 
-On macOS, append `-- --quit-test` to the Cargo command for two isolated AppKit termination cases. Append `-- --dialogs-test` separately to cancel the real Open and Save As sheets. Both use generated drafts. The earlier `-- --preview` diagnostic checks only the initial print request.
+On macOS, run `cargo test --locked -p nine-hundred-word --lib macos_termination` to verify typed callback registration and refusal to replace an existing method. Then append `-- --quit-test` to the `native_workflow` example command for two isolated AppKit termination cases. Append `-- --dialogs-test` separately to cancel the real Open and Save As sheets. Both use generated drafts. The earlier `-- --preview` diagnostic checks only the initial print request.
 
 For a supervised macOS check, append `-- --selection-test` instead. It refuses to run when `CI` is set. Allow up to two minutes per sheet and wait for the terminal to show the generated folder before responding.
 
