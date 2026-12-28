@@ -117,10 +117,19 @@ def check_in_session(binary):
         def focused(node):
             return node and node.get_state_set().contains(Atspi.StateType.FOCUSED)
 
-        wait_for("the application menu", lambda: find(application, lambda node: node.get_name() == "File"
-                 and node.get_state_set().contains(Atspi.StateType.SHOWING)), GLib)
-        command("xdotool", "key", "--clearmodifiers", "ctrl+n")
-        editable = wait_for("the named editor entry", editor, GLib)
+        def blank_document():
+            button = matching(application, Atspi.Role.PUSH_BUTTON, "Blank document")
+            if button:
+                states = button.get_state_set()
+                if states.contains(Atspi.StateType.ENABLED) and states.contains(Atspi.StateType.SENSITIVE):
+                    return button
+            return None
+
+        # The menu can appear before the initial document action completes.
+        start = wait_for("the enabled Blank document button", blank_document, GLib)
+        if not start.do_action(0):
+            raise RuntimeError("AT-SPI could not activate Blank document")
+        editable = wait_for("the named editor entry after activating Blank document", editor, GLib)
         states = editable.get_state_set()
         if not states.contains(Atspi.StateType.EDITABLE) or not states.contains(Atspi.StateType.MULTI_LINE):
             raise RuntimeError("The editor entry is missing editable or multiline state")

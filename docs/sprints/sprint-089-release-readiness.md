@@ -33,6 +33,14 @@ The local npm audit reported zero vulnerabilities. Cargo audit reported nine all
 
 Both fixes fall outside the locked dependency ranges. Review the residual risk explicitly before tagging. Plan the desktop dependency upgrade separately and recheck Rust 1.88 support, Linux file dialogs and macOS draft protection on quit. Reconcile hosted alerts again on the reviewed merge.
 
+## Hosted verification follow-up
+
+The [first PR run](https://github.com/900Labs/900Word/actions/runs/52349941815) exposed three differences from local checks.
+
+- Hosted Rust 1.101 rejects the deprecated atomic update when Clippy treats warnings as errors. Use a checked compare-and-exchange loop to reserve Undo IDs on both Rust 1.88 and current stable. An exhaustion test protects against recycling a stale ID. The DOCX parser uses equivalent early returns for field switches and character references. Removing the unused `anyhow` workspace declaration leaves the lockfile unchanged.
+- Windows passed both print cancellations and the workspace tests. The native editing probe tried to edit contents while the preceding action could still be updating file state. Wait for an interactive control and completed mutations before the next action. Keep the title, label, link and Undo assertions.
+- Ubuntu passed editing, printing, GTK file cancellation and selection. Its AT-SPI session timed out waiting for the editor after startup. Wait for the enabled **Blank document** button, activate it through AT-SPI and check [Ctrl+N, focus and selection](../ACCESSIBILITY.md#sprint-082-native-linux-checks) after typing.
+
 ## Acceptance and handoff
 
 The [evidence ledger](../RELEASE_EVIDENCE.md#sprint-089-source-candidate) records the generated Writer cycles, revision behavior, usability and platform checks. Keep release PR results and final tagged hashes with the revision they describe. A candidate archive changes when the squash merge changes its commit ID.

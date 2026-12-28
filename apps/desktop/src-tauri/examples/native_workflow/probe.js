@@ -166,7 +166,7 @@
     await until('even page draft lost', () => $('#even-footer')?.value === 'Even page {{page_number}}');
     $('.page-regions-grid + button').click();
     await until('formatted date did not reach Rust', hasFormattedFooter);
-    await until('even page fields did not reach Rust', hasEvenRegions);
+    await until('even page fields did not reach Rust', () => idle() && hasEvenRegions());
     $('#editor-tab').click();
     await until('return to editor', () => editor()?.offsetWidth && idle());
   }
@@ -246,9 +246,9 @@
     pressKey('Escape');
     await until('Escape did not close Find and return focus', () => !$('#find-panel') && document.activeElement === editor());
     shortcut('z');
-    await until('Undo did not restore both matches', () => currentParagraphIs(everydayText));
+    await until('Undo did not restore both matches', () => idle() && currentParagraphIs(everydayText));
     shortcut('z', true);
-    await until('Redo did not reapply both replacements', () => currentParagraphIs(replacedText));
+    await until('Redo did not reapply both replacements', () => idle() && currentParagraphIs(replacedText));
   }
   async function testFootnote() {
     const noteDialog = () => $('.note-dialog[open]');
@@ -403,8 +403,14 @@
     });
   }
   async function clickControl(selector, failure) {
-    await until(failure, () => $(selector)?.offsetWidth && !$(selector).disabled);
-    $(selector).click();
+    await until(failure, () => {
+      const control = $(selector);
+      // Programmatic clicks can reach an inert toolbar while the previous action is still settling.
+      if (!control?.offsetWidth || control.disabled || control.closest('[inert]') ||
+          ($('dialog[open]') && !control.closest('dialog[open]'))) return false;
+      control.click();
+      return true;
+    });
   }
   const agendaHeading = () => $('.ProseMirror > h1');
   const reviewParagraph = () => Array.from(document.querySelectorAll('.ProseMirror > p')).find(node => node.textContent);
@@ -462,7 +468,7 @@
         await contentsMatches(contentsTitle, contentsLabel, contentsHeading) && await deletionMatches(true);
     });
     shortcut('z');
-    await until('Undo did not reverse the history restore', () => contentsMatches(contentsTitle, contentsLabel, revisedHeading));
+    await until('Undo did not reverse the history restore', () => idle() && contentsMatches(contentsTitle, contentsLabel, revisedHeading));
     return revisedHeading;
   }
   async function testContentsReviewAndHistory() {
@@ -486,7 +492,7 @@
     await clickControl('#ribbon-insert-tab', 'Insert ribbon missing');
     await clickControl('[data-contents="insert"]', 'Insert contents control missing');
     await until('inserted contents did not reflect the heading and link target', () =>
-      contentsMatches('Contents', contentsHeading, contentsHeading));
+      idle() && contentsMatches('Contents', contentsHeading, contentsHeading));
     await clickControl('[data-contents="edit"]', 'Edit contents control missing');
     const dialog = '.contents-dialog[open]';
     const title = `${dialog} #contents-title`;
@@ -534,7 +540,7 @@
     await clickControl(apply, 'Apply refreshed contents unavailable');
     await until('contents refresh did not regenerate the entry', () => idle() && contentsMatches(contentsTitle, revisedHeading, revisedHeading));
     shortcut('z');
-    await until('Undo did not restore the custom contents entry', () => contentsMatches(contentsTitle, contentsLabel, revisedHeading));
+    await until('Undo did not restore the custom contents entry', () => idle() && contentsMatches(contentsTitle, contentsLabel, revisedHeading));
 
     await clickControl('#ribbon-review-tab', 'Review ribbon missing after refresh');
     if (!$('.review-panel')) await clickControl('.comment-tools button[title="Review changes"]', 'Review changes control missing');
@@ -611,7 +617,7 @@
     await until('Undo did not reverse the preview paste in one step', async () =>
       idle() && document.activeElement === editor() && await plainTransferMatches(blankBody));
     shortcut('z');
-    await until('Undo did not remove the additional blank paragraph', () => plainTransferMatches([transferBody]));
+    await until('Undo did not remove the additional blank paragraph', () => idle() && plainTransferMatches([transferBody]));
   }
   function changeForText(block, text, kind) {
     return block.value.inlines.find(inline => inline.text === text && inline.tracked_change?.kind === kind)?.tracked_change.id;
@@ -687,9 +693,9 @@
       return ids.length === 2 && ids[1] === firstId && ids[0] !== firstId;
     });
     shortcut('z');
-    await until('Undo did not remove only the copied revision', async () => await recordedDrop() === firstId);
+    await until('Undo did not remove only the copied revision', async () => idle() && await recordedDrop() === firstId);
     shortcut('z');
-    await until('Undo did not remove the tracked copy-drop', () => plainTransferMatches([transferBody]));
+    await until('Undo did not remove the tracked copy-drop', () => idle() && plainTransferMatches([transferBody]));
   }
   async function testTrackedTransfers() {
     shortcut('o');
@@ -800,10 +806,10 @@
     shortcut('z');
     await until('page region edit was not one undo step', async () => {
       const region = (await invoke('get_document_state')).sections[0].page_regions;
-      return !region && editor()?.querySelector('strong,b')?.textContent === text;
+      return idle() && !region && editor()?.querySelector('strong,b')?.textContent === text;
     });
     shortcut('z', true);
-    await until('page region redo lost fields', async () => await hasEvenRegions() && await hasFormattedFooter());
+    await until('page region redo lost fields', async () => idle() && await hasEvenRegions() && await hasFormattedFooter());
     start = performance.now();
     shortcut('s', true);
     await until('Save As', async () => idle() && (await state()).has_current_path && !(await state()).dirty);

@@ -19,7 +19,6 @@ authors = ["900 Labs"]
 repository = "https://github.com/900Labs/900Word"
 
 [workspace.dependencies]
-anyhow = "1.0.103"
 jiff = { version = "1.1.1", default-features = false, features = ["std", "serde"] }
 quick-xml = "0.41"
 serde = { version = "1", features = ["derive"] }

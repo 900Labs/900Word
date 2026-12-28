@@ -1755,6 +1755,18 @@ const MAX_HISTORY_PREVIEW_CHARS: usize = 128;
 const MAX_HISTORY_COMPARE_CHARS: usize = 512;
 static NEXT_UNDO_ENTRY_ID: AtomicU64 = AtomicU64::new(1);
 
+// Never recycle a stale history handle. AtomicU64::try_update is newer than our MSRV.
+fn reserve_undo_id(counter: &AtomicU64) -> Option<u64> {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let next = current.checked_add(1)?;
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(id) => return Some(id),
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct UndoStack {
     past: Vec<UndoEntry>,
@@ -1851,9 +1863,7 @@ impl UndoStack {
         after: &Document,
         changed_block: Option<(usize, usize)>,
     ) {
-        let id = NEXT_UNDO_ENTRY_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .expect("undo entry ID space exhausted");
+        let id = reserve_undo_id(&NEXT_UNDO_ENTRY_ID).expect("undo entry ID space exhausted");
         let preview = history_preview(&before, after, changed_block);
         self.past.push(UndoEntry {
             id,
@@ -4998,6 +5008,14 @@ mod tests {
             });
         }
         current
+    }
+
+    #[test]
+    fn undo_ids_stop_before_wrapping() {
+        let counter = AtomicU64::new(u64::MAX - 1);
+        assert_eq!(reserve_undo_id(&counter), Some(u64::MAX - 1));
+        assert_eq!(reserve_undo_id(&counter), None);
+        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
     }
 
     #[test]

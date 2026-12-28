@@ -3654,16 +3654,15 @@ fn page_field_from_instruction(instruction: &str) -> Option<PageField> {
             };
             field = PageField::from_date_pattern(pattern)?;
             remainder = after_pattern;
-        } else if let Some(after_switch) = remainder.strip_prefix(r"\*") {
+        } else {
             // MERGEFORMAT does not change the field value.
+            let after_switch = remainder.strip_prefix(r"\*")?;
             let (argument, after_argument) = split_field_token(after_switch.trim_ascii_start());
             if merge_format || !argument.eq_ignore_ascii_case("MERGEFORMAT") {
                 return None;
             }
             merge_format = true;
             remainder = after_argument;
-        } else {
-            return None;
         }
     }
 }
@@ -5850,10 +5849,8 @@ fn decode_xml_char_ref(reference: &[u8]) -> Option<char> {
     let text = std::str::from_utf8(reference).ok()?;
     let code_point = if let Some(hex) = text.strip_prefix("#x") {
         u32::from_str_radix(hex, 16).ok()?
-    } else if let Some(decimal) = text.strip_prefix('#') {
-        decimal.parse::<u32>().ok()?
     } else {
-        return None;
+        text.strip_prefix('#')?.parse::<u32>().ok()?
     };
     char::from_u32(code_point).filter(|ch| is_legal_xml_char(*ch))
 }

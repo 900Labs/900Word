@@ -48,7 +48,7 @@ When testing draft decisions, check that Cancel receives focus first, Tab and Sh
 
 ## Sprint 082 native Linux checks
 
-The [AT-SPI check](../scripts/check-linux-accessibility.py) exercises the installed WebKitGTK engine in an isolated X11 session. It reads the editor name, role, multiline and editable states, typed text, modal description and focus. Starting on Cancel, Shift+Tab reaches Save. Tab wraps to Cancel and then reaches Discard. Escape restores either the original caret offset or the selected text and leaves the draft unchanged.
+The [AT-SPI check](../scripts/check-linux-accessibility.py) exercises the installed WebKitGTK engine in an isolated X11 session. It waits for the enabled **Blank document** button and activates it through AT-SPI. The menu can appear before startup work finishes. The test reads the editor name, role, multiline and editable states and typed text. Ctrl+N on the dirty document must expose the modal description and focus. Starting on Cancel, Shift+Tab reaches Save. Tab wraps to Cancel and then reaches Discard. Escape restores either the original caret offset or the selected text and leaves the draft unchanged.
 
 WebKitGTK can report reverse Tab with an unidentified key and a Tab code. The dialog handles that combination while leaving active input method events alone. The focus restoration path uses the original editor and document, so replacing a document cannot replay an old caret into the replacement. See [the quality gate](QUALITY_GATE.md#native-linux-chooser-and-accessibility-checks) for commands. Actual speech output, hardware input and Wayland remain separate checks.
 

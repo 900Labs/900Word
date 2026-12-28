@@ -78,6 +78,8 @@ This 28 December 2026 rehearsal used the application and tooling at `382c992d7c`
 | Debian 12 arm64, WebKitGTK 2.50.6 under Xvfb | 394 portable tests passed with 11 optional cases skipped. Normal and minimum native workflows, GTK Open and Save As cancellation and confirmation, bold ODT reopen and About version passed. No Clippy or AT-SPI results from this image. |
 | Scripted usability | 62 task and configuration cases passed in Chromium 151 and WebKit 26.5, including typing, Undo, paste, drop, review, contents navigation and About. English, Spanish and Arabic About fit at 760 × 560 and 1200 × 800. The Arabic Help menu still uses an English fallback. The harness simulates desktop IPC, clipboard and drop events. |
 
+The [first hosted run](sprints/sprint-089-release-readiness.md#hosted-verification-follow-up) led to changes in the Rust checks, Undo ID allocation and native probes. The figures above describe the initial rehearsal. Use [PR 76](https://github.com/900Labs/900Word/pull/76) for the latest candidate results and check its head SHA before using any counts.
+
 Hands-on Windows, physical older computers, real assistive technology sessions and signed packages remain unverified for this candidate. See the [compatibility matrix](COMPATIBILITY_TESTING.md) and [keyboard checklist](ACCESSIBILITY.md) for additional manual coverage.
 
 ## Unreleased stabilization evidence — 28 December 2026
