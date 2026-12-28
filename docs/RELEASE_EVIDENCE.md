@@ -28,7 +28,7 @@ These rows describe what must be true for the `v0.2.0` source release. They are 
 | Source archive SHA-256 | Must come from `SHA256SUMS.txt` after release workflow completion | GitHub release notes or post-release evidence update |
 | SBOM artifact | Must be produced by the release workflow after tag push | GitHub release notes or post-release evidence update |
 | SBOM SHA-256 | Verify both entries of `SHA256SUMS.txt` against the downloaded artifacts | GitHub release notes or post-release evidence update |
-| Dependency review | Reconcile hosted alerts and review the [Linux warnings](sprints/sprint-089-release-readiness.md#dependency-review) | Release PR and post-merge check |
+| Dependency review | Reconcile hosted alerts and review the [Linux backports](sprints/sprint-089-release-readiness.md#dependency-review) | Release PR and post-merge check |
 | Compatibility evidence status | Must remain `not-run` unless generated or sanitized placeholder evidence supports a narrower claim | GitHub release notes or post-release evidence update |
 | Binary package status | Must remain `out-of-scope-for-v0.2.0` | GitHub release notes or post-release evidence update |
 
@@ -81,6 +81,10 @@ This 28 December 2026 rehearsal used the application and tooling at `382c992d7c`
 The [first hosted run](sprints/sprint-089-release-readiness.md#hosted-verification-follow-up) led to changes in the Rust checks, Undo ID allocation and native probes. The figures above describe the initial rehearsal. Use [PR 76](https://github.com/900Labs/900Word/pull/76) for the latest candidate results and check its head SHA before using any counts.
 
 At `e2af728527` the clean macOS gate and extracted archive passed 536 Rust, 305 frontend and three release tests. The external cases passed separately. All 267 archive files matched the commit, including executable permissions. Both native Mac print previews showed the expected text and closed on Cancel. Debian arm64 passed 395 portable tests and the chooser and accessibility checks. GTK logged a widget assertion during chooser dismissal. Both document checks and the draft history assertions passed.
+
+During [PR 76](https://github.com/900Labs/900Word/pull/76) review, four optimized glib iterator and GIO tests passed on macOS and Linux arm64. The display guard was checked with an unavailable connection as a unit test. The regression checks avoid disrupting a live display. Both local library sources are pinned in the [release inventory](../scripts/backports.mjs).
+
+A v0.1.0 ODT with a blank cover retained the expected first and second page text after conversion. Chromium and WebKit with simulated desktop commands exercised Cancel and Continue for DOCX paragraph revisions, including combined deletion warnings, Spanish and Arabic. Cancellation issued no file command.
 
 Hands-on Windows, physical older computers, human screen-reader sessions and signed packages remain unverified for this candidate. See the [compatibility matrix](COMPATIBILITY_TESTING.md) and [keyboard checklist](ACCESSIBILITY.md) for additional manual coverage.
 

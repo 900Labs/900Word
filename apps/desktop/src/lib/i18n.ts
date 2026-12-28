@@ -401,6 +401,10 @@ export type UiStringKey =
   | 'pdfReplacements'
   | 'shareReview'
   | 'pendingDeletions'
+  | 'docxShareReview'
+  | 'pendingDocxParagraphBreaks'
+  | 'pendingDocxParagraphBreaksAndDeletions'
+  | 'continueDocxExport'
   | 'cancelShare'
   | 'shareAnyway'
   | 'printUnavailable'
@@ -960,6 +964,10 @@ const english: UiStrings = {
   pdfReplacements: 'The PDF was saved. Unsupported characters ({examples}) were replaced with “?” in {count} places. Check the file before sharing or use Print to preserve the text.',
   shareReview: 'Include pending deletions?',
   pendingDeletions: 'Readers may see text marked for deletion. Cancel and accept the deletions first to remove that text from the copy.',
+  docxShareReview: 'Export DOCX with unreviewed paragraph breaks?',
+  pendingDocxParagraphBreaks: 'Inserted paragraph breaks lose their review markers in the DOCX copy. Readers can no longer reject those breaks to restore the previous layout. Cancel to review them in 900Word or save them in an ODT file.',
+  pendingDocxParagraphBreaksAndDeletions: 'Inserted paragraph breaks lose their review markers in the DOCX copy. Readers can no longer reject those breaks and may see text marked for deletion. Cancel to review the breaks and accept pending deletions in 900Word before exporting.',
+  continueDocxExport: 'Continue with DOCX export',
   cancelShare: 'Cancel',
   shareAnyway: 'Continue with deletions',
   printUnavailable: 'Print could not start. Try again or export a copy.',
@@ -1386,6 +1394,10 @@ const spanish: Partial<UiStrings> = {
   pdfReplacements: 'Se guardó el PDF. Se sustituyeron caracteres no admitidos ({examples}) por “?” en {count} posiciones. Revisa el archivo antes de compartirlo o usa Imprimir para conservar el texto.',
   shareReview: '¿Incluir las eliminaciones pendientes?',
   pendingDeletions: 'El texto marcado para eliminación puede quedar visible. Cancela y acepta los cambios para quitar ese texto de la copia.',
+  docxShareReview: '¿Exportar a DOCX con saltos de párrafo sin revisar?',
+  pendingDocxParagraphBreaks: 'Los saltos de párrafo insertados pierden sus marcas de revisión en la copia DOCX. Quien lea la copia ya no podrá rechazar esos saltos para recuperar la estructura anterior. Cancela para revisarlos en 900Word o conservarlos en un archivo ODT.',
+  pendingDocxParagraphBreaksAndDeletions: 'Los saltos de párrafo insertados pierden sus marcas de revisión en la copia DOCX. Quien lea la copia ya no podrá rechazar esos saltos y podría ver el texto marcado para eliminación. Cancela para revisar los saltos y aceptar las eliminaciones pendientes en 900Word antes de exportar.',
+  continueDocxExport: 'Continuar con la exportación a DOCX',
   cancelShare: 'Cancelar',
   shareAnyway: 'Continuar con las eliminaciones',
   printUnavailable: 'No se pudo iniciar la impresión. Vuelve a intentarlo o exporta una copia.',
@@ -1564,6 +1576,14 @@ const dictionaries: Record<UiLocaleTag, Partial<UiStrings>> = {
     noteInsertionUnavailable: 'ضع المؤشر داخل نص قابل للتحرير لإدراج حاشية.',
     open: 'فتح',
     exportPdf: 'تصدير PDF',
+    shareReview: 'تضمين عمليات الحذف المعلّقة؟',
+    pendingDeletions: 'قد يرى القرّاء النص المعلَّم للحذف. ألغِ التصدير واقبل عمليات الحذف أولًا لإزالة ذلك النص من النسخة.',
+    docxShareReview: 'تصدير DOCX مع فواصل فقرات قيد المراجعة؟',
+    pendingDocxParagraphBreaks: 'تفقد فواصل الفقرات المُدرجة علامات المراجعة في نسخة DOCX. لن يتمكن القرّاء من رفض تلك الفواصل لاستعادة بنية الفقرات السابقة. ألغِ التصدير لمراجعتها في 900Word أو الاحتفاظ بها في ملف ODT.',
+    pendingDocxParagraphBreaksAndDeletions: 'تفقد فواصل الفقرات المُدرجة علامات المراجعة في نسخة DOCX. لن يتمكن القرّاء من رفض تلك الفواصل، وقد يظهر لهم النص المعلَّم للحذف. ألغِ التصدير لمراجعة الفواصل وقبول عمليات الحذف المعلّقة في 900Word قبل التصدير.',
+    continueDocxExport: 'متابعة تصدير DOCX',
+    cancelShare: 'إلغاء',
+    shareAnyway: 'المتابعة مع الحذف',
     saved: 'تم الحفظ',
     properties: 'الخصائص',
     find: 'بحث',

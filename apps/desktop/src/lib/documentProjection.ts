@@ -633,6 +633,11 @@ export function trackedChangesInDocument(document: DocumentState | undefined): T
   return [...changes.values()].sort((left, right) => left.created_at.localeCompare(right.created_at));
 }
 
+export function documentHasTrackedParagraphBreaks(document: DocumentState | undefined): boolean {
+  return document?.sections.some((section) => section.blocks.some(blockContainsParagraphBreak) ||
+    pageRegionKinds.some((kind) => section.page_regions?.[kind]?.blocks?.some(blockContainsParagraphBreak))) ?? false;
+}
+
 export function noteSummariesInDocument(document: DocumentState | undefined): NoteSummary[] {
   if (!document) {
     return [];

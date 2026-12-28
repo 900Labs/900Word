@@ -16,13 +16,13 @@
 
 The first release track focuses on safe local document editing with OpenDocument Text (`.odt`) as the native format. DOCX support is import/export conversion only. Network sync, real-time collaboration, runtime plugins, legacy binary `.doc`, and full encryption are intentionally deferred until their security and privacy designs are documented and tested.
 
-## v0.2.0 source release candidate
+## v0.2.0 source release
 
-This candidate is for developers and early testers who build from source. [Read the release notes](docs/releases/v0.2.0.md) for changes since [v0.1.0](docs/releases/v0.1.0.md), including draft protection, revision history, recorded paste and editable tables of contents.
+This release is for developers and early testers who build from source. [Read the release notes](docs/releases/v0.2.0.md) for changes since [v0.1.0](docs/releases/v0.1.0.md), including draft protection, revision history, recorded paste and editable tables of contents.
 
 Save in ODT to continue editing. Use a copy for DOCX conversion, check import warnings and resolve tracked edits in 900Word before sharing. Other editors can drop review information while keeping deleted text visible. TXT, sanitized HTML, lightweight PDF and WebView printing are available. Telemetry is off by default.
 
-The [evidence ledger](docs/RELEASE_EVIDENCE.md#sprint-089-source-candidate) lists the tested documents and environments. Check the [known Linux dependency risks](docs/sprints/sprint-089-release-readiness.md#dependency-review) before using this build.
+The [evidence ledger](docs/RELEASE_EVIDENCE.md#sprint-089-source-candidate) lists the tested documents and environments. Build from the complete source tree. It includes [verified local changes to glib and Tao](vendor/README.md) for the Linux desktop.
 
 ## Testing the current source
 

@@ -22,6 +22,17 @@ describe('i18n', () => {
     }
   });
 
+  it('localizes the DOCX review warnings and choices', () => {
+    for (const locale of ['es-ES', 'ar']) {
+      for (const key of ['docxShareReview', 'pendingDocxParagraphBreaks', 'pendingDocxParagraphBreaksAndDeletions',
+        'continueDocxExport', 'cancelShare'] as const) {
+        expect(translate(locale, key)).not.toBe(translate('en-US', key));
+      }
+      expect(translate(locale, 'pendingDocxParagraphBreaks')).toContain('ODT');
+      expect(translate(locale, 'pendingDocxParagraphBreaksAndDeletions')).toContain('DOCX');
+    }
+  });
+
   it('localizes contents and session history controls in both non-English locales', () => {
     expect(translate('es-ES', 'editContents')).toBe('Editar índice');
     expect(translate('es-ES', 'restoreRevision')).toBe('Restaurar');

@@ -15,9 +15,11 @@ Documents stay on the user's machine unless the user explicitly exports or share
 
 ## Before sharing an ODT
 
+Check the source in its original application for hidden content. 900Word omits spans with explicitly hidden ODT character styles and warns on import. Inherited or conditional formatting can still expose text. Remove private material before conversion.
+
 An ODT can contain a deleted passage, its author and its change time. Other applications can display deleted text. Accept or reject pending edits, check comments and review cached contents labels before distributing the file. Refresh from headings to remove obsolete labels, then reapply any custom wording.
 
-If you [pasted several paragraphs while recording](sprints/sprint-088-review-index.md), review them in 900Word first. Saving in Writer can remove review information for the document while keeping the visible words. The plain-text preview starts empty. Paste only the text you want to insert.
+If you [pasted several paragraphs while recording](sprints/sprint-088-review-index.md), review them in 900Word first. Desktop DOCX export asks before losing tracked paragraph breaks. Cancel to resolve changes first. Saving in Writer can remove review information for the document while keeping the visible words. The plain-text preview starts empty. Paste only the text you want to insert.
 
 **Revision history** uses the current document’s in-memory Undo stack. A restore changes the draft. Saving, exporting or making a recovery copy afterward can retain that restored content. The snapshot list itself is never added to those files.
 

@@ -131,6 +131,9 @@
   import { printIsolatedHtml, substitutionSummary, type PdfSubstitution } from './lib/printWorkflow';
   import {
     buildPdfExportOptions,
+    exportReviewWarning,
+    type ExportFormat,
+    type ExportReviewWarning,
     type PdfExportOptions,
     type PdfPageRangeMode
   } from './lib/exportWorkflow';
@@ -174,7 +177,7 @@
     byte_len: number;
   }
 
-  type ExportFormat = 'txt' | 'html' | 'pdf' | 'docx';
+  type SharingDialogContent = { kind: 'confirmation'; warning: ExportReviewWarning } | { kind: 'pdf'; warning: string };
 
   interface DictionaryInfo {
     language_tag: string;
@@ -607,7 +610,7 @@
   let editorHost: HTMLDivElement;
   let printHost: HTMLDivElement;
   let sharingDialog: HTMLDialogElement;
-  let pdfWarning = $state('');
+  let sharingDialogContent = $state<SharingDialogContent>({ kind: 'confirmation', warning: 'pendingDeletions' });
   let findInput = $state<HTMLInputElement | undefined>();
   let replaceInput = $state<HTMLInputElement | undefined>();
   let commentBodyInput = $state<HTMLTextAreaElement | undefined>();
@@ -1285,8 +1288,8 @@
     }
   }
 
-  async function showSharingDialog(warning = '') {
-    pdfWarning = warning;
+  async function showSharingDialog(content: SharingDialogContent) {
+    sharingDialogContent = content;
     await tick();
     sharingDialog.returnValue = 'cancel';
     const closed = new Promise<boolean>((resolve) => {
@@ -1308,14 +1311,14 @@
   async function shareDocument(format: ExportFormat | 'print') {
     try {
       await draftWorkflow.mutate(async () => {
-        pdfWarning = '';
         const options = format === 'pdf' ? pdfExportOptions() : {};
         if (!options) {
           status = tr('exportPdfInvalidRange');
           return;
         }
         await waitForEditorSync();
-        if (trackedChanges.some((change) => change.kind === 'deletion') && !await showSharingDialog()) {
+        const warning = exportReviewWarning(documentState, format);
+        if (warning && !await showSharingDialog({ kind: 'confirmation', warning })) {
           return;
         }
         if (format === 'print') {
@@ -1331,7 +1334,7 @@
         status = tr(exportSuccess[format], { bytes: result.byte_len });
         if (format === 'pdf' && result.encoding_replacement_count > 0) {
           const { examples } = substitutionSummary(result.warnings);
-          await showSharingDialog(tr('pdfReplacements', { count: result.encoding_replacement_count, examples }));
+          await showSharingDialog({ kind: 'pdf', warning: tr('pdfReplacements', { count: result.encoding_replacement_count, examples }) });
         }
       });
     } catch (error) {
@@ -7160,13 +7163,18 @@
 
 <dialog lang={settings.ui_locale} dir={uiDirection} bind:this={sharingDialog} class="sharing-dialog" onkeydown={navigateDecision} aria-labelledby="share-title" aria-describedby="share-note">
   <form method="dialog">
-    <h2 id="share-title">{tr(pdfWarning ? 'pdfReview' : 'shareReview')}</h2>
-    <p id="share-note">{pdfWarning || tr('pendingDeletions')}</p>
-    <div>
-      <button type="submit" value="cancel">{tr(pdfWarning ? 'close' : 'cancelShare')}</button>
-      {#if !pdfWarning}
-        <button type="submit" value="continue">{tr('shareAnyway')}</button>
-      {/if}
-    </div>
+    {#if sharingDialogContent.kind === 'pdf'}
+      <h2 id="share-title">{tr('pdfReview')}</h2>
+      <p id="share-note">{sharingDialogContent.warning}</p>
+      <div><button type="submit" value="cancel">{tr('close')}</button></div>
+    {:else}
+      {@const onlyDeletions = sharingDialogContent.warning === 'pendingDeletions'}
+      <h2 id="share-title">{tr(onlyDeletions ? 'shareReview' : 'docxShareReview')}</h2>
+      <p id="share-note">{tr(sharingDialogContent.warning)}</p>
+      <div>
+        <button type="submit" value="cancel">{tr('cancelShare')}</button>
+        <button type="submit" value="continue">{tr(onlyDeletions ? 'shareAnyway' : 'continueDocxExport')}</button>
+      </div>
+    {/if}
   </form>
 </dialog>

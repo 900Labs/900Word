@@ -13,9 +13,9 @@ Give developers and early testers a verifiable source distribution. Keep the ori
 
 ## Dependency review
 
-On 28 December 2026 the default branch at `1f5d58ca2d` had 16 open Dependabot alerts. Comparing the affected ranges with [npm](../../package-lock.json) and [Cargo](../../Cargo.lock) shows that the candidate excludes 15, including the critical and high findings. GitHub evaluates the default branch again after merge. No alert was dismissed.
+On 28 December 2026 the default branch at `1f5d58ca2d` had 16 open Dependabot alerts. Comparing the affected ranges with [npm](../../package-lock.json) and [Cargo](../../Cargo.lock) shows that the original candidate excludes 15, including the critical and high findings. GitHub evaluates the default branch again after merge. No alert was dismissed.
 
-| Package | Locked version | Alerts on main | Inside affected ranges here |
+| Package | Locked version | Alerts on main | Original versions in range |
 | --- | --- | ---: | ---: |
 | vite | 7.3.8 | 6 | 0 |
 | @vitest/mocker | 4.1.12 | 2 | 0 |
@@ -26,12 +26,12 @@ On 28 December 2026 the default branch at `1f5d58ca2d` had 16 open Dependabot al
 | cookie | 0.18.3 | 1 | 0 |
 | glib | 0.18.5 | 1 | 1 |
 
-The local npm audit reported zero vulnerabilities. Cargo audit reported nine allowed warnings, seven for maintenance and two for unsound code. This sprint leaves the existing audit policy in place. The two Linux issues need a release review.
+Before the backports, npm audit reported zero vulnerabilities and Cargo audit reported nine warnings. Two concerned unsound code in the Linux desktop stack. The [local backports](../../vendor/README.md) keep the existing version numbers and Rust 1.88 support. The table compares version ranges only.
 
-- **glib 0.18.5.** The affected string iterator can yield invalid references. GTK 0.18.2 and webkit2gtk 2.0.2 use the 0.18 line. The fix starts in 0.20.0. [RustSec RUSTSEC-2024-0429](https://rustsec.org/advisories/RUSTSEC-2024-0429.html) A source search found no use of `array_iter_str` or `VariantStrIter` outside glib in the app or the locked crate sources. Runtime exposure remains uncertain.
-- **Tao 0.35.3.** A new X11 display connection can fail while obtaining a display handle. This can crash the process and lose unsaved work. The advisory lists a fix in 0.37.2. [RustSec RUSTSEC-2026-0717](https://rustsec.org/advisories/RUSTSEC-2026-0717.html) The Linux Save As and export path uses tauri-plugin-dialog 2.7.1, which sets a parent window. A working X11 session exercises the success path only. tauri-runtime-wry 2.11.3 selects Tao 0.35.
+- **glib 0.18.5** supplies the GTK and WebKit bindings. Its string iterator now passes a mutable output pointer using the [gtk-rs correction](https://github.com/gtk-rs/gtk-rs-core/pull/1343). [RUSTSEC-2024-0429](https://rustsec.org/advisories/RUSTSEC-2024-0429.html)
+- **Tao 0.35.3** supplies the native window and event loop. Opening a separate X11 connection can fail, including during Save As or export. Check the connection before requesting a screen or root window and return an unavailable handle where supported. [RUSTSEC-2026-0717](https://rustsec.org/advisories/RUSTSEC-2026-0717.html)
 
-Both fixes fall outside the locked dependency ranges. Review the residual risk explicitly before tagging. Plan the desktop dependency upgrade separately and recheck Rust 1.88 support, Linux file dialogs and macOS draft protection on quit. Reconcile hosted alerts again on the reviewed merge.
+The audit policy is unchanged. Cargo audit now reports seven maintenance warnings for `chrono`, `proc-macro-error` and five `unic-*` packages. Registry checks can skip local sources. The [inventory check](../../scripts/backports.mjs) verifies the two source trees in the checkout and archive. Keep monitoring upstream and replace these copies when compatible fixed versions are available. Retest the compiler floor, Linux dialogs, the macOS termination delegate and WebView2 cleanup on upgrade.
 
 ## Hosted verification follow-up
 
@@ -43,8 +43,15 @@ The [first PR run](https://github.com/900Labs/900Word/actions/runs/52349941815) 
 
 The [second Ubuntu run](https://github.com/900Labs/900Word/actions/runs/52351548054/job/161920215352) timed out after starting the new document. Local reproduction on the matching Ubuntu packages showed a role difference. The same application on Debian exposed an entry. Ubuntu exposed an embedded control with both declared and computed textbox roles. The probe now checks [the exact attributes and behavior](../ACCESSIBILITY.md#sprint-082-native-linux-checks) on that path. The [Windows rerun](https://github.com/900Labs/900Word/actions/runs/52351548054/job/161920215743) passed the full editing workflow, both print cancellations and 518 workspace tests. WebView2 still logged shutdown error 1412.
 
+The [Arm macOS job](https://github.com/900Labs/900Word/actions/runs/52352905052/job/161924907235) was cancelled without an available runner. Keep the editing, Quit, print and file dialog checks on hosted macOS 15 Intel and run them locally on Apple silicon. The Windows build script now selects the resource filename emitted by the host compiler. Native MinGW remains unverified.
+
+## Review corrections
+
+- Preserve intentionally blank native ODT cover regions from v0.1.0 while retaining Writer inheritance. Exclude spans with directly hidden character styles before processing annotations and revision ranges. Warn and protect the original. See [format limits](../FILE_FORMATS.md).
+- Ask before desktop DOCX export drops paragraph-break tracking. Include pending deletions in the same confirmation, with Cancel focused. Check the [sharing guidance](../PRIVACY.md#before-sharing-an-odt).
+
 ## Acceptance and handoff
 
 The [evidence ledger](../RELEASE_EVIDENCE.md#sprint-089-source-candidate) records the generated Writer cycles, revision behavior, usability and platform checks. Keep release PR results and final tagged hashes with the revision they describe. A candidate archive changes when the squash merge changes its commit ID.
 
-Hold the tag for a reviewed merge, clean rerun, decision on the Linux risks and release authorization. Signing, installers, hands-on Windows testing and older physical hardware remain outside this source sprint.
+Verify all checks and rerun the clean gate after the squash merge before tagging. Signing, installers, hands-on Windows testing and older physical hardware remain outside this source sprint.

@@ -6,7 +6,7 @@ The v0.2.0 source distribution targets developers and early testers. Use the [re
 
 ## Prepare a candidate
 
-1. Reconcile open dependency alerts against the candidate lockfiles. Review the [Linux warnings](sprints/sprint-089-release-readiness.md#dependency-review), audit output and platform limits. Record the decision on outstanding risks in the release PR.
+1. Reconcile open dependency alerts against the candidate lockfiles. Review the [Linux backports](sprints/sprint-089-release-readiness.md#dependency-review), audit output and platform limits. Compare the [vendored sources](../vendor/README.md) with their upstream archives. Verify the SBOM backport entries. Record the decision on outstanding risks in the release PR.
 2. Update the changelog, versioned notes, sprint record and version fields. Check the visible About panel. Keep native document identifiers stable.
 3. In a separate clean checkout of the intended revision, run the commands below. Use the [build prerequisites](../README.md#build-from-source), Git, Bash, ripgrep, tar, gzip, shasum, cargo-audit and cargo-deny. npm audit, RustSec and uncached packages need registry access.
 4. Open the PR against `main` with the candidate SHA, results, material limitations and compatibility scope. Review all platform jobs. Obtain approval and the required checks before squash merge.

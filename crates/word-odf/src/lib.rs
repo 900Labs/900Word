@@ -2,6 +2,7 @@ use jiff::{civil::Date, tz::Offset, Timestamp};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::{Namespace, QName, ResolveResult};
 use quick_xml::{NsReader, Reader, XmlVersion};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::io::{Cursor, Read, Write};
@@ -434,6 +435,12 @@ pub fn read_odt_bytes_with_limits(
         return Err(OdtError::MissingContent);
     }
 
+    let mut hidden_styles = BTreeSet::new();
+    collect_hidden_character_styles(&styles, "styles.xml", &mut hidden_styles)?;
+    collect_hidden_character_styles(&content, "content.xml", &mut hidden_styles)?;
+    let content = omit_hidden_spans(&content, "content.xml", &hidden_styles)?;
+    let styles = omit_hidden_spans(&styles, "styles.xml", &hidden_styles)?;
+
     let (title, legacy_soft_page_breaks) = extract_odt_metadata(&meta)?;
     let mut page_break_styles = BTreeMap::new();
     collect_page_break_styles(&styles, "styles.xml", &mut page_break_styles)?;
@@ -471,7 +478,140 @@ pub fn read_odt_bytes_with_limits(
         }
         document.warnings.extend(parsed_regions.warnings);
     }
+    if matches!(content, Cow::Owned(_)) || matches!(styles, Cow::Owned(_)) {
+        document.warnings.push(DocumentWarning {
+            code: "odt_hidden_text_omitted".to_owned(),
+            message: "Text with a hidden ODT character style was omitted during import".to_owned(),
+        });
+    }
     Ok(document)
+}
+
+fn collect_hidden_character_styles(
+    xml: &str,
+    part: &str,
+    hidden: &mut BTreeSet<String>,
+) -> Result<(), OdtError> {
+    const MAX_HIDDEN_STYLES: usize = 4096;
+    const MAX_STYLE_NAME_BYTES: usize = 256;
+    if !xml.contains("display") {
+        return Ok(());
+    }
+    let mut reader = NsReader::from_str(xml);
+    let mut depth = 0_usize;
+    let mut style_container = false;
+    let mut character_style = None;
+    loop {
+        let event = reader
+            .read_event()
+            .map_err(|error| xml_error(part, error))?;
+        match event {
+            Event::Start(ref tag) | Event::Empty(ref tag) => {
+                let resolver = reader.resolver();
+                let (namespace, name) = resolver.resolve_element(tag.name());
+                let start = matches!(event, Event::Start(_));
+                if depth == 1 {
+                    if namespace == ResolveResult::Bound(OFFICE_NAMESPACE)
+                        && matches!(name.as_ref(), b"body" | b"master-styles")
+                    {
+                        return Ok(());
+                    }
+                    style_container = start
+                        && namespace == ResolveResult::Bound(OFFICE_NAMESPACE)
+                        && matches!(name.as_ref(), b"styles" | b"automatic-styles");
+                } else if depth == 2 && style_container {
+                    character_style = if start
+                        && namespace == ResolveResult::Bound(STYLE_NAMESPACE)
+                        && name.as_ref() == b"style"
+                        && style_xml_attribute(tag, resolver, STYLE_NAMESPACE, b"family")?
+                            .as_deref()
+                            == Some("text")
+                    {
+                        style_xml_attribute(tag, resolver, STYLE_NAMESPACE, b"name")?
+                    } else {
+                        None
+                    };
+                } else if depth == 3
+                    && style_container
+                    && namespace == ResolveResult::Bound(STYLE_NAMESPACE)
+                    && name.as_ref() == b"text-properties"
+                {
+                    if let Some(style) = &character_style {
+                        if style_xml_attribute(tag, resolver, IMAGE_TEXT_NAMESPACE, b"display")?
+                            .as_deref()
+                            == Some("none")
+                        {
+                            if style.len() > MAX_STYLE_NAME_BYTES
+                                || (hidden.len() == MAX_HIDDEN_STYLES && !hidden.contains(style))
+                            {
+                                return Err(xml_error(
+                                    part,
+                                    "Unsupported hidden ODT character styles",
+                                ));
+                            }
+                            hidden.insert(style.clone());
+                        }
+                    }
+                }
+                depth += usize::from(start);
+            }
+            Event::End(_) => depth = depth.saturating_sub(1),
+            Event::Eof => return Ok(()),
+            _ => {}
+        }
+    }
+}
+
+fn omit_hidden_spans<'a>(
+    xml: &'a str,
+    part: &str,
+    hidden: &BTreeSet<String>,
+) -> Result<Cow<'a, str>, OdtError> {
+    if hidden.is_empty() {
+        return Ok(Cow::Borrowed(xml));
+    }
+    // Filter before scanning revision and annotation ranges, so their markers
+    // and body text cannot be reattached outside the omitted subtree.
+    let mut reader = NsReader::from_str(xml);
+    let mut filtered: Option<String> = None;
+    let mut copied_until = 0;
+    loop {
+        let offset = reader.buffer_position() as usize;
+        match reader
+            .read_event()
+            .map_err(|error| xml_error(part, error))?
+        {
+            Event::Start(start) => {
+                let resolver = reader.resolver();
+                let (namespace, name) = resolver.resolve_element(start.name());
+                if namespace == ResolveResult::Bound(IMAGE_TEXT_NAMESPACE)
+                    && name.as_ref() == b"span"
+                    && style_xml_attribute(&start, resolver, IMAGE_TEXT_NAMESPACE, b"style-name")?
+                        .as_deref()
+                        .is_some_and(|style| hidden.contains(style))
+                {
+                    let output = filtered.get_or_insert_with(String::new);
+                    output.push_str(&xml[copied_until..offset]);
+                    // Retain a markup boundary between the two visible text runs.
+                    output.push_str("<!-- -->");
+                    reader
+                        .read_to_end(start.name())
+                        .map_err(|error| xml_error(part, error))?;
+                    copied_until = reader.buffer_position() as usize;
+                }
+            }
+            Event::Eof => {
+                return Ok(match filtered {
+                    Some(mut filtered) => {
+                        filtered.push_str(&xml[copied_until..]);
+                        Cow::Owned(filtered)
+                    }
+                    None => Cow::Borrowed(xml),
+                });
+            }
+            _ => {}
+        }
+    }
 }
 
 fn read_entry_bytes(
@@ -3051,15 +3191,20 @@ impl PageRegionParseState {
         });
         if enabled {
             for (slot, regular) in slots {
-                if !self.visible_overrides.contains(page_region_label(slot)) {
-                    let mut fallback = self.regions.region(regular).clone();
-                    let hidden = self.regions.region(slot);
-                    if hidden.has_content() || hidden.read_only {
-                        self.mark_region_read_only(slot);
-                        fallback.read_only = true;
-                    }
-                    *self.regions.region_mut(slot) = fallback;
+                let label = page_region_label(slot);
+                // Older native saves omitted blank slots under an explicit setting.
+                if self.visible_overrides.contains(label)
+                    || (setting == Some(true) && !self.seen_regions.contains(label))
+                {
+                    continue;
                 }
+                let mut fallback = self.regions.region(regular).clone();
+                let hidden = self.regions.region(slot);
+                if hidden.has_content() || hidden.read_only {
+                    self.mark_region_read_only(slot);
+                    fallback.read_only = true;
+                }
+                *self.regions.region_mut(slot) = fallback;
             }
         }
         enabled
@@ -8195,6 +8340,117 @@ mod tests {
     }
 
     #[test]
+    fn hidden_character_style_omits_text_bookmarks_and_comments() {
+        let content = r#"<office:document-content
+            xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+          <office:body><office:text><text:p>Before <text:span text:style-name="HiddenWords">
+            <text:bookmark text:name="private-bookmark"/>
+            <office:annotation office:name="private"><text:p>Hidden comment</text:p></office:annotation>
+            Hidden phrase<office:annotation-end office:name="private"/>
+          </text:span>after <text:span text:style-name="Unrelated">visible.</text:span></text:p></office:text></office:body>
+        </office:document-content>"#;
+        let styles = r#"<office:document-styles
+            xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:alias="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+            xmlns:s="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+            xmlns:fake="urn:other">
+          <office:styles>
+            <s:style s:name="HiddenWords" s:family="text"><s:text-properties alias:display="none"/></s:style>
+            <s:style s:name="Unrelated" s:family="text"><s:text-properties fake:display="none"/></s:style>
+          </office:styles>
+        </office:document-styles>"#;
+        let parsed =
+            read_odt_bytes(&test_package_with_content_and_styles(content, styles)).unwrap();
+        let [Block::Paragraph(paragraph)] = parsed.sections[0].blocks.as_slice() else {
+            panic!("expected a paragraph");
+        };
+        assert_eq!(
+            paragraph
+                .inlines
+                .iter()
+                .map(|inline| inline.text.as_str())
+                .collect::<String>(),
+            "Before after visible."
+        );
+        assert!(paragraph.bookmark_id.is_none());
+        assert!(parsed.comments.is_empty());
+        assert_eq!(parsed.warnings.len(), 1);
+        assert_eq!(parsed.warnings[0].code, "odt_hidden_text_omitted");
+        let xml = content_xml_from_package(&write_odt_bytes(&parsed).unwrap());
+        assert!(!xml.contains("Hidden phrase") && !xml.contains("Hidden comment"));
+    }
+
+    #[test]
+    fn hidden_revision_endpoint_does_not_mark_following_visible_text() {
+        let xml = r#"<office:document-content
+            xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+            xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+            xmlns:dc="http://purl.org/dc/elements/1.1/">
+          <office:automatic-styles><style:style style:name="HiddenWords" style:family="text">
+            <style:text-properties text:display="none"/>
+          </style:style></office:automatic-styles>
+          <office:body><office:text>
+            <text:tracked-changes><text:changed-region text:id="ct1"><text:insertion><office:change-info>
+              <dc:creator>Test reviewer</dc:creator><dc:date>2026-01-01</dc:date>
+            </office:change-info></text:insertion></text:changed-region></text:tracked-changes>
+            <text:p>Before <text:change-start text:change-id="ct1"/>visible text <text:span text:style-name="HiddenWords">hidden<text:change-end text:change-id="ct1"/></text:span>after.</text:p>
+          </office:text></office:body>
+        </office:document-content>"#;
+        let parsed = read_odt_bytes(&test_package_with_content(xml)).unwrap();
+        assert_eq!(
+            parsed.sections[0].blocks,
+            [paragraph_block("Before visible text after.")]
+        );
+        let mut warnings = parsed
+            .warnings
+            .iter()
+            .map(|warning| warning.code.as_str())
+            .collect::<Vec<_>>();
+        warnings.sort_unstable();
+        assert_eq!(
+            warnings,
+            ["odt_hidden_text_omitted", "odt_unsupported_tracked_change"]
+        );
+    }
+
+    #[test]
+    fn removing_hidden_spans_keeps_empty_paragraphs_and_explicit_breaks() {
+        let mut source = Document::new_untitled();
+        source.sections[0].blocks = vec![
+            paragraph_block("Before"),
+            Block::Paragraph(Paragraph {
+                bookmark_id: None,
+                style: "body".into(),
+                format: Default::default(),
+                inlines: Vec::new(),
+            }),
+            Block::PageBreak,
+            paragraph_block("After"),
+        ];
+        let content = render_content_xml(&source, &BTreeMap::new())
+            .unwrap()
+            .replace(
+                "</office:automatic-styles>",
+                r#"<style:style style:name="HiddenWords" style:family="text"><style:text-properties text:display="none"/></style:style></office:automatic-styles>"#,
+            )
+            .replace(
+                r#"<text:p text:style-name="body"></text:p>"#,
+                r#"<text:p text:style-name="body"><text:span text:style-name="HiddenWords">Not visible</text:span></text:p>"#,
+            );
+        assert!(content.contains("Not visible"));
+        let package = test_package_with_content_and_styles(&content, &render_styles_xml(&source));
+        let parsed = read_odt_bytes(&package).unwrap();
+        assert_eq!(parsed.sections[0].blocks, source.sections[0].blocks);
+        assert_eq!(parsed.warnings.len(), 1);
+        assert_eq!(parsed.warnings[0].code, "odt_hidden_text_omitted");
+        let reopened = read_odt_bytes(&write_odt_bytes(&parsed).unwrap()).unwrap();
+        assert_eq!(reopened.sections[0].blocks, source.sections[0].blocks);
+        assert!(reopened.warnings.is_empty());
+    }
+
+    #[test]
     fn formatted_live_dates_use_fixed_odf_styles_and_round_trip() {
         let mut document = Document::new_untitled();
         document.meta.modified_at = "2026-03-09T12:00:00Z".parse().unwrap();
@@ -8623,6 +8879,36 @@ mod tests {
             document.sections[0].page_regions
         );
         assert!(parsed.warnings.is_empty());
+    }
+
+    #[test]
+    fn legacy_native_missing_first_regions_stay_blank_on_reopen_and_save() {
+        // 900Word 0.1.0 omitted empty first regions and recorded the setting.
+        let styles = r#"<office:document-styles
+            xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+            xmlns:word900="urn:900labs:900word:metadata">
+            <office:master-styles>
+              <style:master-page style:name="900w-master-page" word900:different-first-page="true">
+                <style:header><text:p>Regular header</text:p></style:header>
+                <style:footer><text:p>Regular footer</text:p></style:footer>
+              </style:master-page>
+            </office:master-styles></office:document-styles>"#;
+        let content = render_content_xml(&Document::new_untitled(), &BTreeMap::new()).unwrap();
+        let document = read_odt_bytes(&test_package_with_content_and_styles(&content, styles))
+            .expect("legacy native package should open");
+        let regions = &document.sections[0].page_regions;
+        assert!(regions.different_first_page);
+        assert!(regions.first_header.blocks.is_empty());
+        assert!(regions.first_footer.blocks.is_empty());
+        assert!(regions.header.has_content());
+        assert!(regions.footer.has_content());
+        assert!(document.warnings.is_empty());
+
+        let reopened = read_odt_bytes(&write_odt_bytes(&document).unwrap()).unwrap();
+        assert_eq!(&reopened.sections[0].page_regions, regions);
+        assert!(reopened.warnings.is_empty());
     }
 
     #[test]

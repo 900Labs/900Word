@@ -2,15 +2,19 @@
 
 All notable changes to 900Word are tracked here.
 
-## 0.2.0 — Source release candidate
+## 0.2.0 - 2026-12-28
 
 ### Release preparation
 
 - Show the package version in About and correct the Spanish and Arabic labels. Verify the proposed version against the desktop app, workspace, lockfiles and release tag.
 - Test the committed source archive and include checksums for both source and dependency inventory. Require the Rust audit tools on the release path.
-- Document [known Linux dependency issues](docs/sprints/sprint-089-release-readiness.md#dependency-review) and [review precautions](docs/releases/v0.2.0.md#before-sharing).
+- Document [Linux dependency fixes](docs/sprints/sprint-089-release-readiness.md#dependency-review) and [review precautions](docs/releases/v0.2.0.md#before-sharing).
 
 ### Security
+
+- Include [glib and Tao source fixes](vendor/README.md) for string iteration and unavailable Linux displays. Verify the patched sources when generating the inventory.
+- Omit ODT spans with explicitly hidden character styles and warn before saving a copy. Preserve intentionally blank first-page regions from v0.1.0.
+- Ask before exporting pending paragraph revisions to DOCX. Explain possible deletion exposure in the same dialog.
 
 - Validate recovery directories and reject symlinked or non-regular ODT and DOCX inputs. Reject oversized native output before replacing existing files or pruning recovery copies.
 - Enforce bounded dimensions for supported direct and packaged images, including WebP. The shared JPEG reader handles legal marker padding.
