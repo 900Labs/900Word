@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { EditorState, NodeSelection, TextSelection, type Transaction } from 'prosemirror-state';
+import { Decoration } from 'prosemirror-view';
 import {
   findEditorDocMatches,
   addEditorCommentTransaction,
+  adjustSelectedListLevelTransaction,
   clearEditorDirectFormattingTransaction,
   continueListOnEnterTransaction,
   editorDocPlainText,
@@ -14,6 +16,7 @@ import {
   insertEditorNoteReferenceTransaction,
   insertTableTransaction,
   mapSpellIssuesToEditorRanges,
+  orderedListMarkerPlugin,
   pastePlainTextAsBlocksTransaction,
   recordComposedTextTransaction,
   recordSelectedDeletionTransaction,
@@ -44,6 +47,45 @@ import {
 } from './editor';
 import { supportedSchema } from './editorSchema';
 import { editorDocToWordCoreBlocks } from './documentProjection';
+
+describe('ordered list marker decorations', () => {
+  function list(type: 'ordered_list' | 'bullet_list', levels: number[]) {
+    return supportedSchema.node(type, null, levels.map((level) =>
+      supportedSchema.node('list_item', { level }, supportedSchema.node('paragraph', null, supportedSchema.text('Item')))
+    ));
+  }
+
+  it('updates independent ordered markers after indentation and keeps adjacent lists separate', () => {
+    const first = list('ordered_list', [1, 2, 2, 1, 2]);
+    const second = list('ordered_list', [1, 2]);
+    const bullets = list('bullet_list', [1, 2, 2, 1, 2]);
+    const doc = supportedSchema.node('doc', null, [first, second, bullets]);
+    const state = EditorState.create({ doc, plugins: [orderedListMarkerPlugin] });
+    const itemSize = first.child(0).nodeSize;
+    const marker = (listStart: number, itemIndex: number, value: string) => {
+      const from = listStart + 1 + itemIndex * itemSize;
+      return Decoration.node(from, from + itemSize, { value });
+    };
+    const markers = orderedListMarkerPlugin.getState(state);
+
+    expect(markers?.find()).toEqual([
+      marker(0, 1, '1'), marker(0, 3, '2'), marker(0, 4, '1'), marker(first.nodeSize, 1, '1')
+    ]);
+
+    const selection = TextSelection.create(doc, 3 + 2 * itemSize);
+    const moved = state.apply(state.tr.setSelection(selection));
+    expect(orderedListMarkerPlugin.getState(moved)).toBe(markers);
+
+    const edit = adjustSelectedListLevelTransaction(moved, 1);
+    expect(edit).toBeDefined();
+    const edited = moved.apply(edit!);
+    expect(orderedListMarkerPlugin.getState(edited)?.find()).toEqual([
+      marker(0, 1, '1'), marker(0, 2, '1'), marker(0, 4, '1'), marker(first.nodeSize, 1, '1')
+    ]);
+    expect(edited.doc.child(0).child(2).attrs).toEqual({ level: 3 });
+    expect(edited.doc.textContent).toBe(doc.textContent);
+  });
+});
 
 describe('recordComposedTextTransaction', () => {
   function initialState(text: string, from: number, to = from) {

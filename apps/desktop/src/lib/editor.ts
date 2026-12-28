@@ -1,5 +1,5 @@
 import { Fragment, type Mark, type MarkType, type Node as ProseMirrorNode, type ResolvedPos } from 'prosemirror-model';
-import { EditorState, NodeSelection, type Transaction } from 'prosemirror-state';
+import { EditorState, NodeSelection, Plugin, type Transaction } from 'prosemirror-state';
 import { TextSelection } from 'prosemirror-state';
 import { Decoration, DecorationSet, EditorView } from 'prosemirror-view';
 import 'prosemirror-view/style/prosemirror.css';
@@ -162,6 +162,80 @@ const pendingTrackedComposition = new WeakMap<EditorView, () => void>();
 const REFRESH_SELECTION_FORMATTING_META = '900word-refresh-selection-formatting';
 const LOCAL_TRACKED_CHANGE_AUTHOR = 'Local User';
 
+interface OrderedListMarker {
+  from: number;
+  to: number;
+  value: number;
+}
+
+// ProseMirror keeps unchanged nodes across transactions. Store ranges relative
+// to each node's content so typing before a list cannot invalidate its numbering.
+const orderedListMarkersByNode = new WeakMap<ProseMirrorNode, OrderedListMarker[]>();
+
+function orderedListMarkers(node: ProseMirrorNode): OrderedListMarker[] {
+  if (node.isTextblock || node.isLeaf || node.type === supportedSchema.nodes.bullet_list) {
+    return [];
+  }
+  const cached = orderedListMarkersByNode.get(node);
+  if (cached) {
+    return cached;
+  }
+
+  const markers: OrderedListMarker[] = [];
+  if (node.type === supportedSchema.nodes.ordered_list) {
+    const ancestors: number[] = [];
+    const counts = Array<number>(8).fill(0);
+    let precedingValue = 0;
+    node.forEach((item, offset) => {
+      const level = Number(item.attrs.level);
+      // Use the nearest present ancestor for skipped levels, as the exporters do.
+      while (ancestors.length > 0 && ancestors[ancestors.length - 1] > level) {
+        ancestors.pop();
+      }
+      if (ancestors.at(-1) !== level) {
+        ancestors.push(level);
+      }
+      const depth = ancestors.length - 1;
+      const value = ++counts[depth];
+      counts.fill(0, depth + 1);
+      if (value !== precedingValue + 1) {
+        markers.push({ from: offset, to: offset + item.nodeSize, value });
+      }
+      precedingValue = value;
+    });
+  } else {
+    node.forEach((child, offset) => {
+      const contentStart = offset + 1;
+      for (const { from, to, value } of orderedListMarkers(child)) {
+        markers.push({ from: contentStart + from, to: contentStart + to, value });
+      }
+    });
+  }
+  orderedListMarkersByNode.set(node, markers);
+  return markers;
+}
+
+function orderedListMarkerDecorations(doc: ProseMirrorNode): DecorationSet {
+  // Native li[value] markers remain outside the editable text and work in WebKit.
+  return DecorationSet.create(doc, orderedListMarkers(doc).map(({ from, to, value }) =>
+    Decoration.node(from, to, { value: String(value) })
+  ));
+}
+
+export const orderedListMarkerPlugin = new Plugin<DecorationSet>({
+  state: {
+    init: (_, state) => orderedListMarkerDecorations(state.doc),
+    apply: (transaction, previous) => transaction.docChanged
+      ? orderedListMarkerDecorations(transaction.doc)
+      : previous
+  },
+  props: {
+    decorations(state) {
+      return this.getState(state);
+    }
+  }
+});
+
 export function createEditor(
   host: HTMLElement,
   document: DocumentState,
@@ -169,7 +243,8 @@ export function createEditor(
   options: CreateEditorOptions = { editable: true }
 ): EditorView {
   const state = EditorState.create({
-    doc: supportedSchema.nodeFromJSON(documentToEditorDoc(document))
+    doc: supportedSchema.nodeFromJSON(documentToEditorDoc(document)),
+    plugins: [orderedListMarkerPlugin]
   });
 
   const spellDecorations: SpellDecorationHolder = { value: DecorationSet.empty };
