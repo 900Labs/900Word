@@ -51,6 +51,8 @@ A later [Linux workflow](https://github.com/900Labs/900Word/actions/runs/5236205
 
 On [macOS 15.8.3 Intel](https://github.com/900Labs/900Word/actions/runs/52362052430/job/161956244060) the app stopped during startup because the Objective-C runtime lacked the optional delegate protocol metadata. The [termination plugin](../../apps/desktop/src-tauri/src/macos_termination.rs) uses the AppKit bindings to encode the method types and verifies the registered selector. It still requires the expected Tao class and an unused selector. Exercise the native Quit paths on Intel and Apple silicon.
 
+The [next Intel run](https://github.com/900Labs/900Word/actions/runs/52364054251/job/161963321424) passed startup, Quit and print, then timed out waiting for the test window’s attached file sheet. Start the observer after the draft reaches the backend and the editor is ready. Wait for the main thread within the existing overall time limit. The test still checks the exact sheet class and owner, dismissal, unchanged draft, Undo and Redo.
+
 ## Review corrections
 
 - Preserve intentionally blank native ODT cover regions from v0.1.0 while retaining Writer inheritance. Exclude spans with directly hidden character styles before processing annotations and revision ranges. Warn and protect the original. See [format limits](../FILE_FORMATS.md).

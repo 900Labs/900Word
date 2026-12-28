@@ -105,15 +105,16 @@
     const readDocument = () => invoke('get_document_state');
     await until('bold draft did not reach Tauri', async () => {
       const document = await readDocument();
-      return document.sections[0].blocks[0].value.inlines[0]?.marks.includes('Bold');
+      return idle() && document.sections[0].blocks[0].value.inlines[0]?.marks.includes('Bold');
     });
     const original = JSON.stringify(await readDocument());
+    await emit('probe-dialogs-ready', true);
     const canceled = [];
     for (const [key, shift, panel] of [['o', false, 'NSOpenPanel'], ['s', true, 'NSSavePanel']]) {
       shortcut(key, shift);
       await until(`${panel} cancellation did not return to the editor`, () => {
         return window.probeCanceledPicker === panel && idle();
-      });
+      }, 22000);
       const file = await state();
       if (!file.dirty || file.has_current_path || editor().querySelector('strong,b')?.textContent !== text ||
           JSON.stringify(await readDocument()) !== original) {

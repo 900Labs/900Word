@@ -249,7 +249,10 @@ fn run_workflow(dir: &Path, workflow: Workflow) -> Result<(), Box<dyn std::error
                 if let Some(path) = observer_path {
                     native_selection::observe(app.handle().clone(), path);
                 } else {
-                    native_dialogs::observe(app.handle().clone());
+                    let handle = app.handle().clone();
+                    app.once("probe-dialogs-ready", move |_| {
+                        native_dialogs::observe(handle)
+                    });
                 }
             }
             let handle = app.handle().clone();

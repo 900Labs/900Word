@@ -34,7 +34,8 @@ fn cancel_choosers(app: &AppHandle) -> Result<(), String> {
         .ok_or("test window is missing")?;
     for picker in [Picker::Open, Picker::Save] {
         let name = picker.class_name();
-        let deadline = Instant::now() + Duration::from_secs(15);
+        println!("{name}: awaiting the test window's attached sheet");
+        let deadline = Instant::now() + Duration::from_secs(18);
         while !inspect_sheet(&window, picker, true)? {
             if Instant::now() > deadline {
                 return Err(format!("no visible {name} attached to the test window"));
@@ -87,7 +88,9 @@ pub(super) fn with_visible_picker<T: Send + 'static>(
             let _ = observed.send(panel.map(action));
         })
         .map_err(|error| error.to_string())?;
+    // A cold AppKit file service can occupy the main thread during first use.
+    // Wait for this inspection rather than dispatching another Cancel request.
     receive
-        .recv_timeout(Duration::from_secs(3))
-        .map_err(|_| "timed out checking the test window's attached sheet".into())
+        .recv_timeout(Duration::from_secs(15))
+        .map_err(|error| format!("{} sheet inspection failed: {error}", picker.class_name()))
 }
