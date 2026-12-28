@@ -7,6 +7,14 @@ The [workspace](../Cargo.toml) uses these local library sources on all targets s
 | [glib 0.18.5](https://crates.io/api/v1/crates/glib/0.18.5/download) | `233daaf6e83ae6a12a52055f568f9d7cf4671dabb78ff9560ab6da230ce00ee5` | [RUSTSEC-2024-0429](https://rustsec.org/advisories/RUSTSEC-2024-0429.html) · [upstream fix](https://github.com/gtk-rs/gtk-rs-core/pull/1343) in `src/variant_iter.rs` supplies a mutable output pointer for string iteration. |
 | [Tao 0.35.3](https://crates.io/api/v1/crates/tao/0.35.3/download) | `d1c93047acf68669466a34690ac58cca7010bd1b201e1ec86f1fd0a75d3dd4a9` | [RUSTSEC-2026-0717](https://rustsec.org/advisories/RUSTSEC-2026-0717.html) · local guards for unavailable display connections in the Linux backend. |
 
+The glib review also covers five files under `src/`.
+
+- `collections/ptr_slice.rs` truncates with `pop` so the terminating null is in place before the removed item drops, including on unwind.
+- `object.rs` checks transfer pointers before constructing the reference and avoids reading GLib’s internal reference counter in these conversions. Floating references still use `g_object_ref_sink`.
+- `value.rs` checks the source and destination for copies and handles null or empty values during cleanup. The caller still owns the live-pointer and alignment contract.
+- `log.rs` omits the numeric input when reporting an unknown log level.
+- The three boxed registration, value and ownership tests from `subclass/boxed.rs` run as [Linux consumer tests](../apps/desktop/src-tauri/tests/linux_backports.rs) because the workspace skips library-internal tests. The production boxed implementation is unchanged.
+
 In Tao's `src/platform_impl/linux`, `window.rs` and `event_loop.rs` check display pointers before using them. The 0.6 handle API returns `HandleError::Unavailable` on a missing X11 connection via `checked_display.rs` declared in `mod.rs`. The 0.5 path leaves the X11 handle empty on failure. The device thread in `device.rs` exits before requesting a root window on a failed connection.
 
 ## Verification and maintenance

@@ -1,4 +1,5 @@
 // Take a look at the license at the top of the repository in the LICENSE file.
+// Modified by 900Word. See vendor/README.md for scope and verification.
 
 // rustdoc-stripper-ignore-next
 //! `Value` binding and helper traits.
@@ -457,17 +458,22 @@ unsafe fn init_value(value: *mut gobject_ffi::GValue) {
     ptr::write(value, mem::zeroed());
 }
 
+// The caller supplies distinct, aligned storage for a live source and a zeroed destination.
 #[inline]
 unsafe fn copy_into_value(dest: *mut gobject_ffi::GValue, src: *const gobject_ffi::GValue) {
-    gobject_ffi::g_value_init(dest, (*src).g_type);
-    gobject_ffi::g_value_copy(src, dest);
+    let src = src.as_ref().expect("GValue copy requires a source");
+    let dest = ptr::NonNull::new(dest).expect("GValue copy requires a destination");
+    gobject_ffi::g_value_init(dest.as_ptr(), src.g_type);
+    gobject_ffi::g_value_copy(src, dest.as_ptr());
 }
 
 #[inline]
 unsafe fn clear_value(value: *mut gobject_ffi::GValue) {
-    // Before GLib 2.48, unsetting a zeroed GValue would give critical warnings
-    // https://bugzilla.gnome.org/show_bug.cgi?id=755766
-    if (*value).g_type != gobject_ffi::G_TYPE_INVALID {
+    let Some(value) = value.as_mut() else {
+        return;
+    };
+    // Avoid unsetting an uninitialized value, including in older GLib builds.
+    if value.g_type != gobject_ffi::G_TYPE_INVALID {
         gobject_ffi::g_value_unset(value);
     }
 }

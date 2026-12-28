@@ -8,7 +8,7 @@ const pins = {
     version: '0.18.5',
     advisory: 'RUSTSEC-2024-0429',
     upstreamSha256: '233daaf6e83ae6a12a52055f568f9d7cf4671dabb78ff9560ab6da230ce00ee5',
-    treeSha256: '5f30c4f09ae4051421bd2c3b3c5bcfd23848cb799ae8dffa0f3fa9716c7a3859'
+    treeSha256: 'bbf3b28f6b2bc5af73c6d1ada8db5f9a8bef6de373c2aad53185a25446596cb6'
   },
   tao: {
     version: '0.35.3',

@@ -33,6 +33,8 @@ Before the backports, npm audit reported zero vulnerabilities and Cargo audit re
 
 The audit policy is unchanged. Cargo audit now reports seven maintenance warnings for `chrono`, `proc-macro-error` and five `unic-*` packages. Registry checks can skip local sources. The [inventory check](../../scripts/backports.mjs) verifies the two source trees in the checkout and archive. Keep monitoring upstream and replace these copies when compatible fixed versions are available. Retest the compiler floor, Linux dialogs, the macOS termination delegate and WebView2 cleanup on upgrade.
 
+The first Rust scan of the bundled library reported seven findings. Several traces connected unrelated concrete types through generic conversion traits. For example, the charset output converts to a string and the file error output converts to a GLib error. Neither conversion dispatches to a GObject or to the boxed unit-test type. The UUID validator returns a boolean. We found no path from it to a log level. The [source changes](../../vendor/README.md) check the relevant pointers, preserve the terminator before dropping a removed value and omit raw values from the diagnostic. The workspace now runs the boxed registration tests as a library consumer.
+
 ## Hosted verification follow-up
 
 The [first PR run](https://github.com/900Labs/900Word/actions/runs/52349941815) exposed three differences from local checks.

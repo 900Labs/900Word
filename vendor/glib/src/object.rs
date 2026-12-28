@@ -1,4 +1,5 @@
 // Take a look at the license at the top of the repository in the LICENSE file.
+// Modified by 900Word. See vendor/README.md for scope and verification.
 
 // rustdoc-stripper-ignore-next
 //! `IMPL` Object wrapper implementation and `Object` binding.
@@ -466,13 +467,11 @@ impl<'a> ToGlibPtr<'a, *mut gobject_ffi::GObject> for ObjectRef {
 impl FromGlibPtrNone<*mut gobject_ffi::GObject> for ObjectRef {
     #[inline]
     unsafe fn from_glib_none(ptr: *mut gobject_ffi::GObject) -> Self {
-        debug_assert!(!ptr.is_null());
-        debug_assert_ne!((*ptr).ref_count, 0);
+        let inner = ptr::NonNull::new(ptr).expect("GObject pointer must not be null");
 
         // Attention: This takes ownership of floating references!
-        Self {
-            inner: ptr::NonNull::new_unchecked(gobject_ffi::g_object_ref_sink(ptr)),
-        }
+        gobject_ffi::g_object_ref_sink(inner.as_ptr());
+        Self { inner }
     }
 }
 
@@ -489,11 +488,8 @@ impl FromGlibPtrNone<*const gobject_ffi::GObject> for ObjectRef {
 impl FromGlibPtrFull<*mut gobject_ffi::GObject> for ObjectRef {
     #[inline]
     unsafe fn from_glib_full(ptr: *mut gobject_ffi::GObject) -> Self {
-        debug_assert!(!ptr.is_null());
-        debug_assert_ne!((*ptr).ref_count, 0);
-
         Self {
-            inner: ptr::NonNull::new_unchecked(ptr),
+            inner: ptr::NonNull::new(ptr).expect("GObject pointer must not be null"),
         }
     }
 }

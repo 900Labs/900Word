@@ -1,4 +1,5 @@
 // Take a look at the license at the top of the repository in the LICENSE file.
+// Modified by 900Word. See vendor/README.md for scope and verification.
 
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
@@ -82,7 +83,7 @@ impl FromGlib<u32> for LogLevel {
         } else if value & ffi::G_LOG_LEVEL_DEBUG != 0 {
             Self::Debug
         } else {
-            panic!("Unknown log level: {value}")
+            panic!("Unknown GLib log level")
         }
     }
 }

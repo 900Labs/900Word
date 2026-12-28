@@ -29,7 +29,7 @@ The [local verification script](../scripts/verify-local.sh) runs these checks in
 - `cargo deny check` when `cargo-deny` is installed
 - `npm audit --audit-level=high`
 
-The [inventory checks](../scripts/backports.mjs) require the reviewed glib and Tao trees in the complete checkout and the extracted source. A registry fallback, duplicate, unexpected local source or changed tree fails the build. Follow the [backport procedure](../vendor/README.md) when updating them. Linux workspace tests check Unicode string iteration and the error for an unavailable display.
+The [inventory checks](../scripts/backports.mjs) require the reviewed glib and Tao trees in the complete checkout and the extracted source. A registry fallback, duplicate, unexpected local source or changed tree fails the build. Follow the [backport procedure](../vendor/README.md) when updating them. Linux workspace tests cover Unicode string iteration, object lifetimes, boxed conversions, truncation and the error for an unavailable display.
 
 The npm audit step requires access to an audit registry. [CI](../.github/workflows/ci.yml) installs and runs both Cargo tools. It also builds the committed source archive, verifies its checksums and compares the extracted and checkout inventories. The [release candidate gate](../scripts/verify-release-candidate.sh) requires both tools and a clean Git checkout before and after the checks. See the [runbook](RELEASE.md) for the local rehearsal.
 
