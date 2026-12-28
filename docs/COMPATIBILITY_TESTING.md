@@ -19,7 +19,7 @@ Run this matrix before making public claims such as "opens in Word", "works in G
 
 Create the fixtures from generated or placeholder content:
 
-The generator creates a broad document, a [visual report](#sprint-084-visual-check) with landscape and portrait artwork, and a [four-page field report](#sprint-085-multi-page-check).
+The generator creates a broad document, a [visual report](#sprint-084-visual-check) with landscape and portrait artwork, a [four-page field report](#sprint-085-multi-page-check) and a [survey with pictures, notes and a table](#sprint-086-writer-odt-check).
 
 ```bash
 cargo run -p word-fixtures --example generate_compatibility_artifacts -- target/compatibility
@@ -35,6 +35,7 @@ The command writes only generated placeholder artifacts under the ignored `targe
 - `900word-compatibility-sample.pdf`
 - `900word-visual-sample.docx`, `900word-visual-sample.odt` and `900word-visual-sample.html`
 - `900word-multipage-sample.odt`, `900word-multipage-sample.docx` and `900word-multipage-sample.pdf`
+- `900word-writer-fidelity-sample.odt` and `900word-writer-fidelity-sample.docx`
 
 Regenerate these artifacts from the release candidate commit being tested. Do not edit generated artifacts to include real content. Use additional generated or sanitized placeholder documents when a release claim needs a workflow-specific fixture beyond the broad sample.
 
@@ -242,4 +243,39 @@ We varied the same four paragraphs in ten local controls. We checked both option
 
 Poppler 26.09.0 checked all 600 pages for paper size, paragraph placement, the expected header and footer or blank, and visible page numbers and totals. On the full report, `pdftoppm -r 150` also produced 24 identical page comparisons against the corresponding Writer-rendered original. Each format had its own baseline, one Writer save and two 900Word re-exports. The comparison used the same fonts, machine and date. The ten variations were local experiments. The checked-in generator reproduces the full report.
 
-Separate ODT controls placed TIDELINE on page 2 or 3 after one or two opening blanks. A repeated and trailing break control produced A, B, blank, C, blank. We also verified all four supported live numeric date styles across Writer ODT rewrites. The illustrated control preserved levels 1, 2, 2, 1, but reimport lost picture scale, alignment and alternative text and treated captions as ordinary text. The broad ODT still reported table and note limitations. Keep these cases open for further work.
+Separate ODT controls placed TIDELINE on page 2 or 3 after one or two opening blanks. A repeated and trailing break control produced A, B, blank, C, blank. We also verified all four supported live numeric date styles across Writer ODT rewrites. The illustrated control preserved levels 1, 2, 2, 1, but reimport lost picture scale, alignment and alternative text and treated captions as ordinary text. The broad ODT still reported table and note limitations. [Sprint 086](#sprint-086-writer-odt-check) repeats these checks on fresh originals and saved copies.
+
+## Sprint 086 Writer ODT check
+
+On 28 December 2026 we used LibreOfficeDev Writer 26.8.0.0.alpha0, build `2c87e51e`, on macOS 27.3 arm64. The inputs were generated locally. Headless Save As checks do not establish interactive repair behavior. Keep the originals and save each conversion separately.
+
+| ODT input | Result after Writer Save As and 900Word conversion |
+| --- | --- |
+| Harbor and Highlands Survey Notes | Both PNG payloads, descriptions and attached captions survived. The harbor stayed centered at 200% and the valley right-aligned at 175%. The three columns retained 25/25/50 proportions and all nine cells. The footnote and endnote stayed attached to the correct runs with Writer citations `1` and `i`. |
+| Broad report | Three linked contents entries remained visible on separate lines. Paragraph spacing stayed at 2 mm above and 3 mm below. Bold, blue foreground and yellow highlighting survived. The contents became linked prose, and the same page appearance cannot establish editable revision history. |
+| Illustrated report | Both pictures retained placement and descriptions. The decimal list kept levels 1, 2, 2, 1. |
+| Four-page field report | The first, even, regular and even header/footer sequence and the three explicit page breaks matched the [prior check](#sprint-085-multi-page-check). |
+
+The [tests](../crates/word-fixtures/tests/writer_fidelity.rs) check model structure independently of rendering. They cover a native ODT save and reopen of both the survey and broad report. The survey also goes through 900Word DOCX export and reimport. A separate control kept 20/35/45 proportions after two Writer saves. Writer can renumber note IDs and citations. Old copies that already lost their descriptions or caption markers cannot recover those fields by inference.
+
+For each of the four ODTs we rendered the original, the Writer Save As, the native ODT made by importing that copy, and a second Writer save of the native ODT. Poppler `pdftotext -layout` matched across the four stages. At 144 dpi, `pdftoppm` produced identical pixels relative to the original for all 24 comparisons across eight source pages. This comparison uses Writer at every rendering stage on the same host. It does not compare the lightweight 900Word PDF exporter to Writer.
+
+The four Writer inputs each raised three `odt_unsupported_element` diagnostics for `scripts`, `font-face-decls` and `sequence-decls`. **Save As** still protects the original. The survey and broad report reopened without warnings after native save. See [the format limits](FILE_FORMATS.md#writer-odt-pictures-tables-and-notes).
+
+### Repeat the Writer ODT check
+
+Run the [generator](#required-fixture-set) on a fresh output directory with Cargo, Writer and Poppler available. From the repository root, create separate copies and run the external tests.
+
+```sh
+base=target/compatibility
+out="$base/writer-086"
+mkdir -p "$out/copies" "$out/source-pdf" "$out/copy-pdf"
+soffice --headless --convert-to odt:writer8 --outdir "$out/copies" "$base"/900word-*-sample.odt
+soffice --headless --convert-to pdf --outdir "$out/source-pdf" "$base"/900word-*-sample.odt
+soffice --headless --convert-to pdf --outdir "$out/copy-pdf" "$out"/copies/*.odt
+WRITER_FIDELITY_ODT_COPY="$out/copies/900word-writer-fidelity-sample.odt" \
+WRITER_GENERATED_ODT_COPY="$out/copies/900word-compatibility-sample.odt" \
+cargo test --locked -p word-fixtures --test writer_fidelity -- --include-ignored
+```
+
+For the second conversion, import each Writer ODT in 900Word and choose **Save As** in a new directory. Repeat the Writer save and render commands on those copies. Use `pdftotext -layout` to compare lines and `pdftoppm -r 144` to compare the resulting page images by page number. Opening the generated files in another office suite or using other fonts may produce different results.

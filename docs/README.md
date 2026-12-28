@@ -12,6 +12,7 @@ Start with the root [README](../README.md) for product overview and source-build
 - [083 · Document compatibility and round-trip fidelity](sprints/sprint-083-document-fidelity.md)
 - [084 · Nested numbering, formatted dates and image proportions](sprints/sprint-084-numbering-dates-images.md)
 - [085 · Multi-page reports and LibreOffice Writer](sprints/sprint-085-multipage-writer.md)
+- [086 · Writer ODT fidelity and everyday editing](sprints/sprint-086-writer-usability.md)
 
 ## Build, Release, And Validation
 

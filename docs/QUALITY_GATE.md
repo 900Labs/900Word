@@ -57,6 +57,10 @@ cargo run --locked -p nine-hundred-word --features tauri/custom-protocol --examp
 
 The example embeds the current frontend, substitutes temporary chooser results, and drives the real WebView, Tauri IPC and native codecs. It checks blank startup, bold text, insertion of a formatted date in the footer, Close and Quit cancellation, failed and canceled saves, ODT reopen, read-only transitions, pending deletions and PDF warnings. The standard run checks both the Rust fields and the tokens shown in Settings. Look for `formattedFooterRestored` and `evenRegionsRestored` after toggling the even-page controls, applying the changes, undoing and redoing them, then saving and reopening the ODT. CI runs it on macOS, Linux and [Windows](../.github/workflows/windows-acceptance.yml) independently of the portable local gate.
 
+Check the separate everyday draft for `everydayDraftRestored`. The probe uses Find and Replace All on Insert, undoes and redoes the replacement, cancels and inserts a footnote, inserts a page break, continues a numbered list and fills a 2 × 2 table. It compares the visible editor with the Rust model after reopening. An independent decoder checks the saved ODT on disk. Follow [the keyboard checklist](ACCESSIBILITY.md#everyday-editing-checks) with actual key input too.
+
+Append `-- --minimum-layout-test` to run the workflow at the configured minimum window size. Both Start and the blank Home editor must expose at least 200 pixels of vertical workspace. The standard run also checks that typing can begin immediately, Find returns focus on Escape, Enter and Backspace split and join a paragraph, and editing a note can be undone.
+
 On macOS, append `-- --quit-test` to the Cargo command for two isolated AppKit termination cases. Append `-- --dialogs-test` separately to cancel the real Open and Save As sheets. Both use generated drafts. The earlier `-- --preview` diagnostic checks only the initial print request.
 
 For a supervised macOS check, append `-- --selection-test` instead. It refuses to run when `CI` is set. Allow up to two minutes per sheet and wait for the terminal to show the generated folder before responding.

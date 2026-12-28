@@ -18,6 +18,8 @@ Sprint 056 extends it to unique safe paragraph/heading bookmark markers plus gen
 
 [Sprint 085](../sprints/sprint-085-multipage-writer.md) stores first-page and even-page options independently. Read the DOCX section flag and the linked settings part before deciding which text to show. Use explicit paragraph breaks in ODT because Writer recalculates soft page boundaries. Give active blank regions an empty paragraph so Writer keeps them separate. Save disabled text only in native ODT. Keep the original file protected when a Writer rewrite causes import warnings.
 
+[Sprint 086](../sprints/sprint-086-writer-usability.md) uses surviving ODF semantics when Writer removes application metadata. Keep SVG descriptions and common caption styles, normalize explicit column proportions, and map uniquely anchored Writer notes to local identities. Preserve ambiguous caption prose separately. Compare the editable model and a second Writer render because each exposes losses the other can miss.
+
 ## Consequences
 
 - Imported HTML is sanitized before reaching the frontend.

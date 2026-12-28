@@ -21,7 +21,7 @@ Sprint 023 adds a track changes toolbar toggle and review sidebar using native c
 
 Sprint 024 adds the table-of-contents insert/update command inside the existing File menu as a native button. Generated TOC blocks render in the editor as a visible document block with normal focusable internal links where safe bookmark targets exist; the command and links are not hover-only.
 
-Sprint 025 adds footnote and endnote insert buttons to the existing review/comments toolbar group plus a compact Notes sidebar for stored note bodies. The controls are native buttons with stable labels and are not hover-only. Inserted references render as visible inline superscript atoms with screen-reader labels for the note kind and visible label; note body entry uses a simple local prompt in this MVP, and existing note bodies are readable through keyboard-focusable sidebar content.
+Footnotes and endnotes have visible superscript references with accessible names. Use **Insert** to add either kind. In **Review → Notes**, each **Edit** button includes the note label in its accessible name. The dialog exposes the character limit, disables empty or oversized submissions and supports keyboard cancellation. At narrower window sizes open the Notes sidebar from Review.
 
 Sprint 026 adds Smart typing settings as native checkboxes in the Settings view. The toggles have stable labels, are keyboard-focusable, default off, and do not rely on hover-only behavior. Typed-input transforms use the existing editor surface and do not add modal interruptions or hidden background services.
 
@@ -49,3 +49,14 @@ When testing draft decisions, check that Cancel receives focus first, Tab and Sh
 The [AT-SPI check](../scripts/check-linux-accessibility.py) exercises the installed WebKitGTK engine in an isolated X11 session. It reads the editor name, role, multiline and editable states, typed text, modal description and focus. Starting on Cancel, Shift+Tab reaches Save. Tab wraps to Cancel and then reaches Discard. Escape restores either the original caret offset or the selected text and leaves the draft unchanged.
 
 WebKitGTK can report reverse Tab with an unidentified key and a Tab code. The dialog handles that combination while leaving active input method events alone. The focus restoration path uses the original editor and document, so replacing a document cannot replay an old caret into the replacement. See [the quality gate](QUALITY_GATE.md#native-linux-chooser-and-accessibility-checks) for commands. Actual speech output, hardware input and Wayland remain separate checks.
+
+## Everyday editing checks
+
+Use a generated document. Run at 760 × 560 and 1280 × 800. Repeat in Arabic for right-to-left layout and with Large Toolbar and High Contrast. Keyboard input in a real WebView complements the [native probe](QUALITY_GATE.md#native-editing-workflow).
+
+1. Press Enter on **Blank document** at startup. Type without clicking the page. Enter should start a second paragraph. Shift+Enter should leave a line break in that paragraph after further typing. Backspace and Delete at a compatible paragraph boundary should join the text.
+2. Open **File** with the keyboard. Use Up and Down to move between commands and Left and Right between menus. Escape returns focus to the trigger. Check every menu edge and scroll to the final command.
+3. On **Insert**, press Ctrl+F or Cmd+F. Verify that Find is visible, replace two matches, press Escape, then undo and redo. Use the same keys in other tabs. Check that regular text fields still receive normal editing commands.
+4. Insert a page break at a top-level caret. Remove it with Backspace, undo, then select and delete the marker. Confirm the neighboring paragraphs and bookmarks survive. Use Tab and Shift+Tab in a table. At the outer boundaries keyboard focus can leave the table.
+5. On **Insert**, choose **Footnote** or **Endnote**. Tab stays in the dialog. Cancel with Escape and resume typing at the caret. Open it again and commit with Ctrl+Enter or Cmd+Enter. Under **Review → Notes**, change the note, apply the edit, undo and check the same reference.
+6. Save, reopen and inspect the text, breaks, table and notes. Verify the **Save As** label on a protected import and inspect its warnings. Repeat with a screen reader and a physical input method before making assistive technology or language claims.

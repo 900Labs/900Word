@@ -750,4 +750,10 @@ Merged after v0.1.0. See the [hardening record](sprints/sprint-077-security-hard
 
 ## Sprint 085 — Multi-page reports and LibreOffice Writer
 
-[Multi-page reports](sprints/sprint-085-multipage-writer.md) keep distinct first, even and regular headers and footers, explicit breaks and custom paper dimensions. [Writer and Word checks](COMPATIBILITY_TESTING.md#sprint-085-multi-page-check) compare generated originals with saved copies and 900Word re-exports. The next priority is recovering picture dimensions, alignment, alternative text and caption attachments after Writer saves an ODT, followed by table widths and notes.
+[Multi-page reports](sprints/sprint-085-multipage-writer.md) keep distinct first, even and regular headers and footers, explicit breaks and custom paper dimensions. [Writer and Word checks](COMPATIBILITY_TESTING.md#sprint-085-multi-page-check) compare generated originals with saved copies and 900Word re-exports. Sprint 086 follows up on the picture, table and note losses observed in these copies.
+
+## Sprint 086 — Writer ODT fidelity and everyday editing
+
+[The illustrated survey](sprints/sprint-086-writer-usability.md) combines two pictures, a table with unequal columns, a footnote and an endnote. [Writer checks](COMPATIBILITY_TESTING.md#sprint-086-writer-odt-check) compare visible pages and editable content. Desktop checks cover first launch, common file actions, typing, formatting, finding text, adding and revising notes, inserting and removing page breaks, and the minimum window size.
+
+Next, prioritize the parts of a document that can look correct while losing editing behavior. Start with Writer contents links and review history. Test edited copies and a second save before extending support to other layouts.

@@ -13,6 +13,10 @@ Documents stay on the user's machine unless the user explicitly exports or share
 - Do not expose recent-document paths or recovery-file paths to frontend state.
 - Do not claim encryption until recovery, temp-file, metadata, and key-handling behavior are implemented and tested.
 
+## Before sharing an ODT
+
+Review image descriptions, visible captions and note text. A Writer save can keep those details in standard ODF elements even when it removes application-specific metadata. Check the [supported forms and limits](FILE_FORMATS.md#writer-odt-pictures-tables-and-notes) and save a separate copy when prompted.
+
 ## Bootstrap Enforcement
 
 The desktop shell keeps telemetry off even when settings input attempts to enable it. The workspace tests also scan startup frontend sources for browser network primitives so the initial app shell remains offline by default.

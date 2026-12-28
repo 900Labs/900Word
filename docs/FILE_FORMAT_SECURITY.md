@@ -71,6 +71,12 @@ PDF export is a minimal generated document for smoke testing and simple sharing.
 
 DOCX export is a minimal generated package built from `word-core`. It contains no source local paths, hostnames, usernames, macros, scripts, ActiveX, custom XML, linked images, or remote images. External hyperlinks are emitted as ordinary DOCX hyperlink relationships only when their targets pass the local safe-link allowlist; 900Word does not open or prefetch them. Page-region exports generate local header/footer XML parts and document relationships. When even pages are enabled, export adds a minimal `word/settings.xml` containing `w:evenAndOddHeaders`. Import reads only that option from preflighted settings XML. Missing targets, multiple settings relationships and unsupported values warn and leave the option off. Image exports embed only valid bounded allowlisted in-document asset bytes as generated `word/media/` parts with generated relationship targets. Comment exports generate only `word/comments.xml`, a local document relationship, numeric DOCX comment IDs, and simple range/reference markers for valid anchored `word-core` comments.
 
+## Writer ODT conversion
+
+[Writer import](FILE_FORMATS.md#writer-odt-pictures-tables-and-notes) consumes bounded local XML and embedded assets after the usual package checks. Only explicit dimensions consistent with the accepted raster can supply inferred scale. Column repetitions must fit the editable table. Note references require unique identities and a supported structure. Hidden note content stays out of the visible fallback. Supported Writer text styles resolve to model marks and six-digit colors. XML style values never become arbitrary CSS.
+
+Unsupported declarations still generate diagnostics and activate the existing protection for the original ODT. An ignored scripts declaration grants no execution privileges. Tests use generated files and compare the specific [Writer diagnostics](COMPATIBILITY_TESTING.md#sprint-086-writer-odt-check).
+
 ## Dictionary Input Policy
 
 Hunspell-shaped `.aff` and `.dic` files are treated as untrusted local input. Sprint 006 supports UTF-8 word-list dictionaries only, enforces a per-file size limit for user dictionaries, ignores incomplete user dictionary pairs, validates language-tag filenames, and exposes no local dictionary paths to frontend state. Affix-rule expansion is deferred.

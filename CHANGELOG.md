@@ -26,6 +26,9 @@ All notable changes to 900Word are tracked here.
 
 ### Fixed
 
+- Preserve supported picture placement, image descriptions, caption attachment, unequal column widths and simple footnotes and endnotes through Writer ODT Save As. Keep line breaks around links, paragraph spacing, and supported bold, color and highlighting. See [the Writer checks](docs/COMPATIBILITY_TESTING.md#sprint-086-writer-odt-check).
+- Start typing immediately in a blank document. Split and join paragraphs, insert line breaks and move through table cells by keyboard. Keep the editor visible at 760 × 560 and keep Find available from every editor tab.
+- Show a picture at the same long-edge scale as its exported file. Fit menus to the window in both layout directions and return focus after dismissing Find or a note dialog.
 - Set separate even-page headers and footers, including intentional blanks. PDF ranges keep the original page numbers and sides. Disabled text stays in native ODT files.
 - Keep hard page breaks, custom paper size, margins, simple numbered lists and supported dates after LibreOffice Writer saves an ODT. See [the four-page checks](docs/COMPATIBILITY_TESTING.md#sprint-085-multi-page-check).
 - Show nested numbers in Word, restart child numbering under each parent and preserve separate lists. Keep supported numeric dates live through DOCX and ODT conversion. Choose a format when inserting a header or footer date.
@@ -62,6 +65,7 @@ All notable changes to 900Word are tracked here.
 
 ### Added
 
+- Insert and remove explicit page breaks in the editor. Add a footnote or endnote from Insert, then edit its text in Review → Notes. See [Sprint 086](docs/sprints/sprint-086-writer-usability.md).
 - Repository bootstrap with Rust workspace, Tauri/Svelte desktop shell, public documentation, validation scripts, and governance scaffolding.
 - Initial `word-core`, `word-odf`, `word-spell`, `word-export`, and `word-fixtures` crates.
 - TXT, sanitized HTML, basic PDF export-to-path workflows, and sanitized WebView print preparation.

@@ -83,6 +83,12 @@ Current ODT support covers:
 
 Package preflight enforces raw package size, entry count, entry size, expanded size, path depth, XML depth, image size, safe archive paths, symlink rejection, encrypted entry rejection, executable/script entry rejection, first-entry stored ODT mimetype validation, image magic-byte validation, and XML entity/doctype rejection. Unsupported ODT elements are imported with warnings. Unsafe text links are stripped with warnings. Remote or path-traversing image references are ignored with warnings. Unsupported external header/footer complexity imports with warnings and read-only page-region state so save operations refuse to silently flatten it.
 
+## Editing and Writer ODT conversion
+
+The [editor](../apps/desktop/src/lib/editor.ts) splits and joins compatible text blocks, steps through cells and represents a top-level hard break as one atomic node. A transaction goes through the same [projection](../apps/desktop/src/lib/documentProjection.ts) and native undo path as other edits. The [note dialog](../apps/desktop/src/lib/NoteDialog.svelte) returns text or cancellation. Insertion batches the reference and note body. Updating a note changes the stored body while the existing reference stays in place.
+
+The [ODT reader](../crates/word-odf/src/lib.rs) resolves [basic character styles](../crates/word-odf/src/text_styles.rs), [figure styles](../crates/word-odf/src/image_styles.rs) and [column declarations](../crates/word-odf/src/table_widths.rs) against preflighted XML. Frame extents must agree with the embedded asset. Repeated column declarations expand only within the model bounds. Source note identifiers are checked independently of local identifiers. [Real-copy tests](../crates/word-fixtures/tests/writer_fidelity.rs) compare bytes, presentation, cell content and reference positions through native reopen and conversion.
+
 ## Page selection and interoperability
 
 [Sprint 085](sprints/sprint-085-multipage-writer.md) keeps six paragraph collections and two switches in `PageRegions`. The [Settings projection](../apps/desktop/src/lib/documentProjection.ts) submits one undoable command batch, reusing unchanged blocks. A protected region locks the whole form, even when its controls are hidden. The editor uses the first section.
