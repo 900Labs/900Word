@@ -19,6 +19,14 @@ No third-party document fixtures from real users may be committed.
 | `@tauri-apps/plugin-dialog` | Native Open and Save As dialogs | MIT OR Apache-2.0 | Frontend package for scoped file dialog access. |
 | `tauri-plugin-dialog` | Native Open and Save As dialogs | MIT OR Apache-2.0 | Rust plugin registered by the desktop app. |
 
+## Direct document dependencies updated in stabilization
+
+| Component | Purpose | License |
+| --- | --- | --- |
+| `zip` 9.7.3 | ODT and DOCX packages | MIT |
+| `jiff` 1.1.1 | UTC timestamps | Unlicense OR MIT |
+| `unicode-normalization` 0.1.26 | NFC for text estimates | (MIT OR Apache-2.0) AND Unicode-3.0 |
+
 ## Bundled Dictionaries
 
 | Component | Location | License | Notes |

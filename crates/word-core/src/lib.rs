@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::{civil::Date, tz::Offset, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
@@ -329,7 +329,7 @@ impl Document {
                 if !collect_comment_anchor_ids(&self.sections).contains(&id) {
                     return Err(DocumentError::CommentNotAnchored { id });
                 }
-                let now = Utc::now();
+                let now = Timestamp::now();
                 self.comments.insert(
                     id.clone(),
                     CommentThread {
@@ -351,7 +351,7 @@ impl Document {
                     .get_mut(&id)
                     .ok_or_else(|| DocumentError::CommentNotFound { id: id.clone() })?;
                 comment.resolved = resolved;
-                comment.updated_at = Utc::now();
+                comment.updated_at = Timestamp::now();
                 self.touch();
                 Ok(())
             }
@@ -399,7 +399,7 @@ impl Document {
     }
 
     fn touch(&mut self) {
-        self.meta.modified_at = Utc::now();
+        self.meta.modified_at = Timestamp::now();
     }
 
     fn remove_comment_anchors(&mut self, comment_id: &str) {
@@ -481,14 +481,14 @@ pub struct DocumentMeta {
     pub title: String,
     pub subject: Option<String>,
     pub keywords: Vec<String>,
-    pub created_at: DateTime<Utc>,
-    pub modified_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub modified_at: Timestamp,
     pub generator: String,
 }
 
 impl DocumentMeta {
     pub fn new(title: impl Into<String>) -> Self {
-        let now = Utc::now();
+        let now = Timestamp::now();
         Self {
             title: title.into(),
             subject: None,
@@ -497,6 +497,10 @@ impl DocumentMeta {
             modified_at: now,
             generator: "900Word".to_string(),
         }
+    }
+
+    pub fn modified_date(&self) -> Date {
+        Offset::UTC.to_datetime(self.modified_at).date()
     }
 }
 
@@ -531,8 +535,8 @@ pub struct CommentThread {
     pub id: String,
     pub author: String,
     pub body: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
     #[serde(default, skip_serializing_if = "is_false")]
     pub resolved: bool,
 }
@@ -563,7 +567,7 @@ pub struct TrackedChange {
     pub id: String,
     pub kind: TrackedChangeKind,
     pub author: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -579,7 +583,7 @@ impl TrackedChange {
             id: format!("chg-{}", Uuid::new_v4().simple()),
             kind,
             author: DEFAULT_TRACKED_CHANGE_AUTHOR.to_string(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         }
     }
 }
@@ -2368,6 +2372,23 @@ fn default_list_definitions() -> BTreeMap<String, ListDefinition> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn legacy_json_timestamp_keeps_its_instant_and_nanoseconds() {
+        let legacy = serde_json::json!({
+            "title": "Legacy draft",
+            "subject": null,
+            "keywords": [],
+            "created_at": "2026-06-25T13:30:45.123456789+01:30",
+            "modified_at": "2026-06-25T00:30:00+01:30",
+            "generator": "900Word"
+        });
+        let meta: DocumentMeta = serde_json::from_value(legacy).expect("legacy meta should load");
+        assert_eq!(meta.modified_date().to_string(), "2026-06-24");
+        let serialized = serde_json::to_value(meta).expect("meta should serialize");
+        assert_eq!(serialized["created_at"], "2026-06-25T12:00:45.123456789Z");
+        assert_eq!(serialized["modified_at"], "2026-06-24T23:00:00Z");
+    }
+
     fn text_table_cell(text: &str) -> TableCell {
         TableCell {
             presentation: Default::default(),
@@ -2709,9 +2730,7 @@ mod tests {
 
     #[test]
     fn tracked_change_accept_and_reject_individual_changes() {
-        let created_at = DateTime::parse_from_rfc3339("2026-06-25T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let created_at = "2026-06-25T12:00:00Z".parse::<Timestamp>().unwrap();
         let insertion = TrackedChange {
             id: "chg-insert".to_string(),
             kind: TrackedChangeKind::Insertion,
@@ -2794,9 +2813,7 @@ mod tests {
 
     #[test]
     fn tracked_change_accept_all_and_reject_all_cleanup_text_and_comments() {
-        let created_at = DateTime::parse_from_rfc3339("2026-06-25T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let created_at = "2026-06-25T12:00:00Z".parse::<Timestamp>().unwrap();
         let mut reject_document = Document::new_untitled();
         reject_document.comments.insert(
             "cmt-insert".to_string(),

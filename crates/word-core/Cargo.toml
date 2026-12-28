@@ -8,9 +8,10 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
-chrono.workspace = true
+jiff.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+unicode-normalization.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

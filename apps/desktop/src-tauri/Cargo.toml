@@ -30,3 +30,4 @@ word-spell = { path = "../../../crates/word-spell" }
 
 [dev-dependencies]
 tempfile.workspace = true
+zip.workspace = true

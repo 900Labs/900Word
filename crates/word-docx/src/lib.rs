@@ -1,4 +1,4 @@
-use chrono::{DateTime, SecondsFormat, Utc};
+use jiff::Timestamp;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
 use std::collections::{BTreeMap, BTreeSet};
@@ -325,7 +325,7 @@ struct DocxCommentExport {
     numeric_id: u32,
     author: String,
     body: String,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -864,7 +864,7 @@ pub fn read_docx_bytes_with_limits(
         if file.is_dir() {
             continue;
         }
-        let name = file.name().to_string();
+        let name = file.name()?.into_owned();
         let mut entry_len = 0_u64;
         match name.as_str() {
             DOCUMENT_XML => {
@@ -1063,7 +1063,7 @@ pub fn write_docx_bytes(document: &Document) -> Result<Vec<u8>, DocxError> {
 }
 
 fn read_entry_bytes(
-    file: &mut zip::read::ZipFile<'_>,
+    file: &mut zip::read::ZipFile<'_, impl Read>,
     max_bytes: u64,
     name: &str,
 ) -> Result<Vec<u8>, DocxError> {
@@ -1079,7 +1079,7 @@ fn read_entry_bytes(
 }
 
 fn read_entry_string(
-    file: &mut zip::read::ZipFile<'_>,
+    file: &mut zip::read::ZipFile<'_, impl Read>,
     max_bytes: u64,
     name: &str,
 ) -> Result<String, DocxError> {
@@ -1106,7 +1106,7 @@ pub fn validate_docx_package(bytes: &[u8], limits: PackageLimits) -> Result<(), 
 
     for index in 0..entry_count {
         let mut file = archive.by_index(index)?;
-        let name = file.name().to_string();
+        let name = file.name()?.into_owned();
         validate_entry_path(&name, limits)?;
         validate_entry_mode(&file, &name)?;
         validate_entry_kind(&name)?;
@@ -1772,9 +1772,8 @@ fn parse_docx_comment(
 
     let author = attr_value(start, b"author", DOCX_COMMENTS_XML)?;
     let created_at = attr_value(start, b"date", DOCX_COMMENTS_XML)?
-        .and_then(|value| DateTime::parse_from_rfc3339(value.trim()).ok())
-        .map(|value| value.with_timezone(&Utc))
-        .unwrap_or_else(Utc::now);
+        .and_then(|value| value.trim().parse::<Timestamp>().ok())
+        .unwrap_or_else(Timestamp::now);
     let mut paragraphs = Vec::new();
 
     loop {
@@ -5054,7 +5053,7 @@ fn read_text_element(
                 })?)
             }
             Event::CData(text) => value.push_str(&String::from_utf8_lossy(&text.into_inner())),
-            Event::GeneralRef(reference) => match reference.as_ref() {
+            Event::GeneralRef(reference) => match &reference[..] {
                 b"lt" => value.push('<'),
                 b"gt" => value.push('>'),
                 b"amp" => value.push('&'),
@@ -5506,17 +5505,12 @@ fn safe_imported_docx_revision_author(
     }
 }
 
-fn safe_docx_revision_timestamp(raw_date: Option<String>) -> DateTime<Utc> {
+fn safe_docx_revision_timestamp(raw_date: Option<String>) -> Timestamp {
     raw_date
         .as_deref()
         .map(str::trim)
-        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-        .map(|value| value.with_timezone(&Utc))
-        .unwrap_or_else(epoch_utc)
-}
-
-fn epoch_utc() -> DateTime<Utc> {
-    DateTime::<Utc>::from(std::time::UNIX_EPOCH)
+        .and_then(|value| value.parse::<Timestamp>().ok())
+        .unwrap_or(Timestamp::UNIX_EPOCH)
 }
 
 fn safe_exported_revision_author(author: &str) -> String {
@@ -6546,9 +6540,7 @@ fn render_tracked_change_xml(
     output.push_str("\" w:author=\"");
     output.push_str(&escape_xml(&safe_exported_revision_author(&change.author)));
     output.push_str("\" w:date=\"");
-    output.push_str(&escape_xml(
-        &change.created_at.to_rfc3339_opts(SecondsFormat::Secs, true),
-    ));
+    output.push_str(&format!("{:.0}", change.created_at));
     output.push_str("\">");
     render_run_xml_with_text_element(
         inline,
@@ -6742,11 +6734,7 @@ fn render_comments_xml(comments: &DocxCommentExports) -> String {
         output.push_str("\" w:author=\"");
         output.push_str(&escape_xml(&comment.author));
         output.push_str("\" w:date=\"");
-        output.push_str(&escape_xml(
-            &comment
-                .created_at
-                .to_rfc3339_opts(SecondsFormat::Secs, true),
-        ));
+        output.push_str(&format!("{:.0}", comment.created_at));
         output.push_str("\"><w:p><w:r><w:t xml:space=\"preserve\">");
         output.push_str(&escape_xml(&comment.body));
         output.push_str("</w:t></w:r></w:p></w:comment>");
@@ -7628,7 +7616,10 @@ fn validate_entry_path(name: &str, limits: PackageLimits) -> Result<(), DocxErro
     Ok(())
 }
 
-fn validate_entry_mode(file: &zip::read::ZipFile<'_>, name: &str) -> Result<(), DocxError> {
+fn validate_entry_mode(
+    file: &zip::read::ZipFile<'_, impl Read>,
+    name: &str,
+) -> Result<(), DocxError> {
     const UNIX_FILE_TYPE_MASK: u32 = 0o170000;
     const UNIX_SYMLINK: u32 = 0o120000;
 
@@ -8779,7 +8770,7 @@ mod tests {
                 tracked_change: None,
             }],
         })];
-        let now = Utc::now();
+        let now = Timestamp::now();
         document.comments.insert(
             "cmt-review".to_string(),
             CommentThread {
@@ -8863,7 +8854,7 @@ mod tests {
             format: ParagraphFormat::default(),
             inlines: vec![first, second, third],
         })];
-        let now = Utc::now();
+        let now = Timestamp::now();
         document.comments.insert(
             "cmt-review".to_string(),
             CommentThread {
@@ -9295,9 +9286,9 @@ mod tests {
         assert_eq!(insertion.author, "Reviewer");
         assert_eq!(
             insertion.created_at,
-            DateTime::parse_from_rfc3339("2026-06-25T10:00:00Z")
+            "2026-06-25T10:00:00Z"
+                .parse::<Timestamp>()
                 .expect("date should parse")
-                .with_timezone(&Utc)
         );
 
         assert_eq!(paragraph.inlines[3].text, "old");
@@ -9411,7 +9402,7 @@ mod tests {
 
         assert_eq!(change.id, "chg-docx-change-1");
         assert_eq!(change.author, IMPORTED_DOCX_REVISION_AUTHOR);
-        assert_eq!(change.created_at, epoch_utc());
+        assert_eq!(change.created_at, Timestamp::UNIX_EPOCH);
         assert!(!change.id.contains("Users"));
         assert!(document
             .warnings
@@ -9454,9 +9445,9 @@ mod tests {
 
     #[test]
     fn exports_docx_tracked_insertions_and_deletions_with_revision_markup() {
-        let created_at = DateTime::parse_from_rfc3339("2026-06-25T10:00:00Z")
-            .expect("date should parse")
-            .with_timezone(&Utc);
+        let created_at = "2026-06-25T11:30:00.987654321+01:30"
+            .parse::<Timestamp>()
+            .expect("date should parse");
         let mut inserted = Inline::text("new");
         inserted.tracked_change = Some(TrackedChange {
             id: "chg-insert".to_string(),
@@ -9517,9 +9508,9 @@ mod tests {
 
     #[test]
     fn skips_docx_comment_export_for_inline_that_is_also_tracked_change() {
-        let created_at = DateTime::parse_from_rfc3339("2026-06-25T10:00:00Z")
-            .expect("date should parse")
-            .with_timezone(&Utc);
+        let created_at = "2026-06-25T10:00:00Z"
+            .parse::<Timestamp>()
+            .expect("date should parse");
         let mut inline = Inline::text("commented change");
         inline.comment_ids = vec!["cmt-review".to_string()];
         inline.tracked_change = Some(TrackedChange {
@@ -11543,11 +11534,17 @@ mod tests {
         };
 
         let err = validate_docx_package(&bytes, limits).expect_err("zip bomb should fail");
-        assert!(matches!(err, DocxError::EntryTooLarge { .. }));
+        assert!(
+            matches!(&err, DocxError::Io(error) if error.kind() == std::io::ErrorKind::InvalidData),
+            "{err:?}"
+        );
 
         let err =
             read_docx_bytes_with_limits(&bytes, limits).expect_err("zip bomb read should fail");
-        assert!(matches!(err, DocxError::EntryTooLarge { .. }));
+        assert!(
+            matches!(&err, DocxError::Io(error) if error.kind() == std::io::ErrorKind::InvalidData),
+            "{err:?}"
+        );
     }
 
     fn window_search_from(haystack: &[u8], needle: &[u8]) -> Option<usize> {

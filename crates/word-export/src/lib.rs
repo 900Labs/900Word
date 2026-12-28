@@ -1167,7 +1167,7 @@ fn inline_pdf_text(inline: &Inline, document: &Document) -> String {
     match inline.field {
         Some(PageField::PageNumber) => PDF_PAGE_NUMBER_TOKEN.to_string(),
         Some(PageField::PageCount) => PDF_PAGE_COUNT_TOKEN.to_string(),
-        Some(PageField::Date) => document.meta.modified_at.format("%Y-%m-%d").to_string(),
+        Some(PageField::Date) => document.meta.modified_date().to_string(),
         None => inline.text.clone(),
     }
 }
@@ -2344,7 +2344,7 @@ fn inline_export_text(inline: &Inline, document: &Document) -> String {
     match inline.field {
         Some(PageField::PageNumber) => "1".to_string(),
         Some(PageField::PageCount) => "1".to_string(),
-        Some(PageField::Date) => document.meta.modified_at.format("%Y-%m-%d").to_string(),
+        Some(PageField::Date) => document.meta.modified_date().to_string(),
         None => inline.text.clone(),
     }
 }
@@ -3032,10 +3032,7 @@ fn resolve_pdf_page_fields(
 ) -> String {
     text.replace(PDF_PAGE_NUMBER_TOKEN, &page_number.to_string())
         .replace(PDF_PAGE_COUNT_TOKEN, &total_pages.to_string())
-        .replace(
-            PDF_DATE_TOKEN,
-            &document.meta.modified_at.format("%Y-%m-%d").to_string(),
-        )
+        .replace(PDF_DATE_TOKEN, &document.meta.modified_date().to_string())
 }
 
 fn escape_pdf_text(input: &str) -> String {
@@ -5804,7 +5801,7 @@ mod tests {
         let pdf = export_basic_pdf(&document).expect("pdf export should succeed");
         let text = String::from_utf8_lossy(&pdf);
         let page_count = pdf_page_object_count(&text);
-        let expected_date = document.meta.modified_at.format("%Y-%m-%d").to_string();
+        let expected_date = document.meta.modified_date().to_string();
 
         assert!(page_count > 1);
         assert!(pdf_contains(&pdf, &format!("Page 1 of {page_count}")));

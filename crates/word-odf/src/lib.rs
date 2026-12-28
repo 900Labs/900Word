@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::{tz::Offset, Timestamp};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
 use std::collections::{BTreeMap, BTreeSet};
@@ -175,7 +175,7 @@ pub fn read_odt_bytes_with_limits(
         if file.is_dir() {
             continue;
         }
-        let name = file.name().to_string();
+        let name = file.name()?.into_owned();
         let entry_byte_limit = if name.starts_with("Pictures/") {
             limits.max_image_size
         } else {
@@ -241,7 +241,7 @@ pub fn read_odt_bytes_with_limits(
 }
 
 fn read_entry_bytes(
-    file: &mut zip::read::ZipFile<'_>,
+    file: &mut zip::read::ZipFile<'_, impl Read>,
     max_bytes: u64,
     name: &str,
 ) -> Result<Vec<u8>, OdtError> {
@@ -257,7 +257,7 @@ fn read_entry_bytes(
 }
 
 fn read_entry_string(
-    file: &mut zip::read::ZipFile<'_>,
+    file: &mut zip::read::ZipFile<'_, impl Read>,
     max_bytes: u64,
     name: &str,
 ) -> Result<String, OdtError> {
@@ -285,7 +285,7 @@ pub fn validate_odt_package(bytes: &[u8], limits: PackageLimits) -> Result<(), O
 
     for index in 0..entry_count {
         let mut file = archive.by_index(index)?;
-        let name = file.name().to_string();
+        let name = file.name()?.into_owned();
         validate_entry_path(&name, limits)?;
         if index == 0 && name != "mimetype" {
             return Err(OdtError::InvalidMimeType);
@@ -380,7 +380,10 @@ fn validate_entry_path(name: &str, limits: PackageLimits) -> Result<(), OdtError
     Ok(())
 }
 
-fn validate_entry_mode(file: &zip::read::ZipFile<'_>, name: &str) -> Result<(), OdtError> {
+fn validate_entry_mode(
+    file: &zip::read::ZipFile<'_, impl Read>,
+    name: &str,
+) -> Result<(), OdtError> {
     const UNIX_FILE_TYPE_MASK: u32 = 0o170000;
     const UNIX_SYMLINK: u32 = 0o120000;
 
@@ -957,7 +960,7 @@ fn inline_span_attrs(style_name: Option<&str>, tracked_change: Option<&TrackedCh
             escape_xml(&change.id),
             tracked_change_kind_name(change.kind),
             escape_xml(&change.author),
-            escape_xml(&change.created_at.to_rfc3339())
+            escape_xml(&change.created_at.display_with_offset(Offset::UTC).to_string())
         ));
     }
     attrs
@@ -1039,7 +1042,12 @@ fn render_annotation_start(comment: &CommentThread) -> String {
         escape_xml(&comment.id),
         resolved,
         escape_xml(&comment.author),
-        escape_xml(&comment.created_at.to_rfc3339()),
+        escape_xml(
+            &comment
+                .created_at
+                .display_with_offset(Offset::UTC)
+                .to_string()
+        ),
         escape_xml(&comment.body)
     )
 }
@@ -2229,8 +2237,7 @@ impl<'a> ParseState<'a> {
             return Ok(None);
         };
         let created_at = match attr_value_exact(start, b"word900:change-created-at")?
-            .and_then(|value| DateTime::parse_from_rfc3339(&value).ok())
-            .map(|value| value.with_timezone(&Utc))
+            .and_then(|value| value.parse::<Timestamp>().ok())
         {
             Some(created_at) => created_at,
             None => {
@@ -2436,7 +2443,7 @@ impl<'a> ParseState<'a> {
             return;
         };
         self.annotation_depth = 0;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let author = normalize_comment_author(Some(&annotation.author)).unwrap_or_else(|_| {
             normalize_comment_author(None).expect("default comment author should be valid")
         });
@@ -2459,8 +2466,7 @@ impl<'a> ParseState<'a> {
         }
         let created_at = annotation
             .created_at
-            .and_then(|value| DateTime::parse_from_rfc3339(&value).ok())
-            .map(|value| value.with_timezone(&Utc))
+            .and_then(|value| value.parse::<Timestamp>().ok())
             .unwrap_or(now);
         self.comments
             .entry(annotation.id.clone())
@@ -4073,11 +4079,17 @@ mod tests {
         };
 
         let err = validate_odt_package(&bytes, limits).expect_err("zip bomb should fail");
-        assert!(matches!(err, OdtError::EntryTooLarge { .. }));
+        assert!(
+            matches!(&err, OdtError::Io(err) if err.kind() == std::io::ErrorKind::InvalidData),
+            "{err:?}"
+        );
 
         let err =
             read_odt_bytes_with_limits(&bytes, limits).expect_err("zip bomb read should fail");
-        assert!(matches!(err, OdtError::EntryTooLarge { .. }));
+        assert!(
+            matches!(&err, OdtError::Io(err) if err.kind() == std::io::ErrorKind::InvalidData),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -4495,9 +4507,9 @@ mod tests {
 
     #[test]
     fn comments_round_trip_through_odt_annotations_with_formatting() {
-        let created_at = DateTime::parse_from_rfc3339("2026-06-25T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let created_at = "2026-06-25T12:00:00.123456789+00:00"
+            .parse::<Timestamp>()
+            .unwrap();
         let mut document = Document::new_untitled();
         document.comments.insert(
             "cmt-review".to_string(),
@@ -4808,9 +4820,7 @@ mod tests {
 
     #[test]
     fn tracked_changes_round_trip_through_word900_odt_metadata() {
-        let created_at = DateTime::parse_from_rfc3339("2026-06-25T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let created_at = "2026-06-25T12:00:00Z".parse::<Timestamp>().unwrap();
         let mut document = Document::new_untitled();
         document.track_changes.recording = true;
         document.sections[0].blocks = vec![Block::Paragraph(Paragraph {

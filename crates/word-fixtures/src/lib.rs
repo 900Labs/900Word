@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 use word_core::{
@@ -237,10 +237,10 @@ fn fixture_id(suffix: u128) -> Uuid {
     Uuid::from_u128(0x00000000_0000_4000_8000_000000000000 + suffix)
 }
 
-fn fixture_timestamp() -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+fn fixture_timestamp() -> Timestamp {
+    "2026-01-01T00:00:00Z"
+        .parse::<Timestamp>()
         .expect("fixture timestamp must parse")
-        .with_timezone(&Utc)
 }
 
 fn page_region_paragraph(inlines: Vec<Inline>) -> PageRegionBlock {
@@ -292,12 +292,7 @@ fn comment_inline(text: &str, comment_id: &str) -> Inline {
     inline
 }
 
-fn tracked_inline(
-    text: &str,
-    kind: TrackedChangeKind,
-    id: &str,
-    created_at: DateTime<Utc>,
-) -> Inline {
+fn tracked_inline(text: &str, kind: TrackedChangeKind, id: &str, created_at: Timestamp) -> Inline {
     let mut inline = Inline::text(text);
     inline.tracked_change = Some(TrackedChange {
         id: id.to_string(),
