@@ -45,6 +45,8 @@ The [second Ubuntu run](https://github.com/900Labs/900Word/actions/runs/52351548
 
 The [Arm macOS job](https://github.com/900Labs/900Word/actions/runs/52352905052/job/161924907235) was cancelled without an available runner. Keep the editing, Quit, print and file dialog checks on hosted macOS 15 Intel and run them locally on Apple silicon. The Windows build script now selects the resource filename emitted by the host compiler. Native MinGW remains unverified.
 
+A later [Linux workflow](https://github.com/900Labs/900Word/actions/runs/52362052430/job/161956243990) dismissed both GTK dialogs but timed out before confirming Save As. The chooser probe now waits for the busy guard to release after formatting, Undo and Redo. The outer timeout allows the WebView to identify the failed step first. All four dialog interactions and the draft and history assertions remain required.
+
 ## Review corrections
 
 - Preserve intentionally blank native ODT cover regions from v0.1.0 while retaining Writer inheritance. Exclude spans with directly hidden character styles before processing annotations and revision ranges. Warn and protect the original. See [format limits](../FILE_FORMATS.md).

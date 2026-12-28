@@ -69,7 +69,8 @@ def exercise_choosers(binary, directory, env):
                         raise RuntimeError(f"Multiple {title} dialogs appeared")
                     return next(iter(visible), None)
 
-                window = wait_for(f"{phase} GTK chooser", active_chooser, 15)
+                # Let the WebView's 18-second assertion report the failed step first.
+                window = wait_for(f"{phase} GTK chooser", active_chooser, 22)
                 if xdotool(env, "getwindowpid", window) != owner:
                     raise RuntimeError(f"{title} is not owned by the private editor process")
                 print(f"{phase}: visible {title} window {window}", flush=True)

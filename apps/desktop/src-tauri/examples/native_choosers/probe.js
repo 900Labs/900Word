@@ -36,7 +36,7 @@
     document.getSelection().selectAllChildren(editor().firstElementChild);
     document.dispatchEvent(new Event('selectionchange'));
     shortcut('b');
-    await until('bold mark', async () => boldText() === text &&
+    await until('bold mark', async () => idle() && boldText() === text &&
       (await model()).sections[0].blocks[0].value.inlines[0]?.marks.includes('Bold'));
     const original = JSON.stringify(await model());
 
@@ -47,10 +47,11 @@
         throw new Error(`${phase} altered the dirty pathless draft`);
       }
     }
+    // The editor can repaint before refreshFileState releases the shortcut guard.
     shortcut('z');
-    await until('Undo after cancel', () => editor()?.textContent === text && !boldText());
+    await until('Undo after cancel', () => idle() && editor()?.textContent === text && !boldText());
     shortcut('z', true);
-    await until('Redo after cancel', () => boldText() === text);
+    await until('Redo after cancel', () => idle() && boldText() === text);
 
     await choose('accept-save', 's', true);
     const saved = await file();
