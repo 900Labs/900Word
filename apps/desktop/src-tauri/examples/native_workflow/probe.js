@@ -543,8 +543,31 @@
     await clickControl(`${changeRow} .change-actions button:first-child`, 'Accept deletion control missing');
     await until('accepting the deletion did not remove the text and review entry', () => idle() && !$(changeRow) && deletionMatches(false));
     shortcut('z');
-    await until('Undo did not restore the same pending deletion', () => $(changeRow) && changeId() === pendingId && deletionMatches(true));
-    return { contentsDraftRestored: true, sessionHistoryRestored: true, trackedChangeReviewed: true };
+    await until('Undo did not restore the same pending deletion', () => idle() && document.activeElement === editor() && $(changeRow) && changeId() === pendingId && deletionMatches(true));
+    // Grow the real list beyond one viewport. Checking the footer alone missed
+    // an implicit grid row that let later entries scroll behind the buttons.
+    for (let i = 1; i <= 10; i++) {
+      enterText(agendaHeading(), 'x');
+      await until('history setup edit ' + i + ' did not sync', () =>
+        contentsMatches(contentsTitle, contentsLabel, revisedHeading + 'x'.repeat(i)));
+    }
+    await clickControl('[data-history="open"]', 'Revision history unavailable');
+    const history = '.history-dialog[open]';
+    const rows = () => document.querySelectorAll(history + ' .history-entry');
+    await until('long history unavailable', () => rows().length >= 10 && document.activeElement === rows()[0]);
+    for (let i = 1; i < rows().length; i++) pressKey('ArrowDown');
+    await until('oldest revision hidden behind the action bar', () => {
+      const oldest = rows()[rows().length - 1];
+      const list = $(history + ' .history-list');
+      const bounds = list.getBoundingClientRect();
+      const last = oldest.getBoundingClientRect();
+      return document.activeElement === oldest && oldest.getAttribute('aria-pressed') === 'true' &&
+        list.scrollHeight > list.clientHeight && last.top >= bounds.top - 1 && last.bottom <= bounds.bottom + 1 &&
+        bounds.bottom <= $(history + ' footer').getBoundingClientRect().top + 1;
+    });
+    await clickControl(history + ' button[value="cancel"]', 'Long history cancel unavailable');
+    await until('History cancel did not dismiss the dialog', idle);
+    return { contentsDraftRestored: true, sessionHistoryRestored: true, trackedChangeReviewed: true, oldestRevisionVisible: true };
   }
   try {
     await until('initial mount', () => idle() && $('.primary-start-action') && editor());

@@ -4552,8 +4552,15 @@ select:focus-visible {
 .contents-actions button:disabled { opacity: 0.46; }
 .add-heading { max-width: 100%; }
 .history-empty { padding: 2em; text-align: center; }
-.history-body { display: grid; min-height: 0; grid-template-columns: minmax(13em, 36%) 1fr; max-height: 24em; }
-.history-list, .history-body section { padding: 0.8em; overflow: auto; }
+/* An explicit track height keeps long lists above the footer in WebKit. */
+.history-body {
+  display: grid;
+  min-height: 0;
+  height: 24em;
+  grid-template-columns: minmax(13em, 36%) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+}
+.history-list, .history-body section { min-height: 0; padding: 0.8em; overflow: auto; }
 .history-list { background: #f3f6f5; border-inline-end: 1px solid #dfe7e5; }
 .history-body section { padding: 1.35em; }
 .history-body section p { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.65; margin-top: 1em; }
