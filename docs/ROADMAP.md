@@ -746,4 +746,8 @@ Merged after v0.1.0. See the [hardening record](sprints/sprint-077-security-hard
 
 ## Sprint 084 — Nested numbering, formatted dates and image proportions
 
-[The illustrated and photographic reports](sprints/sprint-084-numbering-dates-images.md) exercise two levels of numbering, four numeric date formats and proportional inline images. [Word and Writer checks](COMPATIBILITY_TESTING.md#sprint-084-visual-check) cover both the rendered page and a native conversion of the saved copies. The next compatibility work should examine Writer’s own ODT rewrites and multi-page documents with different page regions.
+[The illustrated and photographic reports](sprints/sprint-084-numbering-dates-images.md) exercise two levels of numbering, four numeric date formats and proportional inline images. [Word and Writer checks](COMPATIBILITY_TESTING.md#sprint-084-visual-check) cover both the rendered page and a native conversion of the saved copies. Sprint 085 follows the same reports through Writer’s ODT save path.
+
+## Sprint 085 — Multi-page reports and LibreOffice Writer
+
+[Multi-page reports](sprints/sprint-085-multipage-writer.md) keep distinct first, even and regular headers and footers, explicit breaks and custom paper dimensions. [Writer and Word checks](COMPATIBILITY_TESTING.md#sprint-085-multi-page-check) compare generated originals with saved copies and 900Word re-exports. The next priority is recovering picture dimensions, alignment, alternative text and caption attachments after Writer saves an ODT, followed by table widths and notes.

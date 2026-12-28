@@ -155,3 +155,21 @@ cargo test --locked --offline -p word-core -p word-docx -p word-odf -p word-expo
 The [Word and Writer comparison](COMPATIBILITY_TESTING.md#sprint-084-visual-check) used generated documents only. The three opt-in functions passed for four saved files across the broad and illustrated samples. A separate local variation with a photographic JPEG and all four dates also survived both external saves. The three original DOCX and three ODT files matched regenerated inputs byte for byte.
 
 The bundle stayed within budget with Vite’s existing large-chunk warning. Cargo audit reported nine allowed warnings, Cargo deny passed and npm audit found zero vulnerabilities. The portable and macOS results do not cover a Windows run, signing, a physical older computer or general office-suite compatibility.
+
+## Sprint 085 multi-page reports
+
+On 28 December 2026 we tested [the multi-page changes](sprints/sprint-085-multipage-writer.md) at local commit `5bc03cf60685fcdc4532fa414060999552635b26`. Only generated documents were used. The [application results](COMPATIBILITY_TESTING.md#sprint-085-multi-page-check) distinguish the headless Writer comparisons from the interactive Word check.
+
+| Environment | Result |
+| --- | --- |
+| Clean macOS 27.3 arm64 clone, Rust 1.92.0, Node 22.22.3 | `npm run verify:release-candidate` passed with 490 Rust tests and 234 frontend tests. The six external-input tests were skipped by default and passed separately with the saved copies, including a second run for the other illustrated copy. Strict `cargo clippy --locked --workspace --all-targets -- -D warnings` passed. |
+| macOS native shell | The [standard workflow](QUALITY_GATE.md#native-editing-workflow) returned `evenRegionsRestored` and `formattedFooterRestored` after setting the even header and live footer, toggling the option, applying, undoing, redoing, saving and reopening. |
+| Chromium 151 and WebKit 26.5 | Mounted Settings checks covered the two independent switches and even-page fields at 760 × 560 with mocked file operations. The native run above used real ODT I/O. |
+| Rust 1.88.0 on macOS | The five packages below passed 359 tests with `-- --include-ignored` and all six input variables set. The illustrated Writer check passed separately. |
+| Debian 12 arm64, Rust 1.94.0 | The same packages passed 353 tests offline from an archive of `5bc03cf606` with six external-input skips. The container used a read-only source tree and no network. |
+
+```sh
+cargo test --locked --offline -p word-core -p word-docx -p word-odf -p word-export -p word-fixtures
+```
+
+The frontend measured 603,847 bytes within the performance budget. Vite still warned about a large chunk. Cargo audit reported nine allowed warnings, Cargo deny passed and npm audit found zero vulnerabilities. The three regenerated four-page originals matched the tested files byte for byte. Windows execution, signing, older physical hardware and physical printing were outside this run.

@@ -31,12 +31,13 @@ Public claims for this release are intentionally conservative:
 
 ## Testing the current source
 
-[Writing and draft protection](docs/sprints/sprint-078-writing-workflow.md), [document integrity](docs/sprints/sprint-079-document-integrity.md), [output qualification](docs/sprints/sprint-080-output-qualification.md), [native acceptance](docs/sprints/sprint-081-native-acceptance.md), [Windows and Linux checks](docs/sprints/sprint-082-windows-acceptance.md), [DOCX round trips](docs/sprints/sprint-083-document-fidelity.md) and [numbering, dates and images](docs/sprints/sprint-084-numbering-dates-images.md) describe the unreleased changes after v0.1.0.
+[Writing and draft protection](docs/sprints/sprint-078-writing-workflow.md), [document integrity](docs/sprints/sprint-079-document-integrity.md), [output qualification](docs/sprints/sprint-080-output-qualification.md), [native acceptance](docs/sprints/sprint-081-native-acceptance.md), [Windows and Linux checks](docs/sprints/sprint-082-windows-acceptance.md), [DOCX round trips](docs/sprints/sprint-083-document-fidelity.md), [numbering, dates and images](docs/sprints/sprint-084-numbering-dates-images.md) and [multi-page reports in Writer](docs/sprints/sprint-085-multipage-writer.md) describe the unreleased changes after v0.1.0.
 
 - **Save** opens a chooser if the document has no native path or the original ODT is protected after a warning. Keep the original and choose a different name. Export writes a separate copy.
 - **Autosave** is a manual local snapshot. Normal macOS Quit requests, including the AppKit path used by the Dock, now use the draft prompt. Save before logging out or shutting down. Force Quit can still discard work.
 - **Print** uses a fresh page for each request. Cancel the system dialog to return to the draft. The macOS preview closes automatically when the print operation ends.
-- In **Settings → Headers and footers**, choose **Date format**. Click **Date** to append a field to the desired region, then **Apply Headers and Footers**. Existing fields keep their format.
+- In **Settings → Headers and footers**, turn on **Different even pages** for pages 2, 4 and so on. **Different first page** controls the opening page separately. Leave a field empty to suppress the regular text. Turning an option off keeps its text in your ODT. Clear unwanted text before sharing.
+- Choose **Date format**. Click **Date** to append a field to the desired region, then **Apply Headers and Footers**. Existing fields keep their format.
 - **Review before sharing.** Pending deleted text can appear in the copy. PDF reports substitutions for characters it cannot encode. Check the exported pages before sending them.
 - Use the [native workflow test](docs/QUALITY_GATE.md#native-editing-workflow) to exercise editing, draft prompts and real file I/O with temporary files.
 

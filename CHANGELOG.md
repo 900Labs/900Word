@@ -26,6 +26,8 @@ All notable changes to 900Word are tracked here.
 
 ### Fixed
 
+- Set separate even-page headers and footers, including intentional blanks. PDF ranges keep the original page numbers and sides. Disabled text stays in native ODT files.
+- Keep hard page breaks, custom paper size, margins, simple numbered lists and supported dates after LibreOffice Writer saves an ODT. See [the four-page checks](docs/COMPATIBILITY_TESTING.md#sprint-085-multi-page-check).
 - Show nested numbers in Word, restart child numbering under each parent and preserve separate lists. Keep supported numeric dates live through DOCX and ODT conversion. Choose a format when inserting a header or footer date.
 - Preserve landscape and portrait proportions in DOCX and ODT and align side captions with their pictures. See [the illustrated and photographic checks](docs/COMPATIBILITY_TESTING.md#sprint-084-visual-check).
 - Keep supported page fields live and reconnect generated contents links, image captions and alignment after Word or Writer rewrites the DOCX. Preserve explicit column proportions on export. See the [tested examples and limits](docs/COMPATIBILITY_TESTING.md#sprint-083-docx-save-back).

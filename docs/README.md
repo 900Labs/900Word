@@ -11,6 +11,7 @@ Start with the root [README](../README.md) for product overview and source-build
 - [082 · Windows runtime, file selection and keyboard access](sprints/sprint-082-windows-acceptance.md)
 - [083 · Document compatibility and round-trip fidelity](sprints/sprint-083-document-fidelity.md)
 - [084 · Nested numbering, formatted dates and image proportions](sprints/sprint-084-numbering-dates-images.md)
+- [085 · Multi-page reports and LibreOffice Writer](sprints/sprint-085-multipage-writer.md)
 
 ## Build, Release, And Validation
 

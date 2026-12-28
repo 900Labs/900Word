@@ -19,7 +19,7 @@ Run this matrix before making public claims such as "opens in Word", "works in G
 
 Create the fixtures from generated or placeholder content:
 
-The generator creates a broad document and a [visual report](#sprint-084-visual-check) with landscape and portrait artwork.
+The generator creates a broad document, a [visual report](#sprint-084-visual-check) with landscape and portrait artwork, and a [four-page field report](#sprint-085-multi-page-check).
 
 ```bash
 cargo run -p word-fixtures --example generate_compatibility_artifacts -- target/compatibility
@@ -34,6 +34,7 @@ The command writes only generated placeholder artifacts under the ignored `targe
 - `900word-compatibility-sample.print.html`
 - `900word-compatibility-sample.pdf`
 - `900word-visual-sample.docx`, `900word-visual-sample.odt` and `900word-visual-sample.html`
+- `900word-multipage-sample.odt`, `900word-multipage-sample.docx` and `900word-multipage-sample.pdf`
 
 Regenerate these artifacts from the release candidate commit being tested. Do not edit generated artifacts to include real content. Use additional generated or sanitized placeholder documents when a release claim needs a workflow-specific fixture beyond the broad sample.
 
@@ -147,7 +148,7 @@ cargo run --locked -p word-fixtures --example generate_compatibility_artifacts -
 cargo test --locked -p word-fixtures --test docx_fidelity
 ```
 
-Open `900word-compatibility-sample.docx` in Word and choose Save As to create `word-copy.docx` in the updated DOCX format. For Writer, open the same original, save `writer-copy.docx` as Office Open XML Text. The current checks expect [Sprint 084](#sprint-084-visual-check) behavior, including a live short date in the Writer copy. Run either command independently.
+Open `900word-compatibility-sample.docx` in Word and choose Save As to create `word-copy.docx` in the updated DOCX format. For Writer, open the same original, save `writer-copy.docx` as Office Open XML Text. The current checks expect the [live short date](#sprint-084-visual-check) and [no even-page warning](#sprint-085-multi-page-check) in this Writer DOCX. Run either command independently.
 
 ```sh
 WORD_GENERATED_DOCX_COPY=target/compatibility/word-copy.docx \
@@ -187,4 +188,58 @@ VISUAL_GENERATED_DOCX_COPY=target/compatibility/visual-copy.docx \
 
 The repeatable fixture uses two original PNG illustrations. The photographic check used a separate local variation with an original generated JPEG and the three extra dates in the header. No binary inputs or external copies are required by the default tests. The [basic PDF writer](adr/006-pdf-export-strategy.md) embedded the JPEG at equal horizontal and vertical resolution and used its usual placeholder for the portrait PNG. A Writer-rendered PDF exercises a different renderer.
 
-This check covers short generated reports. Multi-page layout, arbitrary numbering templates and date locales, third-party ODT editing, physical print output and the remaining interactive matrix still need separate evidence.
+This check covered short generated reports. Sprint 085 extends it to explicit page breaks and Writer ODT saves. Arbitrary numbering templates and date locales, physical print output and the wider interactive matrix remain open.
+
+## Sprint 085 multi-page check
+
+On 28 December 2026 we tested [the generated estuary report](../crates/word-fixtures/src/lib.rs) on macOS 27.3 arm64 at the [Sprint 085 code revision](RELEASE_EVIDENCE.md#sprint-085-multi-page-reports). All three generated originals matched the clean build byte for byte. The report uses 180 × 240 mm paper with 18 mm left, 16 mm right and 20 mm top and bottom margins. Three explicit breaks separate four body paragraphs.
+
+| Page | Body starts with | Header | Footer |
+| --- | --- | --- | --- |
+| 1 | TIDELINE | First header and a live `dd/MM/yyyy` date | First footer · Page 1 of 4 |
+| 2 | REEDBANK | Even header | Even footer · Page 2 of 4 |
+| 3 | GRAVELBAR | Odd header | Odd footer · Page 3 of 4 |
+| 4 | WATCHPOST | Even header | Even footer · Page 4 of 4 |
+
+### Application evidence
+
+- **LibreOfficeDev Writer 26.8.0.0.alpha0, build `2c87e51e`.** Headless Save As and PDF render checks preserved the sequence in the original ODT and DOCX and the two saved copies. Headless checks cannot establish whether an interactive session would display a repair prompt.
+- **Microsoft Word for Mac 16.118.1.** The DOCX opened in Compatibility Mode without a repair prompt. Save As displayed a format upgrade notice. The updated copy still showed four pages with first, even, odd and even headers. Word added three empty `w:lastRenderedPageBreak` hints. Reimport retained exactly the three explicit breaks.
+- **900Word.** The [structural tests](../crates/word-fixtures/tests/multipage_fidelity.rs) compare body order, breaks, page setup, both switches, the six editable regions and live fields after external import, native ODT save and reopen, and another DOCX conversion. Both DOCX inputs and all native reopens passed without warnings. Writer’s broad and illustrated DOCX samples also passed without the earlier even-page warning. The date cache can refresh from `06/02/2026` on open.
+- **Writer ODT import.** Only the first import of this report produced three `odt_unsupported_element` diagnostics for `scripts`, `font-face-decls` and `sequence-decls`. The test checks the exact set. These skipped declarations keep the original path protected. Save to a separate file. Other documents and Writer versions can produce other warnings.
+
+### Repeat the four-page check
+
+Run the [generator](#required-fixture-set) from the root. Open the original DOCX in Word and save the updated format as `target/compatibility/word-report.docx`. With `soffice` available, use fresh output directories for each run. These commands create two independent Writer copies and render both to PDF.
+
+```sh
+base=target/compatibility
+name=900word-multipage-sample
+mkdir -p "$base"/writer "$base"/odt-pdf "$base"/docx-pdf
+soffice --headless --convert-to odt:writer8 --outdir "$base/writer" "$base/$name.odt"
+soffice --headless --convert-to 'docx:Office Open XML Text' --outdir "$base/writer" "$base/$name.docx"
+for kind in odt docx; do
+  soffice --headless --convert-to pdf --outdir "$base/$kind-pdf" "$base/writer/$name.$kind"
+  pdftotext -layout "$base/$kind-pdf/$name.pdf" -
+done
+WRITER_MULTIPAGE_ODT_COPY="$base/writer/$name.odt" \
+WRITER_MULTIPAGE_DOCX_COPY="$base/writer/$name.docx" \
+WORD_MULTIPAGE_DOCX_COPY="$base/word-report.docx" \
+  cargo test --locked -p word-fixtures --test multipage_fidelity -- --include-ignored
+```
+
+Without Word, set the two Writer variables and run `cargo test --locked -p word-fixtures --test multipage_fidelity generated_writer -- --ignored`. Without either suite, omit the variables and run `cargo test --locked -p word-fixtures --test multipage_fidelity`. That verifies native conversion only.
+
+### What the additional comparisons measured
+
+We varied the same four paragraphs in ten local controls. We checked both options on, both off with stored text, first only, even only, blank first, blank even, regular only on odd pages, text only on even pages, a blank first header with a blank even footer, and no regions. For each layout we compared 15 PDFs.
+
+| Renderer | PDFs per layout |
+| --- | --- |
+| 900Word | The original and the two reimported Writer copies, three PDFs |
+| Writer | Original ODT and DOCX, then the two Writer saves, four PDFs |
+| Writer after conversion through 900Word | Each of the two Writer inputs exported to both formats and rendered before and after a second Writer save, eight PDFs |
+
+Poppler 26.09.0 checked all 600 pages for paper size, paragraph placement, the expected header and footer or blank, and visible page numbers and totals. On the full report, `pdftoppm -r 150` also produced 24 identical page comparisons against the corresponding Writer-rendered original. Each format had its own baseline, one Writer save and two 900Word re-exports. The comparison used the same fonts, machine and date. The ten variations were local experiments. The checked-in generator reproduces the full report.
+
+Separate ODT controls placed TIDELINE on page 2 or 3 after one or two opening blanks. A repeated and trailing break control produced A, B, blank, C, blank. We also verified all four supported live numeric date styles across Writer ODT rewrites. The illustrated control preserved levels 1, 2, 2, 1, but reimport lost picture scale, alignment and alternative text and treated captions as ordinary text. The broad ODT still reported table and note limitations. Keep these cases open for further work.

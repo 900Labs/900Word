@@ -83,6 +83,8 @@ Sprint 068 extends DOCX conversion for image alt text. Import accepts only bound
 
 Sprint 049 adds plain-text TSV paste detection inside the existing local editor paste path. Pasted cell text is converted directly into supported ProseMirror text nodes and synced through the existing local document model. The feature does not log document or clipboard text, add spreadsheet parser dependencies, expose local paths, filenames, usernames, hostnames, source document names, telemetry identifiers, accounts, cloud sync, remote resource fetching, or network calls.
 
+Turning off **Different first page** or **Different even pages** hides the text. A saved ODT still contains it. Clear the fields and apply the change before sharing an ODT if the text is private. DOCX, PDF, TXT, HTML and print HTML omit disabled variants. The DOCX settings part carries the even-page switch when enabled.
+
 Sprint 013 adds local header/footer editing and typed page fields. Page field values are generated from the document model and exporter context only; they do not read usernames, hostnames, absolute paths, accounts, network state, or external services.
 
 Sprint 014 adds local image insertion. Image files selected through the native dialog are treated as untrusted local input and validated in Rust for traversal, extension, type, byte size, and magic bytes. Accepted bytes are copied into embedded document assets under generated generic asset names. Source local paths and source filenames are not stored in frontend state, document assets, exports, docs, logs, or fixtures. HTML export emits only embedded `data:` URLs for allowlisted in-document assets and never remote or `file:` image URLs.

@@ -16,6 +16,8 @@ Sprint 056 extends it to unique safe paragraph/heading bookmark markers plus gen
 
 [Sprint 084](../sprints/sprint-084-numbering-dates-images.md) replaces the square-only export rule from Sprint 065. Measure the supported raster, scale its longer side and retain legacy square imports. Emit real numbering levels and let Word apply the default parent restart. Rejoin Writer’s initial restart only on an immediate transition to a deeper item of the same base template. Recognize four numeric date formats and preserve the available result for unknown formats. The [visual checks](../COMPATIBILITY_TESTING.md#sprint-084-visual-check) combine a rendered page with structural reimport.
 
+[Sprint 085](../sprints/sprint-085-multipage-writer.md) stores first-page and even-page options independently. Read the DOCX section flag and the linked settings part before deciding which text to show. Use explicit paragraph breaks in ODT because Writer recalculates soft page boundaries. Give active blank regions an empty paragraph so Writer keeps them separate. Save disabled text only in native ODT. Keep the original file protected when a Writer rewrite causes import warnings.
+
 ## Consequences
 
 - Imported HTML is sanitized before reaching the frontend.

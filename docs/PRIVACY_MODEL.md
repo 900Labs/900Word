@@ -30,6 +30,8 @@ Sprint 011 hyperlink editing stores user-entered safe link targets inside docume
 
 Sprint 012 table editing stores supported cell content in the existing local document model. Unsupported cell content keeps the editor projection read-only rather than serializing private details into UI state or logs.
 
+[Sprint 085](sprints/sprint-085-multipage-writer.md) keeps disabled first-page and even-page text in the local document and in private ODT elements. Anyone with the file can read that text. Removing the text requires editing the fields and applying the change. Disabled variants are omitted from generated DOCX, PDF, TXT, HTML and print HTML. DOCX conversion reads only the even-page option in the linked local settings part and generates that part only when the option is on.
+
 Sprint 013 header/footer editing stores simple page-region paragraphs and typed page fields in the existing local document model. Unsupported imported header/footer complexity is marked read-only with generic warnings. Page-number, page-count, and date field rendering does not inspect local paths, account data, hostnames, or network state.
 
 Sprint 014 image insertion reads a user-selected local image path only inside the Rust IPC command. The source path is not stored after validation. Accepted assets receive generated `image-<UUID>.<ext>` identifiers and `original_name` is left empty for local imports so private source filenames are not serialized. Frontend document state may contain embedded asset bytes for projection, but not source paths or private filenames. Sprint 050 strips APP0-APP15 and COM marker payloads from accepted local JPEG/JPG imports before those bytes are embedded. Malformed or ambiguous metadata-bearing JPEGs fail with a generic unsupported-image error, and PNG/GIF/WebP imports are unchanged. JPEG decoding, EXIF interpretation/selective preservation, resizing, downsampling, and recompression remain deferred.
@@ -130,7 +132,7 @@ Sprint 030 does not add ODT, TXT, HTML, print HTML, PDF, or app metadata. The Do
 
 Sprint 032 PDF export does not add local path metadata, source filenames, usernames, hostnames, creation-date metadata, producer metadata, telemetry identifiers, remote resources, or private build metadata to generated PDFs.
 
-Sprint 033 DOCX export adds simple generated header/footer XML parts only when `word-core` page regions have content. These generated parts do not include local path metadata, source filenames, usernames, hostnames, account identifiers, telemetry identifiers, remote resources, custom XML, macros, embedded objects, or private build metadata.
+The DOCX writer generates header and footer parts for active regions, including blank overrides. These generated parts do not include local path metadata, source filenames, usernames, hostnames, account identifiers, telemetry identifiers, remote resources, custom XML, macros, embedded objects, or private build metadata.
 
 Sprint 034 DOCX export embeds only valid allowlisted image assets already present in the local document model. Exported image relationship targets and media part names are generated and do not use source filenames, local paths, usernames, hostnames, account identifiers, telemetry identifiers, remote resources, custom XML, macros, embedded objects, or private build metadata.
 

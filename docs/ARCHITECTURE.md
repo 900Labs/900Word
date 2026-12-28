@@ -77,19 +77,25 @@ Current ODT support covers:
 - Ordered and unordered lists with 900Word-authored list item levels.
 - Tables with paragraph content inside cells.
 - Page breaks as explicit `word-core` blocks.
-- 900Word-authored headers, footers, optional first-page header/footer regions, and page-number/page-count/date fields.
+- 900Word-authored headers, footers, independent first-page and even-page header/footer regions, and page-number/page-count/date fields.
 - Metadata title read/write.
 - Embedded PNG, JPEG, GIF, and WebP payloads through `AssetRef` bytes and `ImageBlock` references.
 
 Package preflight enforces raw package size, entry count, entry size, expanded size, path depth, XML depth, image size, safe archive paths, symlink rejection, encrypted entry rejection, executable/script entry rejection, first-entry stored ODT mimetype validation, image magic-byte validation, and XML entity/doctype rejection. Unsupported ODT elements are imported with warnings. Unsafe text links are stripped with warnings. Remote or path-traversing image references are ignored with warnings. Unsupported external header/footer complexity imports with warnings and read-only page-region state so save operations refuse to silently flatten it.
 
+## Page selection and interoperability
+
+[Sprint 085](sprints/sprint-085-multipage-writer.md) keeps six paragraph collections and two switches in `PageRegions`. The [Settings projection](../apps/desktop/src/lib/documentProjection.ts) submits one undoable command batch, reusing unchanged blocks. A protected region locks the whole form, even when its controls are hidden. The editor uses the first section.
+
+The ODT reader associates the first master page with [its named layout](../crates/word-odf/src/page_layout.rs). Standard left and first regions carry active overrides. Private elements keep inactive text for the next native edit. The DOCX reader treats section references and display settings separately. The PDF exporter calls `PageRegions::for_page_in_section` with the original page number after pagination. See [the four-page test](../crates/word-fixtures/tests/multipage_fidelity.rs) for the assertions across both codecs.
+
 ## DOCX Boundary
 
-`word-docx` owns bounded WordprocessingML package conversion. It covers paragraphs, Heading 1-3 paragraph styles, bold/italic/underline runs, safe `http`, `https`, `mailto`, and safe internal-fragment hyperlinks, contiguous simple lists, simple tables, simple default/first-page headers and footers with page-number/page-count/date fields, safe embedded PNG/JPEG/GIF/WebP image media, simple anchored comments, [text-only insertions and deletions](sprints/sprint-039-docx-tracked-changes.md), and [simple footnotes and endnotes](sprints/sprint-040-docx-notes.md).
+`word-docx` owns bounded WordprocessingML package conversion. It covers paragraphs, Heading 1-3 paragraph styles, bold/italic/underline runs, safe `http`, `https`, `mailto`, and safe internal-fragment hyperlinks, contiguous simple lists, simple tables, simple regular, first-page and even-page headers and footers with page-number/page-count/date fields, safe embedded PNG/JPEG/GIF/WebP image media, simple anchored comments, [text-only insertions and deletions](sprints/sprint-039-docx-tracked-changes.md), and [simple footnotes and endnotes](sprints/sprint-040-docx-notes.md).
 
 [Sprint 084](sprints/sprint-084-numbering-dates-images.md) keeps the flat sequence of `ListItem.level` values in the model. The editor assigns native `li[value]` markers with ProseMirror decorations so the numbers update without altering editable text. The ODT writer builds nested lists and the DOCX writer assigns each list a numbering instance. HTML builds nested elements while TXT and PDF count siblings at each depth. `PageField` owns the date patterns and UTC display formatting. The editor’s date tokens preserve the distinction between an explicit ISO format and the default. Both package writers use `scaled_image_extents_emu` for proportional raster dimensions.
 
-The [round-trip tests](../crates/word-fixtures/tests/docx_fidelity.rs) take generated DOCX through native ODT, a new DOCX and reimport. They compare list boundaries and levels, live page fields, linked contents, picture presentation, comments and column proportions at each step. The [file format guide](FILE_FORMATS.md) details the supported formatting, page setup and table features. Linked or remote media, comment replies and resolved state, formatting-only revisions, rich note formatting, even-page regions, arbitrary field instructions, embedded objects, macros, custom XML and full layout fidelity remain outside this subset. Unsupported structures are ignored, flattened to visible text where practical, or reported as generic document warnings.
+The [round-trip tests](../crates/word-fixtures/tests/docx_fidelity.rs) take generated DOCX through native ODT, a new DOCX and reimport. They compare list boundaries and levels, live page fields, linked contents, picture presentation, comments and column proportions at each step. The [file format guide](FILE_FORMATS.md) details the supported formatting, page setup and table features. Linked or remote media, comment replies and resolved state, formatting-only revisions, rich note formatting, multiple section layouts, arbitrary field instructions, embedded objects, macros, custom XML and full layout fidelity remain outside this subset. Unsupported structures are ignored, flattened to visible text where practical, or reported as generic document warnings.
 
 ## Fixtures
 
