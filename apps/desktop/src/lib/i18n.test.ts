@@ -2,6 +2,16 @@ import { describe, expect, it } from 'vitest';
 import { localeDirection, translate } from './i18n';
 
 describe('i18n', () => {
+  it('localizes the About panel, including version and telemetry', () => {
+    const labels = ['about900Word', 'version', 'license', 'documentFormat', 'telemetry', 'off'] as const;
+    expect(labels.map(key => translate('es-ES', key))).toEqual([
+      'Acerca de 900Word', 'Versión', 'Licencia', 'Formato de documento', 'Telemetría', 'Apagado'
+    ]);
+    expect(labels.map(key => translate('ar', key))).toEqual([
+      'حول 900Word', 'الإصدار', 'الترخيص', 'تنسيق المستند', 'إرسال بيانات الاستخدام', 'متوقف'
+    ]);
+  });
+
   it('explains paste, review limits and Writer updates in each editor language', () => {
     for (const locale of ['es-ES', 'ar']) {
       for (const key of ['pastePlainText', 'pasteTitle', 'pasteLabel', 'pasteRecording', 'reviewPasteLimit',

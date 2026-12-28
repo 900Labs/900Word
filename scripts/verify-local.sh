@@ -11,7 +11,7 @@ run() {
 }
 
 if [[ ! -d node_modules ]]; then
-  run npm install
+  run npm ci
 fi
 
 run npm run verify:version
@@ -23,11 +23,12 @@ run npm run budget:bundle
 run npm run smoke:offline
 run npm run scan:packages
 run npm run sbom
+run node --test scripts/release.test.mjs
 run npm run smoke:performance
 run cargo fmt --all -- --check
-run cargo check --workspace
-run cargo test --workspace
-run cargo clippy --workspace -- -D warnings
+run cargo check --workspace --locked
+run cargo test --workspace --locked
+run cargo clippy --workspace --locked --all-targets -- -D warnings
 run ./scripts/verify-public-release.sh
 
 if command -v cargo-audit >/dev/null 2>&1; then

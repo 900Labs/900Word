@@ -1842,7 +1842,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nine-hundred-word"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "block2",
  "objc2",
@@ -4558,7 +4558,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "word-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "serde",
@@ -4570,7 +4570,7 @@ dependencies = [
 
 [[package]]
 name = "word-docx"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "quick-xml",
@@ -4581,7 +4581,7 @@ dependencies = [
 
 [[package]]
 name = "word-export"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "thiserror 1.0.69",
  "word-core",
@@ -4589,7 +4589,7 @@ dependencies = [
 
 [[package]]
 name = "word-fixtures"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "png 0.18.1",
@@ -4604,7 +4604,7 @@ dependencies = [
 
 [[package]]
 name = "word-odf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "quick-xml",
@@ -4617,7 +4617,7 @@ dependencies = [
 
 [[package]]
 name = "word-spell"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "tempfile",

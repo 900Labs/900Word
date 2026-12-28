@@ -27,6 +27,6 @@ while IFS= read -r -d '' file; do
 done < <(find apps/desktop/dist -type f -print0)
 
 echo "Desktop dist bytes: $dist_bytes"
-measure "word-export smoke" cargo test -p word-export --quiet
-measure "word-odf roundtrip smoke" cargo test -p word-odf generated_odt_round_trips_mvp_blocks_and_multilingual_text --quiet
+measure "word-export smoke" cargo test --locked -p word-export --quiet
+measure "word-odf roundtrip smoke" cargo test --locked -p word-odf generated_odt_round_trips_mvp_blocks_and_multilingual_text --quiet
 echo "Performance smoke passed"

@@ -28,17 +28,10 @@ require_clean_status() {
   fi
 }
 
-require_clean_tracked_status() {
-  local status
-  status="$(git status --short --untracked-files=no)"
-  if [[ -n "$status" ]]; then
-    echo "$status" >&2
-    fail "verification changed tracked files"
-  fi
-}
-
 require_command git
 require_command npm
+require_command cargo-audit
+require_command cargo-deny
 
 run git rev-parse --verify HEAD
 run git fsck --connectivity-only --no-dangling
@@ -52,8 +45,8 @@ run ./scripts/verify-public-release.sh
 run ./scripts/verify-local.sh
 
 echo
-echo "==> Checking tracked status after verification"
-require_clean_tracked_status
+echo "==> Checking release candidate status after verification"
+require_clean_status
 
 echo
 echo "Release candidate verification passed"

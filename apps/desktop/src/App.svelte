@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { version as appVersion } from '../package.json';
   import ToolbarIcon from './lib/ToolbarIcon.svelte';
   import ContentsDialog from './lib/ContentsDialog.svelte';
   import PasteDialog from './lib/PasteDialog.svelte';
@@ -6996,7 +6997,7 @@
       <div class="form-surface">
         <h2>900Word</h2>
         <dl>
-          <div><dt>{tr('version')}</dt><dd>0.1.0</dd></div>
+          <div><dt>{tr('version')}</dt><dd>{appVersion}</dd></div>
           <div><dt>{tr('license')}</dt><dd>GPL-3.0-or-later</dd></div>
           <div><dt>{tr('documentFormat')}</dt><dd>OpenDocument Text</dd></div>
           <div><dt>{tr('telemetry')}</dt><dd>{tr('off')}</dd></div>

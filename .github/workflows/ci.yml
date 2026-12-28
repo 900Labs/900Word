@@ -146,6 +146,9 @@ jobs:
       - name: Generate SBOM
         run: npm run sbom
 
+      - name: Check release tags and dependency inventory
+        run: node --test scripts/release.test.mjs
+
       - name: Performance smoke
         run: npm run smoke:performance
 
@@ -153,13 +156,13 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Rust check
-        run: cargo check --workspace
+        run: cargo check --workspace --locked
 
       - name: Rust tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Rust clippy
-        run: cargo clippy --workspace -- -D warnings
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
 
       - name: Install cargo security tools
         run: cargo install cargo-audit cargo-deny --locked
@@ -175,6 +178,12 @@ jobs:
 
       - name: Public release source scan
         run: ./scripts/verify-public-release.sh
+
+      - name: Check committed source archive and both checksums
+        run: |
+          version=$(node -p "require('./package.json').version")
+          bash scripts/build-source-release.sh "v$version" "$RUNNER_TEMP/900word-source-check"
+          cmp target/sbom/900word-sbom.json "$RUNNER_TEMP/900word-source-check/900word-sbom.json"
 
   frontend:
     name: Frontend / Node ${{ matrix.node }}
@@ -236,4 +245,4 @@ jobs:
             librsvg2-dev
 
       - name: Rust check on minimum supported Rust version
-        run: cargo check --workspace
+        run: cargo check --workspace --locked
