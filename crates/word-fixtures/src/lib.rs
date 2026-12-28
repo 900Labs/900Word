@@ -10,6 +10,9 @@ use word_core::{
     TrackedChangeKind,
 };
 
+mod visual;
+pub use visual::visual_sample;
+
 pub const GENERATED_MULTILINGUAL_JSON: &str =
     include_str!("../fixtures/generated-multilingual.json");
 

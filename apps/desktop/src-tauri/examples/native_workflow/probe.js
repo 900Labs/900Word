@@ -95,6 +95,27 @@
     await until('redo lost after native chooser cancellation', () => idle() && editor()?.querySelector('strong,b')?.textContent === text);
     await emit('probe-result', { ok: true, canceledNativePickers: canceled, draftUnchanged: true, undoRedoPreserved: true });
   }
+  async function hasFormattedFooter() {
+    const section = (await invoke('get_document_state')).sections[0];
+    const inlines = section.page_regions?.footer?.blocks[0]?.value.inlines;
+    return inlines?.length === 2 && inlines[0].text === 'Issued ' && inlines[1].field === 'date_dmy';
+  }
+  async function insertFormattedFooter() {
+    $('#settings-tab').click();
+    await until('missing date format selector', () => $('#page-region-date-format')?.offsetWidth);
+    const selector = $('#page-region-date-format');
+    selector.value = 'date_dmy';
+    selector.dispatchEvent(new Event('change', { bubbles: true }));
+    const footer = document.querySelectorAll('.page-regions-grid textarea')[1];
+    footer.value = 'Issued ';
+    footer.dispatchEvent(new Event('input', { bubbles: true }));
+    document.querySelectorAll('.page-regions-grid .field-button-row')[1].querySelector('button:last-child').click();
+    await until('formatted date token missing', () => footer.value === 'Issued {{date_dmy}}');
+    $('.page-regions-grid + button').click();
+    await until('formatted date did not reach Rust', hasFormattedFooter);
+    $('#editor-tab').click();
+    await until('return to editor', () => editor()?.offsetWidth && idle());
+  }
   async function testNativeSelection() {
     shortcut('s', true);
     await until('native Save As did not persist the generated draft', async () => {
@@ -168,6 +189,7 @@
       shortcut('n');
       await choose(choice); // Cancel decision, cancel Save As, then reject a missing parent.
     }
+    await insertFormattedFooter();
     start = performance.now();
     shortcut('s', true);
     await until('Save As', async () => idle() && (await state()).has_current_path && !(await state()).dirty);
@@ -178,6 +200,9 @@
     shortcut('o');
     await until('open saved draft', () => idle() && editor()?.querySelector('strong,b')?.textContent === text);
     times.reopenMs = Math.round(performance.now() - start);
+    if (!await hasFormattedFooter() || document.querySelectorAll('.page-regions-grid textarea')[1].value !== 'Issued {{date_dmy}}') {
+      throw new Error('formatted footer changed after ODT reopen');
+    }
     start = performance.now();
     shortcut('e', true);
     await until('missing PDF substitution warning', () => $('.sharing-dialog[open]')?.textContent.includes('U+'));
@@ -204,7 +229,7 @@
       await until('native print request', () => idle() && $('.document-status')?.textContent === 'Print requested');
       await new Promise(resolve => setTimeout(resolve, 750));
     }
-    await emit('probe-result', { ok: true, times, previewRequested: Boolean(window.probePrintPreview) });
+    await emit('probe-result', { ok: true, times, formattedFooterRestored: true, previewRequested: Boolean(window.probePrintPreview) });
   } catch (error) {
     await emit('probe-result', { ok: false, error: String(error), status: $('.document-status')?.textContent });
   }

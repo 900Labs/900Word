@@ -1103,14 +1103,51 @@ pub enum PageField {
     PageNumber,
     PageCount,
     Date,
+    DateMdyShort,
+    DateMdy,
+    DateDmy,
+    DateIso,
 }
 
 impl PageField {
+    // Keep an explicit ISO format distinct from an unformatted date. Office
+    // applications are free to localize the latter on opening a document.
+    const DATE_PATTERNS: [(Self, &'static str); 4] = [
+        (Self::DateMdyShort, "M/d/yy"),
+        (Self::DateMdy, "MM/dd/yyyy"),
+        (Self::DateDmy, "dd/MM/yyyy"),
+        (Self::DateIso, "yyyy-MM-dd"),
+    ];
+
+    pub fn from_date_pattern(pattern: &str) -> Option<Self> {
+        Self::DATE_PATTERNS
+            .into_iter()
+            .find_map(|(field, name)| (name == pattern).then_some(field))
+    }
+
+    pub fn date_pattern(self) -> Option<&'static str> {
+        Self::DATE_PATTERNS
+            .into_iter()
+            .find_map(|(field, name)| (field == self).then_some(name))
+    }
+
+    pub fn display_text(self, date: Date) -> String {
+        let (year, month, day) = (date.year(), date.month(), date.day());
+        match self {
+            Self::PageNumber | Self::PageCount => self.fallback_text().to_owned(),
+            Self::Date | Self::DateIso => date.to_string(),
+            Self::DateMdyShort => format!("{month}/{day}/{:02}", year.rem_euclid(100)),
+            Self::DateMdy => format!("{month:02}/{day:02}/{year:04}"),
+            Self::DateDmy => format!("{day:02}/{month:02}/{year:04}"),
+        }
+    }
+
     pub fn fallback_text(self) -> &'static str {
         match self {
-            PageField::PageNumber => "1",
-            PageField::PageCount => "1",
-            PageField::Date => "1970-01-01",
+            Self::PageNumber | Self::PageCount => "1",
+            Self::Date | Self::DateIso => "1970-01-01",
+            Self::DateMdyShort => "1/1/70",
+            Self::DateMdy | Self::DateDmy => "01/01/1970",
         }
     }
 }
@@ -1367,6 +1404,19 @@ pub enum ImageAlignment {
     Left,
     Center,
     Right,
+}
+
+/// Office drawing extents in English Metric Units. The longer side is one
+/// inch at 100%. Keep legacy square sizing if dimensions cannot be read.
+pub fn scaled_image_extents_emu(dimensions: Option<(u32, u32)>, scale_percent: u16) -> (u32, u32) {
+    let long_side = 9_144 * u64::from(scale_percent.clamp(25, 200));
+    let (width, height) = dimensions
+        .filter(|&(w, h)| w != 0 && h != 0)
+        .unwrap_or((1, 1));
+    let longest = u64::from(width.max(height));
+    let scaled =
+        |pixels: u32| ((u64::from(pixels) * long_side + longest / 2) / longest).max(1) as u32;
+    (scaled(width), scaled(height))
 }
 
 fn default_image_scale_percent() -> u16 {
@@ -2637,6 +2687,82 @@ mod tests {
                 inlines: vec![Inline::text(text)],
             })],
         }
+    }
+
+    #[test]
+    fn date_fields_keep_explicit_numeric_patterns_and_stable_wire_names() {
+        let leap_day = Date::new(2004, 2, 29).unwrap();
+        let epoch = Date::new(1970, 1, 1).unwrap();
+        for (field, name, pattern, expected) in [
+            (PageField::Date, "date", None, "2004-02-29"),
+            (
+                PageField::DateMdyShort,
+                "date_mdy_short",
+                Some("M/d/yy"),
+                "2/29/04",
+            ),
+            (
+                PageField::DateMdy,
+                "date_mdy",
+                Some("MM/dd/yyyy"),
+                "02/29/2004",
+            ),
+            (
+                PageField::DateDmy,
+                "date_dmy",
+                Some("dd/MM/yyyy"),
+                "29/02/2004",
+            ),
+            (
+                PageField::DateIso,
+                "date_iso",
+                Some("yyyy-MM-dd"),
+                "2004-02-29",
+            ),
+        ] {
+            let value = serde_json::to_value(field).unwrap();
+            assert_eq!(value, name);
+            assert_eq!(serde_json::from_value::<PageField>(value).unwrap(), field);
+            assert_eq!(field.display_text(leap_day), expected);
+            assert_eq!(field.fallback_text(), field.display_text(epoch));
+            assert_eq!(field.date_pattern(), pattern);
+            if let Some(pattern) = pattern {
+                assert_eq!(PageField::from_date_pattern(pattern), Some(field));
+            }
+        }
+        assert_eq!(
+            PageField::DateMdyShort.display_text(Date::new(2000, 1, 3).unwrap()),
+            "1/3/00"
+        );
+        for unknown in ["", "date", "mm/dd/yyyy", "M/d/yy ", "yyyy-MM-dd HH:mm"] {
+            assert_eq!(PageField::from_date_pattern(unknown), None);
+        }
+    }
+
+    #[test]
+    fn office_extents_fit_the_longer_axis_without_stretching() {
+        assert_eq!(
+            scaled_image_extents_emu(Some((960, 540)), 200),
+            (1_828_800, 1_028_700)
+        );
+        assert_eq!(
+            scaled_image_extents_emu(Some((480, 720)), 175),
+            (1_066_800, 1_600_200)
+        );
+        for dimensions in [None, Some((0, 27)), Some((42, 0)), Some((300, 300))] {
+            assert_eq!(
+                scaled_image_extents_emu(dimensions, 125),
+                (1_143_000, 1_143_000)
+            );
+        }
+        assert_eq!(
+            scaled_image_extents_emu(Some((1, u32::MAX)), 0),
+            (1, 228_600)
+        );
+        assert_eq!(
+            scaled_image_extents_emu(Some((u32::MAX, 1)), u16::MAX),
+            (1_828_800, 1)
+        );
     }
 
     #[test]

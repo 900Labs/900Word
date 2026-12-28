@@ -3,11 +3,13 @@ use thiserror::Error;
 use word_core::{
     collect_ordered_note_references, sanitize_table_cell_background_color,
     sanitize_table_column_widths, validate_note_reference, AssetRef, Block, Document, Heading,
-    ImageAlignment, ImageBlock, Inline, InlineMark, NoteKind, PageField, PageRegion,
-    PageRegionBlock, PageSetup, Paragraph, ParagraphAlignment, ParagraphFormat, Section, Style,
-    StyleKind, TableCellBorder, TableCellPresentation, TableOfContents,
+    ImageAlignment, ImageBlock, Inline, InlineMark, ListBlock, ListItem, NoteKind, PageField,
+    PageRegion, PageRegionBlock, PageSetup, Paragraph, ParagraphAlignment, ParagraphFormat,
+    Section, Style, StyleKind, TableCellBorder, TableCellPresentation, TableOfContents,
 };
 
+// DOCX can import nine levels. Native ODT and the editor support eight.
+const MAX_EXPORTED_LIST_LEVEL: u8 = 9;
 const POINTS_PER_MM: f32 = 72.0 / 25.4;
 const PDF_FONT_SIZE: f32 = 11.0;
 const PDF_REGION_FONT_SIZE: f32 = 9.0;
@@ -1090,22 +1092,19 @@ fn pdf_block_linked_text(
             push_table_of_contents_pdf_linked_text(table_of_contents, &mut output);
         }
         Block::List(list) => {
-            let ordered = document
-                .lists
-                .get(&list.definition_id)
-                .map(|definition| definition.ordered)
-                .unwrap_or(false);
-            for (index, item) in list.items.iter().enumerate() {
-                for _ in 0..item.level {
-                    output.push_plain("  ");
+            for (item, depth, marker) in list_item_markers(list, document) {
+                // The PDF wrapper retains nonbreaking spaces and measures their glyph advances.
+                let indent = "\u{a0}\u{a0}".repeat(depth);
+                output.push_plain(&indent);
+                output.push_plain(&marker);
+                if item.blocks.is_empty() {
+                    output.push_plain("\n");
                 }
-                if ordered {
-                    output.push_plain(&(index + 1).to_string());
-                    output.push_plain(". ");
-                } else {
-                    output.push_plain("- ");
-                }
-                for block in &item.blocks {
+                for (index, block) in item.blocks.iter().enumerate() {
+                    if index > 0 {
+                        output.push_plain(&indent);
+                        output.push_plain(&"\u{a0}".repeat(marker.len()));
+                    }
                     output.append(&pdf_block_linked_text(block, document, state));
                     output.push_plain("\n");
                 }
@@ -1201,9 +1200,7 @@ fn push_inline_pdf_text(
         Some(field @ (PageField::PageNumber | PageField::PageCount)) => {
             output.push_page_field(field, target);
         }
-        Some(PageField::Date) => {
-            output.push_run(&document.meta.modified_date().to_string(), target)
-        }
+        Some(field) => output.push_run(&field.display_text(document.meta.modified_date()), target),
         None => output.push_run(&inline.text, target),
     }
 }
@@ -1322,6 +1319,46 @@ fn push_page_region_block_text(block: &PageRegionBlock, document: &Document, out
     }
 }
 
+fn list_is_ordered(list: &ListBlock, document: &Document) -> bool {
+    document
+        .lists
+        .get(&list.definition_id)
+        .is_some_and(|definition| definition.ordered)
+}
+
+fn list_items_with_depth(items: &[ListItem]) -> impl Iterator<Item = (&ListItem, usize)> {
+    let mut ancestors = Vec::new();
+    items.iter().map(move |item| {
+        let level = item.level.clamp(1, MAX_EXPORTED_LIST_LEVEL);
+        while ancestors.last().is_some_and(|&ancestor| ancestor > level) {
+            ancestors.pop();
+        }
+        // Attach gaps to the closest real ancestor and keep all orphan items visible.
+        if ancestors.last() != Some(&level) {
+            ancestors.push(level);
+        }
+        (item, ancestors.len() - 1)
+    })
+}
+
+fn list_item_markers<'a>(
+    list: &'a ListBlock,
+    document: &Document,
+) -> impl Iterator<Item = (&'a ListItem, usize, String)> {
+    let ordered = list_is_ordered(list, document);
+    let mut counts = [0; MAX_EXPORTED_LIST_LEVEL as usize];
+    list_items_with_depth(&list.items).map(move |(item, depth)| {
+        let marker = if ordered {
+            counts[depth] += 1;
+            counts[depth + 1..].fill(0);
+            format!("{}. ", counts[depth])
+        } else {
+            "- ".to_string()
+        };
+        (item, depth, marker)
+    })
+}
+
 fn push_block_text(block: &Block, document: &Document, output: &mut String) {
     match block {
         Block::Paragraph(paragraph) => push_paragraph_text(paragraph, document, output),
@@ -1330,8 +1367,18 @@ fn push_block_text(block: &Block, document: &Document, output: &mut String) {
             push_table_of_contents_text(table_of_contents, output)
         }
         Block::List(list) => {
-            for item in &list.items {
-                for block in &item.blocks {
+            for (item, depth, marker) in list_item_markers(list, document) {
+                let indent = "  ".repeat(depth);
+                output.push_str(&indent);
+                output.push_str(&marker);
+                if item.blocks.is_empty() {
+                    output.push('\n');
+                }
+                for (index, block) in item.blocks.iter().enumerate() {
+                    if index > 0 {
+                        output.push_str(&indent);
+                        output.push_str(&" ".repeat(marker.len()));
+                    }
                     push_block_text(block, document, output);
                     output.push('\n');
                 }
@@ -1774,31 +1821,7 @@ fn push_block_html(
         Block::TableOfContents(table_of_contents) => {
             push_table_of_contents_html(table_of_contents, output);
         }
-        Block::List(list) => {
-            let tag = if document
-                .lists
-                .get(&list.definition_id)
-                .map(|definition| definition.ordered)
-                .unwrap_or(false)
-            {
-                "ol"
-            } else {
-                "ul"
-            };
-            output.push('<');
-            output.push_str(tag);
-            output.push('>');
-            for item in &list.items {
-                output.push_str("<li>");
-                for block in &item.blocks {
-                    push_block_html(block, document, output, embedded_image_count);
-                }
-                output.push_str("</li>");
-            }
-            output.push_str("</");
-            output.push_str(tag);
-            output.push('>');
-        }
+        Block::List(list) => push_list_html(list, document, output, embedded_image_count),
         Block::Table(table) => {
             output.push_str("<table");
             output.push_str(&table_column_widths_html_attr(table));
@@ -1855,6 +1878,47 @@ fn push_block_html(
         }
         Block::PageBreak => output.push_str("<hr data-page-break=\"true\">"),
     }
+}
+
+fn push_list_html(
+    list: &ListBlock,
+    document: &Document,
+    output: &mut String,
+    embedded_image_count: &mut usize,
+) {
+    let (open, close) = if list_is_ordered(list, document) {
+        ("<ol>", "</ol>")
+    } else {
+        ("<ul>", "</ul>")
+    };
+    output.push_str(open);
+    let mut previous_depth = None;
+    for (item, depth) in list_items_with_depth(&list.items) {
+        if let Some(previous) = previous_depth {
+            if depth > previous {
+                output.push_str(open);
+            } else {
+                for _ in depth..previous {
+                    output.push_str("</li>");
+                    output.push_str(close);
+                }
+                output.push_str("</li>");
+            }
+        }
+        output.push_str("<li>");
+        for block in &item.blocks {
+            push_block_html(block, document, output, embedded_image_count);
+        }
+        previous_depth = Some(depth);
+    }
+    if let Some(depth) = previous_depth {
+        for _ in 0..depth {
+            output.push_str("</li>");
+            output.push_str(close);
+        }
+        output.push_str("</li>");
+    }
+    output.push_str(close);
 }
 
 fn push_table_of_contents_html(table_of_contents: &TableOfContents, output: &mut String) {
@@ -2318,9 +2382,7 @@ fn inline_export_text(inline: &Inline, document: &Document) -> String {
         return reference.label.clone();
     }
     match inline.field {
-        Some(PageField::PageNumber) => "1".to_string(),
-        Some(PageField::PageCount) => "1".to_string(),
-        Some(PageField::Date) => document.meta.modified_date().to_string(),
+        Some(field) => field.display_text(document.meta.modified_date()),
         None => inline.text.clone(),
     }
 }
@@ -2395,6 +2457,10 @@ fn page_field_name(field: PageField) -> &'static str {
         PageField::PageNumber => "page-number",
         PageField::PageCount => "page-count",
         PageField::Date => "date",
+        PageField::DateMdyShort => "date-mdy-short",
+        PageField::DateMdy => "date-mdy",
+        PageField::DateDmy => "date-dmy",
+        PageField::DateIso => "date-iso",
     }
 }
 
@@ -3657,7 +3723,7 @@ fn resolve_pdf_linked_line(
             let digits = match field {
                 PageField::PageNumber => &page_number,
                 PageField::PageCount => &total_pages,
-                PageField::Date => unreachable!("date fields are resolved during projection"),
+                _ => unreachable!("date fields are resolved during projection"),
             };
             text.push_str(digits);
             offset += digits.len();
@@ -3908,9 +3974,9 @@ fn safe_css_font_family(value: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
     use word_core::{
-        ImageAlignment, ImageBlock, ImagePresentation, InlineNoteReference, ListBlock,
-        ListDefinition, ListItem, Note, NoteKind, PageRegionParagraph, Table, TableCell,
-        TableOfContents, TableOfContentsEntry, TableRow,
+        ImageAlignment, ImageBlock, ImagePresentation, InlineNoteReference, ListDefinition, Note,
+        NoteKind, PageRegionParagraph, Table, TableCell, TableOfContents, TableOfContentsEntry,
+        TableRow,
     };
 
     #[test]
@@ -3992,6 +4058,65 @@ mod tests {
         assert!(pdf
             .windows("Header 1/1".len())
             .any(|window| window == b"Header 1/1"));
+    }
+
+    #[test]
+    fn exports_render_date_formats_from_the_utc_modified_date() {
+        let mut document = Document::new_untitled();
+        document.meta.modified_at = "2005-06-02T23:15:00-03:00".parse().unwrap();
+        let formats = [
+            (PageField::DateMdyShort, "date-mdy-short", "6/3/05"),
+            (PageField::DateMdy, "date-mdy", "06/03/2005"),
+            (PageField::DateDmy, "date-dmy", "03/06/2005"),
+            (PageField::DateIso, "date-iso", "2005-06-03"),
+            (PageField::Date, "date", "2005-06-03"),
+        ];
+        let fields = |label| {
+            let mut inlines = vec![Inline::text(format!("{label} "))];
+            for (index, (field, _, _)) in formats.iter().enumerate() {
+                if index > 0 {
+                    inlines.push(Inline::text(" | "));
+                }
+                inlines.push(Inline::field(*field));
+            }
+            inlines
+        };
+        let section = &mut document.sections[0];
+        section.page_regions.header.blocks =
+            vec![PageRegionBlock::Paragraph(PageRegionParagraph {
+                inlines: fields("Header"),
+            })];
+        section.page_regions.footer.blocks =
+            vec![PageRegionBlock::Paragraph(PageRegionParagraph {
+                inlines: fields("Footer"),
+            })];
+        let Block::Paragraph(body) = &mut section.blocks[0] else {
+            panic!("expected a blank paragraph")
+        };
+        body.inlines = fields("Body");
+
+        let text = export_txt(&document).unwrap();
+        let html = export_html(&document).unwrap();
+        let print_html = export_print_html(&document).unwrap();
+        let pdf = export_pdf_with_options(&document, PdfExportOptions::default()).unwrap();
+        assert_eq!(pdf.encoding_replacement_count, 0);
+        let expected = formats.map(|(_, _, literal)| literal).join(" | ");
+        let expected_html = formats
+            .map(|(_, name, literal)| format!("<span data-page-field=\"{name}\">{literal}</span>"))
+            .join(" | ");
+        for label in ["Header", "Body", "Footer"] {
+            let expected_text = format!("{label} {expected}");
+            assert!(text.contains(&expected_text), "TXT: {label}");
+            assert!(pdf_contains(&pdf.bytes, &expected_text), "PDF: {label}");
+            assert!(
+                html.contains(&format!("{label} {expected_html}")),
+                "HTML: {label}"
+            );
+            assert!(
+                print_html.contains(&format!("{label} {expected_html}")),
+                "print HTML: {label}"
+            );
+        }
     }
 
     #[test]
@@ -4506,6 +4631,112 @@ mod tests {
         let html = export_html(&document).expect("html export should succeed");
 
         assert!(html.contains("<ol><li><p data-style=\"body\">First</p></li></ol>"));
+    }
+
+    #[test]
+    fn nested_ordered_lists_render_hierarchy_and_restart_per_parent_in_all_exports() {
+        let mut document = Document::new_untitled();
+        document.lists.insert(
+            "numbers".into(),
+            ListDefinition {
+                ordered: true,
+                marker: None,
+            },
+        );
+        document.sections[0].blocks = vec![Block::List(ListBlock {
+            definition_id: "numbers".into(),
+            items: [
+                (1, "First parent"),
+                (2, "First child"),
+                (2, "Second child"),
+                (1, "Second parent"),
+                (2, "Restarted child"),
+                (1, "Third parent"),
+            ]
+            .into_iter()
+            .map(|(level, text)| ListItem {
+                level,
+                blocks: vec![paragraph_block(text)],
+            })
+            .collect(),
+        })];
+
+        let generated_list = concat!(
+            "<ol><li><p data-style=\"body\">First parent</p><ol>",
+            "<li><p data-style=\"body\">First child</p></li>",
+            "<li><p data-style=\"body\">Second child</p></li></ol></li>",
+            "<li><p data-style=\"body\">Second parent</p><ol>",
+            "<li><p data-style=\"body\">Restarted child</p></li></ol></li>",
+            "<li><p data-style=\"body\">Third parent</p></li></ol>",
+        );
+        assert!(export_html(&document).unwrap().contains(generated_list));
+        assert!(export_print_html(&document)
+            .unwrap()
+            .contains(generated_list));
+        assert_eq!(
+            export_txt(&document).unwrap(),
+            concat!(
+                "1. First parent\n  1. First child\n  2. Second child\n",
+                "2. Second parent\n  1. Restarted child\n3. Third parent",
+            )
+        );
+
+        let pdf = export_pdf_with_options(&document, PdfExportOptions::default()).unwrap();
+        assert_eq!(pdf.encoding_replacement_count, 0);
+        assert!(pdf_contains(&pdf.bytes, "(1. First parent) Tj"));
+        assert!(pdf_contains_bytes(
+            &pdf.bytes,
+            b"(\xA0\xA01. First child) Tj"
+        ));
+        assert!(pdf_contains_bytes(
+            &pdf.bytes,
+            b"(\xA0\xA02. Second child) Tj"
+        ));
+        assert!(pdf_contains(&pdf.bytes, "(2. Second parent) Tj"));
+        assert!(pdf_contains_bytes(
+            &pdf.bytes,
+            b"(\xA0\xA01. Restarted child) Tj"
+        ));
+        assert!(pdf_contains(&pdf.bytes, "(3. Third parent) Tj"));
+    }
+
+    #[test]
+    fn irregular_list_levels_keep_all_items_without_inventing_parents() {
+        let mut document = Document::new_untitled();
+        document.sections[0].blocks = vec![Block::List(ListBlock {
+            definition_id: "unrecognized".into(),
+            items: [
+                (3, "Orphan"),
+                (0, "Legacy root"),
+                (4, "Skipped child"),
+                (4, "Same level"),
+                (u8::MAX, "Oversize level"),
+                (1, "Return to root"),
+            ]
+            .into_iter()
+            .map(|(level, text)| ListItem {
+                level,
+                blocks: vec![paragraph_block(text)],
+            })
+            .collect(),
+        })];
+        let html = export_html(&document).unwrap();
+        assert_eq!(html.matches("<ul>").count(), 3);
+        assert_eq!(html.matches("<li>").count(), 6);
+        assert_eq!(html.matches("</li>").count(), 6);
+        assert_eq!(
+            export_txt(&document).unwrap(),
+            concat!(
+                "- Orphan\n- Legacy root\n  - Skipped child\n  - Same level\n",
+                "    - Oversize level\n- Return to root",
+            )
+        );
+        let pdf = export_pdf_with_options(&document, PdfExportOptions::default()).unwrap();
+        assert_eq!(pdf.encoding_replacement_count, 0);
+        assert!(pdf_contains_bytes(
+            &pdf.bytes,
+            b"(\xA0\xA0\xA0\xA0- Oversize level) Tj"
+        ));
     }
 
     #[test]

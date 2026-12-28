@@ -3273,6 +3273,18 @@ select:focus-visible {
   grid-column: auto;
 }
 
+.page-region-options,
+.form-surface .page-region-date-format {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1rem;
+}
+
+.form-surface .page-region-date-format {
+  gap: 0.35rem;
+}
+
 .page-regions-grid {
   display: grid;
   gap: 0.55rem;
@@ -3536,25 +3548,99 @@ select:focus-visible {
 
 .ProseMirror ul,
 .ProseMirror ol {
-  margin: 0.25rem 0 0.9rem 1.4rem;
-  padding-left: 1.15rem;
+  margin: 0.25rem 0 0.9rem;
+  margin-inline-start: 1.4rem;
+  padding-inline-start: 1.15rem;
 }
 
 .ProseMirror li {
   margin: 0.15rem 0;
+  margin-inline-start: calc(var(--word-list-depth, 0) * min(1.5rem, 8%));
 }
 
 .ProseMirror li[data-level="2"] {
-  margin-left: 1.5rem;
+  --word-list-depth: 1;
 }
 
-.ProseMirror li[data-level="3"],
-.ProseMirror li[data-level="4"],
-.ProseMirror li[data-level="5"],
-.ProseMirror li[data-level="6"],
-.ProseMirror li[data-level="7"],
+.ProseMirror li[data-level="3"] {
+  --word-list-depth: 2;
+}
+
+.ProseMirror li[data-level="4"] {
+  --word-list-depth: 3;
+}
+
+.ProseMirror li[data-level="5"] {
+  --word-list-depth: 4;
+}
+
+.ProseMirror li[data-level="6"] {
+  --word-list-depth: 5;
+}
+
+.ProseMirror li[data-level="7"] {
+  --word-list-depth: 6;
+}
+
 .ProseMirror li[data-level="8"] {
-  margin-left: 3rem;
+  --word-list-depth: 7;
+}
+
+/* The editor stores levels on sibling items. Reset descendant numbering
+   whenever an item starts a new branch, without adding text to the editor. */
+.ProseMirror ol[data-definition-id] {
+  counter-reset: word-list-1 word-list-2 word-list-3 word-list-4 word-list-5 word-list-6 word-list-7 word-list-8;
+}
+
+.ProseMirror ol[data-definition-id] > li[data-level]::marker {
+  content: counter(var(--word-list-counter)) ". ";
+}
+
+.ProseMirror ol[data-definition-id] > li[data-level="1"] {
+  --word-list-counter: word-list-1;
+  counter-increment: word-list-1;
+  counter-reset: word-list-2 word-list-3 word-list-4 word-list-5 word-list-6 word-list-7 word-list-8;
+}
+
+.ProseMirror ol[data-definition-id] > li[data-level="2"] {
+  --word-list-counter: word-list-2;
+  counter-increment: word-list-2;
+  counter-reset: word-list-3 word-list-4 word-list-5 word-list-6 word-list-7 word-list-8;
+}
+
+.ProseMirror ol[data-definition-id] > li[data-level="3"] {
+  --word-list-counter: word-list-3;
+  counter-increment: word-list-3;
+  counter-reset: word-list-4 word-list-5 word-list-6 word-list-7 word-list-8;
+}
+
+.ProseMirror ol[data-definition-id] > li[data-level="4"] {
+  --word-list-counter: word-list-4;
+  counter-increment: word-list-4;
+  counter-reset: word-list-5 word-list-6 word-list-7 word-list-8;
+}
+
+.ProseMirror ol[data-definition-id] > li[data-level="5"] {
+  --word-list-counter: word-list-5;
+  counter-increment: word-list-5;
+  counter-reset: word-list-6 word-list-7 word-list-8;
+}
+
+.ProseMirror ol[data-definition-id] > li[data-level="6"] {
+  --word-list-counter: word-list-6;
+  counter-increment: word-list-6;
+  counter-reset: word-list-7 word-list-8;
+}
+
+.ProseMirror ol[data-definition-id] > li[data-level="7"] {
+  --word-list-counter: word-list-7;
+  counter-increment: word-list-7;
+  counter-reset: word-list-8;
+}
+
+.ProseMirror ol[data-definition-id] > li[data-level="8"] {
+  --word-list-counter: word-list-8;
+  counter-increment: word-list-8;
 }
 
 .ProseMirror .toc-block {

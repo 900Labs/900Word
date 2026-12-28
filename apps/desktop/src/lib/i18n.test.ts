@@ -17,6 +17,15 @@ describe('i18n', () => {
     expect(translate('ar', 'draftDecisionCancel')).toBe('إلغاء');
   });
 
+  it('localizes the date format selector and its default choice', () => {
+    expect(translate('en-US', 'dateFieldFormat')).toBe('Date format');
+    expect(translate('en-US', 'dateFieldDefault')).toBe('Default');
+    expect(translate('es-ES', 'dateFieldFormat')).toBe('Formato de fecha');
+    expect(translate('es-ES', 'dateFieldDefault')).toBe('Predeterminado');
+    expect(translate('ar', 'dateFieldFormat')).toBe('تنسيق التاريخ');
+    expect(translate('ar', 'dateFieldDefault')).toBe('افتراضي');
+  });
+
   it('labels user template library controls with fallback', () => {
     expect(translate('en-US', 'saveTemplate')).toBe('Save Template');
     expect(translate('es-ES', 'deleteTemplate')).toBe('Eliminar plantilla');

@@ -1,5 +1,6 @@
 import {
   noteSummariesInDocument,
+  pageFieldFallbackText,
   trackedChangesInDocument,
   type Block,
   type DocumentState,
@@ -153,18 +154,6 @@ function inlineStatsText(inline: Inline): string {
     return pageFieldFallbackText(inline.field);
   }
   return inline.text;
-}
-
-function pageFieldFallbackText(field: Inline['field']): string {
-  switch (field) {
-    case 'page_number':
-    case 'page_count':
-      return '1';
-    case 'date':
-      return '1970-01-01';
-    default:
-      return '';
-  }
 }
 
 export function countCharactersWithoutWhitespace(text: string): number {

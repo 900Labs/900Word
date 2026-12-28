@@ -4592,6 +4592,7 @@ name = "word-fixtures"
 version = "0.1.0"
 dependencies = [
  "jiff",
+ "png 0.18.1",
  "serde_json",
  "uuid",
  "word-core",

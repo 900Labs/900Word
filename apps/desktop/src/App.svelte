@@ -66,6 +66,7 @@
     documentOutlineFromEditableBlocks,
     documentProjectionWarnings,
     documentToText,
+    formattedDateFields,
     nextNoteLabelInDocument,
     noteSummariesInDocument,
     pageFieldTokens,
@@ -74,6 +75,7 @@
     pageRegionToText,
     trackedChangesInDocument,
     type Block,
+    type DatePageField,
     type DocumentStyle,
     type DocumentCommand,
     type DocumentState,
@@ -389,6 +391,7 @@
   let firstHeaderText = $state('');
   let firstFooterText = $state('');
   let differentFirstPage = $state(false);
+  let datePageField = $state<DatePageField>('date');
   let findQuery = $state('');
   let replaceText = $state('');
   let findCaseSensitive = $state(false);
@@ -6477,10 +6480,21 @@
 
         <section class="settings-group" aria-labelledby="page-regions-heading">
           <h3 id="page-regions-heading">{tr('headersFooters')}</h3>
-          <label class="check-row">
-            <input bind:checked={differentFirstPage} disabled={!editorEditable || pageRegionsReadOnly()} type="checkbox" />
-            {tr('differentFirstPage')}
-          </label>
+          <div class="page-region-options">
+            <label class="check-row">
+              <input bind:checked={differentFirstPage} disabled={!editorEditable || pageRegionsReadOnly()} type="checkbox" />
+              {tr('differentFirstPage')}
+            </label>
+            <label class="page-region-date-format">
+              {tr('dateFieldFormat')}
+              <select id="page-region-date-format" bind:value={datePageField} disabled={!editorEditable || pageRegionsReadOnly()}>
+                <option value="date">{tr('dateFieldDefault')}</option>
+                {#each formattedDateFields as { field, pattern } (field)}
+                  <option value={field} dir="ltr">{pattern}</option>
+                {/each}
+              </select>
+            </label>
+          </div>
           <div class="page-regions-grid">
             <label>
               {tr('header')}
@@ -6493,7 +6507,7 @@
             <div class="field-button-row" role="group" aria-label={tr('headerFields')}>
               <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('header', 'page_number')}>{tr('pageNumber')}</button>
               <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('header', 'page_count')}>{tr('pageCount')}</button>
-              <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('header', 'date')}>{tr('dateField')}</button>
+              <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('header', datePageField)}>{tr('dateField')}</button>
             </div>
 
             <label>
@@ -6507,7 +6521,7 @@
             <div class="field-button-row" role="group" aria-label={tr('footerFields')}>
               <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('footer', 'page_number')}>{tr('pageNumber')}</button>
               <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('footer', 'page_count')}>{tr('pageCount')}</button>
-              <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('footer', 'date')}>{tr('dateField')}</button>
+              <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('footer', datePageField)}>{tr('dateField')}</button>
             </div>
 
             {#if differentFirstPage}
@@ -6522,7 +6536,7 @@
               <div class="field-button-row" role="group" aria-label={tr('firstHeaderFields')}>
                 <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('first_header', 'page_number')}>{tr('pageNumber')}</button>
                 <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('first_header', 'page_count')}>{tr('pageCount')}</button>
-                <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('first_header', 'date')}>{tr('dateField')}</button>
+                <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('first_header', datePageField)}>{tr('dateField')}</button>
               </div>
 
               <label>
@@ -6536,7 +6550,7 @@
               <div class="field-button-row" role="group" aria-label={tr('firstFooterFields')}>
                 <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('first_footer', 'page_number')}>{tr('pageNumber')}</button>
                 <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('first_footer', 'page_count')}>{tr('pageCount')}</button>
-                <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('first_footer', 'date')}>{tr('dateField')}</button>
+                <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('first_footer', datePageField)}>{tr('dateField')}</button>
               </div>
             {/if}
           </div>

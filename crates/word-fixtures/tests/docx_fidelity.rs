@@ -1,10 +1,10 @@
 use std::io::{self, Cursor, Read, Write};
 use word_core::{
-    Block, Document, DocumentCommand, Heading, Inline, PageField, PageRegionBlock, Table,
-    TableCellPresentation,
+    jpeg_dimensions, AssetRef, Block, Document, DocumentCommand, Heading, ImageBlock, Inline,
+    PageField, PageRegionBlock, Table, TableCellPresentation,
 };
 use word_docx::{read_docx_bytes, read_docx_bytes_with_limits, write_docx_bytes, PackageLimits};
-use word_fixtures::{compatibility_sample, SAMPLE_PNG};
+use word_fixtures::{compatibility_sample, visual_sample, SAMPLE_PNG};
 use word_odf::{read_odt_bytes, write_odt_bytes};
 use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
@@ -21,7 +21,7 @@ fn word_like_save_as_preserves_structural_fidelity() {
     let source = write_docx_bytes(&compatibility_sample()).expect("generated DOCX");
     let rewritten = rewrite_like_word_save_as(&source);
     // The old table was already remeasured by Word. Import the dimensions actually present.
-    assert_roundtrip(&rewritten, &[129, 237, 634], None);
+    assert_roundtrip(&rewritten, &[129, 237, 634], PageField::Date, &[]);
 }
 
 #[test]
@@ -58,16 +58,79 @@ fn long_linked_contents_survive_word_and_native_saves() {
 #[ignore = "requires WORD_GENERATED_DOCX_COPY pointing to a fresh generated sample saved by Word"]
 fn generated_word_save_as_preserves_structural_fidelity() {
     let bytes = generated_copy("WORD_GENERATED_DOCX_COPY");
-    assert_roundtrip(&bytes, &[250, 250, 500], None);
+    assert_roundtrip(&bytes, &[250, 250, 500], PageField::Date, &[]);
 }
 
 #[test]
-#[ignore = "requires WRITER_GENERATED_DOCX_COPY and the date displayed in WRITER_CACHED_DATE"]
+#[ignore = "requires WRITER_GENERATED_DOCX_COPY pointing to a fresh generated sample saved by Writer"]
 fn generated_writer_save_as_preserves_structural_fidelity() {
     let bytes = generated_copy("WRITER_GENERATED_DOCX_COPY");
-    let date = std::env::var("WRITER_CACHED_DATE").expect("supply the date displayed by Writer");
-    assert!(!date.trim().is_empty());
-    assert_roundtrip(&bytes, &[250, 250, 500], Some(&date));
+    assert_roundtrip(
+        &bytes,
+        &[250, 250, 500],
+        PageField::DateMdyShort,
+        &["docx_even_page_regions_ignored"],
+    );
+}
+
+#[test]
+fn visual_sample_preserves_structural_fidelity() {
+    let expected = visual_sample();
+    let dimensions: Vec<_> = images(&expected)
+        .iter()
+        .map(|image| image_dimensions(&expected.assets[&image.asset_id]))
+        .collect();
+    assert_eq!(dimensions, [(960, 540), (480, 720)]);
+    let bytes = write_docx_bytes(&expected).expect("generate visual sample DOCX");
+    assert_visual_roundtrip(&expected, &bytes, false);
+}
+
+#[test]
+fn nested_lists_and_all_date_formats_survive_the_native_conversion_path() {
+    let mut source = visual_sample();
+    let section = &mut source.sections[0];
+    let Block::List(list) = &mut section.blocks[1] else {
+        panic!("visual sample requires the numbered list");
+    };
+    let first = list.items[0].clone();
+    list.items = (1..=8)
+        .chain((1..8).rev())
+        .map(|level| {
+            let mut item = first.clone();
+            item.level = level;
+            item
+        })
+        .collect();
+    // An adjacent list starts at one, even when it uses the same definition.
+    section.blocks.insert(2, section.blocks[1].clone());
+    let mut header = section.page_regions.footer.clone();
+    let PageRegionBlock::Paragraph(line) = &mut header.blocks[0];
+    line.inlines = vec![
+        Inline::field(PageField::DateDmy),
+        Inline::text(" / "),
+        Inline::field(PageField::DateMdy),
+        Inline::text(" / "),
+        Inline::field(PageField::DateIso),
+    ];
+    section.page_regions.header = header;
+    let imported = read_docx_bytes(&write_docx_bytes(&source).unwrap()).unwrap();
+    let reopened = read_odt_bytes(&write_odt_bytes(&imported).unwrap()).unwrap();
+    let exported = read_docx_bytes(&write_docx_bytes(&reopened).unwrap()).unwrap();
+    for stage in [&imported, &reopened, &exported] {
+        assert!(stage.warnings.is_empty(), "{:?}", stage.warnings);
+        assert_eq!(lists(stage), lists(&source));
+        assert_eq!(
+            stage.sections[0].page_regions,
+            source.sections[0].page_regions
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires VISUAL_GENERATED_DOCX_COPY pointing to the generated visual sample saved by an office suite"]
+fn generated_visual_save_as_preserves_structural_fidelity() {
+    let bytes = generated_copy("VISUAL_GENERATED_DOCX_COPY");
+    assert_visual_roundtrip(&visual_sample(), &bytes, true);
 }
 
 fn generated_copy(variable: &str) -> Vec<u8> {
@@ -93,37 +156,26 @@ fn generated_copy(variable: &str) -> Vec<u8> {
     bytes
 }
 
-fn assert_roundtrip(bytes: &[u8], expected_widths: &[u16], cached_date: Option<&str>) {
+fn assert_roundtrip(
+    bytes: &[u8],
+    expected_widths: &[u16],
+    date: PageField,
+    expected_import_warnings: &[&str],
+) {
     let original = compatibility_sample();
     let imported =
         read_docx_bytes_with_limits(bytes, PackageLimits::default()).expect("import DOCX");
-    assert_fidelity(
-        "DOCX import",
-        &original,
-        &imported,
-        expected_widths,
-        cached_date,
-    );
+    assert_fidelity("DOCX import", &original, &imported, expected_widths, date);
     let mut codes: Vec<_> = imported.warnings.iter().map(|w| w.code.as_str()).collect();
     codes.sort_unstable();
-    if cached_date.is_some() {
-        assert_eq!(
-            codes,
-            ["docx_even_page_regions_ignored", "docx_field_degraded"]
-        );
-    } else {
-        assert!(codes.is_empty(), "unexpected DOCX diagnostics: {codes:?}");
-    }
+    assert_eq!(
+        codes, expected_import_warnings,
+        "unexpected DOCX diagnostics"
+    );
 
     let odt = write_odt_bytes(&imported).expect("write ODT");
     let reopened = read_odt_bytes(&odt).expect("reopen ODT");
-    assert_fidelity(
-        "ODT reopen",
-        &original,
-        &reopened,
-        expected_widths,
-        cached_date,
-    );
+    assert_fidelity("ODT reopen", &original, &reopened, expected_widths, date);
     assert!(
         reopened.warnings.is_empty(),
         "ODT diagnostics: {:?}",
@@ -151,7 +203,7 @@ fn assert_roundtrip(bytes: &[u8], expected_widths: &[u16], cached_date: Option<&
         &original,
         &reimported,
         expected_widths,
-        cached_date,
+        date,
     );
     assert!(
         reimported.warnings.is_empty(),
@@ -165,10 +217,15 @@ fn assert_fidelity(
     expected: &Document,
     actual: &Document,
     expected_widths: &[u16],
-    cached_date: Option<&str>,
+    date: PageField,
 ) {
     let expected_section = &expected.sections[0];
     let actual_section = &actual.sections[0];
+    assert_eq!(
+        lists(actual),
+        lists(expected),
+        "{stage}: list style, nesting and item text"
+    );
     assert_eq!(actual.comments.len(), 1, "{stage}: comment count");
     let comment = actual.comments.values().next().unwrap();
     assert_eq!(
@@ -278,21 +335,180 @@ fn assert_fidelity(
             )
         })
         .collect();
-    let mut expected = vec![
+    let expected = [
         (None, "Page "),
         (Some(PageField::PageNumber), ""),
         (None, " of "),
         (Some(PageField::PageCount), ""),
+        (None, " - "),
+        (Some(date), ""),
     ];
-    let suffix;
-    if let Some(date) = cached_date {
-        suffix = format!(" - {date}");
-        expected.push((None, &suffix));
-    } else {
-        expected.push((None, " - "));
-        expected.push((Some(PageField::Date), ""));
-    }
     assert_eq!(parts, expected, "{stage}: footer fields and text");
+}
+
+fn assert_visual_roundtrip(expected: &Document, bytes: &[u8], external: bool) {
+    let imported = read_docx_bytes(bytes).expect("import visual sample DOCX");
+    assert!(
+        imported
+            .warnings
+            .iter()
+            .all(|warning| { external && warning.code == "docx_even_page_regions_ignored" }),
+        "visual DOCX import diagnostics: {:?}",
+        imported.warnings
+    );
+    assert_visual_fidelity("DOCX import", expected, &imported, external);
+
+    let odt = write_odt_bytes(&imported).expect("write visual sample ODT");
+    let reopened = read_odt_bytes(&odt).expect("reopen visual sample ODT");
+    assert!(
+        reopened.warnings.is_empty(),
+        "visual ODT diagnostics: {:?}",
+        reopened.warnings
+    );
+    assert_visual_fidelity("ODT reopen", &imported, &reopened, false);
+
+    let docx = write_docx_bytes(&reopened).expect("re-export visual sample DOCX");
+    let reimported = read_docx_bytes(&docx).expect("reimport visual sample DOCX");
+    assert!(
+        reimported.warnings.is_empty(),
+        "visual DOCX reimport diagnostics: {:?}",
+        reimported.warnings
+    );
+    assert_visual_fidelity("DOCX reimport", &imported, &reimported, false);
+}
+
+fn assert_visual_fidelity(
+    stage: &str,
+    expected: &Document,
+    actual: &Document,
+    allow_reencoding: bool,
+) {
+    let Some(Block::Heading(heading)) = actual.sections[0].blocks.first() else {
+        panic!("{stage}: missing visual sample heading");
+    };
+    assert_eq!(heading.level, 1, "{stage}: visual sample heading level");
+    assert_eq!(
+        inline_text(&heading.inlines),
+        "Harbor and Highlands Field Report",
+        "{stage}: visual sample heading"
+    );
+    assert_eq!(
+        lists(actual),
+        lists(expected),
+        "{stage}: list style, nesting and item text"
+    );
+
+    let pictures = images(actual);
+    let original_pictures = images(expected);
+    assert_eq!(
+        pictures.len(),
+        original_pictures.len(),
+        "{stage}: figure count"
+    );
+    for (picture, original) in pictures.into_iter().zip(original_pictures) {
+        let label = original
+            .alt_text
+            .as_deref()
+            .expect("generated figure alternative text");
+        let asset = &actual.assets[&picture.asset_id];
+        let original_asset = &expected.assets[&original.asset_id];
+        assert_eq!(
+            picture.presentation, original.presentation,
+            "{stage}: figure presentation for {label}"
+        );
+        assert_eq!(
+            picture.alt_text, original.alt_text,
+            "{stage}: figure order and alternative text"
+        );
+        assert_eq!(
+            image_dimensions(asset),
+            image_dimensions(original_asset),
+            "{stage}: intrinsic dimensions for {label}"
+        );
+        if asset.bytes != original_asset.bytes {
+            assert!(
+                allow_reencoding,
+                "{stage}: altered image payload for {label}"
+            );
+            eprintln!(
+                "{stage}: office suite re-encoded {label} ({} bytes {} → {} bytes {})",
+                original_asset.byte_len,
+                original_asset.media_type,
+                asset.byte_len,
+                asset.media_type
+            );
+        }
+    }
+
+    let [PageRegionBlock::Paragraph(footer)] =
+        actual.sections[0].page_regions.footer.blocks.as_slice()
+    else {
+        panic!("{stage}: missing visual sample footer");
+    };
+    let [label, date] = footer.inlines.as_slice() else {
+        panic!("{stage}: expected a label and live report date");
+    };
+    assert_eq!(
+        (label.text.as_str(), label.field, date.field),
+        ("Report date ", None, Some(PageField::DateMdyShort)),
+        "{stage}: report date format and field"
+    );
+}
+
+fn images(document: &Document) -> Vec<&ImageBlock> {
+    document.sections[0]
+        .blocks
+        .iter()
+        .filter_map(|block| match block {
+            Block::Image(image) => Some(image),
+            _ => None,
+        })
+        .collect()
+}
+
+fn image_dimensions(asset: &AssetRef) -> (u32, u32) {
+    match asset.media_type.as_str() {
+        "image/png" => {
+            let header = png::Decoder::new(Cursor::new(&asset.bytes))
+                .read_info()
+                .expect("read image header");
+            (header.info().width, header.info().height)
+        }
+        "image/jpeg" => jpeg_dimensions(&asset.bytes).expect("read JPEG dimensions"),
+        media_type => panic!("unexpected visual sample image media type {media_type}"),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ListContents {
+    ordered: bool,
+    items: Vec<(u8, String)>,
+}
+
+fn lists(document: &Document) -> Vec<ListContents> {
+    document.sections[0]
+        .blocks
+        .iter()
+        .filter_map(|block| {
+            let Block::List(list) = block else {
+                return None;
+            };
+            let items = list
+                .items
+                .iter()
+                .map(|item| {
+                    let [Block::Paragraph(paragraph)] = item.blocks.as_slice() else {
+                        panic!("expected one paragraph in a compatibility sample list item");
+                    };
+                    (item.level, inline_text(&paragraph.inlines))
+                })
+                .collect();
+            Some(ListContents {
+                ordered: document.lists[&list.definition_id].ordered,
+                items,
+            })
+        })
+        .collect()
 }
 
 fn sample_table(document: &Document) -> &Table {

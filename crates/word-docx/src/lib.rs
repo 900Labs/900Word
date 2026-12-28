@@ -1,4 +1,4 @@
-use jiff::Timestamp;
+use jiff::{civil::Date, Timestamp};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
 use std::collections::{BTreeMap, BTreeSet};
@@ -53,12 +53,17 @@ const MAX_DOCX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DOCX_IMAGE_DIMENSION: u32 = 16384;
 const MAX_DOCX_IMAGE_PIXELS: u64 = 64_000_000;
 const DOCX_IMAGE_BASE_EXTENT_EMU: u64 = 914_400;
+const DOCX_IMAGE_EMU_PER_TWIP: u64 = 635;
 const MIN_DOCX_IMAGE_SCALE_PERCENT: u16 = 25;
 const MAX_DOCX_IMAGE_SCALE_PERCENT: u16 = 200;
 const MAX_DOCX_COMMENT_PARTS: usize = 4;
 const MAX_DOCX_COMMENTS: usize = 128;
 const MAX_DOCX_REVISIONS: usize = 512;
 const PRECISE_DOCX_TABLE_WIDTH_DXA: u32 = 2_000;
+const MAX_DOCX_LIST_LEVEL: u8 = 9;
+const DOCX_LIST_INDENT_STEP_DXA: u32 = 360;
+const DOCX_BULLET_ABSTRACT_NUM_ID: u8 = 1;
+const DOCX_DECIMAL_ABSTRACT_NUM_ID: u8 = 2;
 const DOCX_LINE_SPACING_BASE: u32 = 240;
 const MAX_DOCX_PARAGRAPH_SPACING_MM: u16 = 100;
 const MAX_DOCX_PARAGRAPH_INDENT_MM: u16 = 100;
@@ -143,10 +148,24 @@ impl WarningSink {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ListMarker {
     ordered: bool,
     level: u8,
+    num_id: String,
+    instance: Option<NumberingInstance>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NumberingInstance {
+    Base(u32),
+    RestartAtOne(u32),
+}
+
+#[derive(Clone, Copy)]
+struct ExportListMarker {
+    level: u8,
+    num_id: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -188,6 +207,7 @@ struct DocxImageRelationship {
 #[derive(Debug, Clone)]
 struct ImportedDocxImage {
     asset_id: String,
+    dimensions: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -287,6 +307,7 @@ struct DocxImageExport {
     target: String,
     media_type: &'static str,
     bytes: Vec<u8>,
+    dimensions: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -436,9 +457,21 @@ struct DocxPageRegionPart {
 struct NumberingMap {
     abstract_ordered: BTreeMap<String, bool>,
     num_to_abstract: BTreeMap<String, String>,
+    // Only the simple root start override emitted by Writer can continue
+    // into the matching base instance. All other overrides stay separate.
+    overrides: BTreeMap<String, bool>,
 }
 
 impl NumberingMap {
+    fn instance(&self, id: &str) -> Option<NumberingInstance> {
+        let template = self.num_to_abstract.get(id)?.parse().ok()?;
+        match self.overrides.get(id) {
+            None => Some(NumberingInstance::Base(template)),
+            Some(true) => Some(NumberingInstance::RestartAtOne(template)),
+            Some(false) => None,
+        }
+    }
+
     fn ordered_for_num_id(&self, num_id: &str) -> Option<bool> {
         self.num_to_abstract
             .get(num_id)
@@ -823,8 +856,10 @@ struct DocxRenderContext<'a> {
     comments: &'a DocxCommentExports,
     notes: &'a DocxNoteExports,
     revisions: &'a DocxRevisionExports,
+    modified_date: Date,
     next_drawing_id: u32,
     table_body_width_dxa: u32,
+    numbering_instances: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -1027,10 +1062,12 @@ pub fn write_docx_bytes(document: &Document) -> Result<Vec<u8>, DocxError> {
         comments: &comment_exports,
         notes: &note_exports,
         revisions: &revision_exports,
+        modified_date: document.meta.modified_date(),
         next_drawing_id: 1,
         table_body_width_dxa: docx_table_body_width_dxa(
             document.sections.first().map(|section| &section.page),
         ),
+        numbering_instances: Vec::new(),
     };
     writer.write_all(
         render_document_xml(document, &mut render_context, &page_region_exports).as_bytes(),
@@ -1052,11 +1089,13 @@ pub fn write_docx_bytes(document: &Document) -> Result<Vec<u8>, DocxError> {
     writer.write_all(render_styles_xml().as_bytes())?;
 
     writer.start_file(NUMBERING_XML, compressed)?;
-    writer.write_all(render_numbering_xml().as_bytes())?;
+    writer.write_all(render_numbering_xml(&render_context.numbering_instances).as_bytes())?;
 
     for part in &page_region_exports.parts {
         writer.start_file(part.path, compressed)?;
-        writer.write_all(render_page_region_part_xml(part).as_bytes())?;
+        writer.write_all(
+            render_page_region_part_xml(part, render_context.modified_date).as_bytes(),
+        )?;
     }
     for part in &image_exports.parts {
         writer.start_file(&part.path, compressed)?;
@@ -1983,7 +2022,7 @@ fn read_docx_image_parts<R: Read + std::io::Seek>(
                     }
                     Err(err) => return Err(err),
                 };
-                let Some(media_type) = validate_image_media_type(&bytes) else {
+                let Some((media_type, dimensions)) = validate_docx_image_payload(&bytes) else {
                     warnings.warn(
                         "docx_image_part_ignored",
                         "Unsupported DOCX image payloads were ignored during import",
@@ -2009,9 +2048,13 @@ fn read_docx_image_parts<R: Read + std::io::Seek>(
                         original_name: None,
                     },
                 );
-                imported
-                    .by_relationship_id
-                    .insert(relationship_id.clone(), ImportedDocxImage { asset_id });
+                imported.by_relationship_id.insert(
+                    relationship_id.clone(),
+                    ImportedDocxImage {
+                        asset_id,
+                        dimensions,
+                    },
+                );
             }
             Err(zip::result::ZipError::FileNotFound) => {
                 warnings.warn(
@@ -2025,12 +2068,46 @@ fn read_docx_image_parts<R: Read + std::io::Seek>(
     Ok(imported)
 }
 
+fn parse_root_restart(
+    reader: &mut Reader<&[u8]>,
+    start: &BytesStart<'_>,
+) -> Result<bool, DocxError> {
+    let mut root_restart = attr_value(start, b"ilvl", NUMBERING_XML)?.as_deref() == Some("0");
+    let mut seen_start = false;
+    loop {
+        match reader
+            .read_event()
+            .map_err(|e| xml_error(NUMBERING_XML, e))?
+        {
+            Event::Empty(child)
+                if child.local_name().as_ref() == b"startOverride" && !seen_start =>
+            {
+                seen_start = true;
+                root_restart &= attr_value(&child, b"val", NUMBERING_XML)?.as_deref() == Some("1");
+            }
+            Event::Text(text) if text.trim_ascii().is_empty() => {}
+            Event::Start(child) => {
+                root_restart = false;
+                skip_element(reader, child.local_name().as_ref(), NUMBERING_XML)?;
+            }
+            Event::End(end) if end.local_name().as_ref() == b"lvlOverride" => break,
+            Event::Eof => {
+                root_restart = false;
+                break;
+            }
+            _ => root_restart = false,
+        }
+    }
+    Ok(root_restart && seen_start)
+}
+
 fn parse_numbering_xml(xml: &str, warnings: &mut WarningSink) -> Result<NumberingMap, DocxError> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut numbering = NumberingMap::default();
     let mut current_abstract: Option<String> = None;
     let mut current_num: Option<String> = None;
+    let mut has_numbering_instances = false;
 
     loop {
         match reader
@@ -2044,10 +2121,29 @@ fn parse_numbering_xml(xml: &str, warnings: &mut WarningSink) -> Result<Numberin
                 current_abstract = None;
             }
             Event::Start(start) if local_name(start.name().as_ref()) == b"num" => {
+                has_numbering_instances = true;
                 current_num = attr_value(&start, b"numId", NUMBERING_XML)?;
+            }
+            Event::Empty(start) if local_name(start.name().as_ref()) == b"num" => {
+                has_numbering_instances = true;
             }
             Event::End(end) if local_name(end.name().as_ref()) == b"num" => {
                 current_num = None;
+            }
+            Event::Start(start) if local_name(start.name().as_ref()) == b"lvlOverride" => {
+                let restart = parse_root_restart(&mut reader, &start)?;
+                if let Some(id) = &current_num {
+                    numbering
+                        .overrides
+                        .entry(id.clone())
+                        .and_modify(|valid| *valid = false)
+                        .or_insert(restart);
+                }
+            }
+            Event::Empty(start) if start.local_name().as_ref() == b"lvlOverride" => {
+                if let Some(id) = &current_num {
+                    numbering.overrides.insert(id.clone(), false);
+                }
             }
             Event::Empty(start) | Event::Start(start)
                 if local_name(start.name().as_ref()) == b"numFmt" =>
@@ -2076,7 +2172,7 @@ fn parse_numbering_xml(xml: &str, warnings: &mut WarningSink) -> Result<Numberin
         }
     }
 
-    if numbering.num_to_abstract.is_empty() && !xml.trim().is_empty() {
+    if has_numbering_instances && numbering.num_to_abstract.is_empty() {
         warnings.warn(
             "docx_numbering_part_degraded",
             "Unsupported DOCX numbering details were imported with generic list markers",
@@ -3094,7 +3190,7 @@ fn parse_page_region_paragraph(
     reader: &mut Reader<&[u8]>,
     warnings: &mut WarningSink,
 ) -> Result<PageRegionParagraph, DocxError> {
-    let parsed = parse_page_region_inlines(reader, b"p", warnings)?;
+    let parsed = parse_page_region_inlines(reader, b"p", PAGE_REGION_XML, warnings)?;
     Ok(PageRegionParagraph {
         inlines: parsed.inlines,
     })
@@ -3103,6 +3199,7 @@ fn parse_page_region_paragraph(
 fn parse_page_region_inlines(
     reader: &mut Reader<&[u8]>,
     end_name: &[u8],
+    part_name: &str,
     warnings: &mut WarningSink,
 ) -> Result<PageRegionInlines, DocxError> {
     let mut parsed = PageRegionInlines::default();
@@ -3110,18 +3207,12 @@ fn parse_page_region_inlines(
     let mut nested_simple_fields = 0;
     let mut wrappers = Vec::new();
     loop {
-        match read_unwrapped_event(reader, &mut wrappers, PAGE_REGION_XML)? {
+        match read_unwrapped_event(reader, &mut wrappers, part_name)? {
             Event::Start(start) if in_paragraph && local_name(start.name().as_ref()) == b"pPr" => {
-                skip_element(reader, b"pPr", PAGE_REGION_XML)?;
+                skip_element(reader, b"pPr", part_name)?;
             }
             Event::Start(start) if local_name(start.name().as_ref()) == b"r" => {
-                parse_run(
-                    reader,
-                    None,
-                    warnings,
-                    PAGE_REGION_XML,
-                    Some((&mut parsed, in_paragraph)),
-                )?;
+                parse_field_run(reader, &mut parsed, warnings, part_name, in_paragraph)?;
             }
             Event::Start(start) if local_name(start.name().as_ref()) == b"fldSimple" => {
                 if !in_paragraph {
@@ -3130,32 +3221,19 @@ fn parse_page_region_inlines(
                     continue;
                 }
 
-                let unlocked = !page_region_field_locked(&start)?;
-                let field = page_region_field_from_instruction(
-                    attr_value(&start, b"instr", PAGE_REGION_XML)?.as_deref(),
-                )
-                .filter(|_| parsed.complex.is_none() && unlocked);
+                let field = page_field_from_simple_element(&start, part_name)?
+                    .filter(|_| parsed.complex.is_none());
+                if parsed.complex.is_some() {
+                    parsed.mark_degraded();
+                }
                 // This call is only made from a paragraph. Nested simple fields
                 // are flattened by the counter above while preserving their runs.
-                let result = parse_page_region_inlines(reader, b"fldSimple", warnings)?;
-                if let Some(inline) = field
-                    .filter(|_| !result.degraded)
-                    .and_then(|kind| formatted_page_field(kind, &result.inlines))
-                {
-                    parsed.inlines.push(inline);
-                } else {
-                    parsed.degrade_field(warnings);
-                    parsed.append_visible(result.inlines);
-                }
+                let inlines = parse_simple_field(reader, field, warnings, part_name)?;
+                parsed.append_visible(inlines);
             }
             Event::Empty(start) if local_name(start.name().as_ref()) == b"fldSimple" => {
-                let field = page_region_field_from_instruction(
-                    attr_value(&start, b"instr", PAGE_REGION_XML)?.as_deref(),
-                );
-                let unlocked = !page_region_field_locked(&start)?;
-                if let Some(field) =
-                    field.filter(|_| in_paragraph && parsed.complex.is_none() && unlocked)
-                {
+                let field = page_field_from_simple_element(&start, part_name)?;
+                if let Some(field) = field.filter(|_| in_paragraph && parsed.complex.is_none()) {
                     parsed.inlines.push(Inline::field(field));
                 } else {
                     parsed.degrade_field(warnings);
@@ -3170,13 +3248,18 @@ fn parse_page_region_inlines(
             Event::Start(start) => {
                 parsed.degrade_content(warnings);
                 let end = local_name(start.name().as_ref()).to_vec();
-                skip_element(reader, &end, PAGE_REGION_XML)?;
+                skip_element(reader, &end, part_name)?;
             }
             Event::Empty(start)
                 if local_name(start.name().as_ref()) == b"r"
                     || (in_paragraph && local_name(start.name().as_ref()) == b"pPr") => {}
             Event::Empty(_) => parsed.degrade_content(warnings),
-            Event::Eof => break,
+            Event::Eof => {
+                if !in_paragraph {
+                    parsed.degrade_field(warnings);
+                }
+                break;
+            }
             _ => {}
         }
     }
@@ -3239,7 +3322,7 @@ impl PageRegionInlines {
         warnings: &mut WarningSink,
     ) -> Result<(), DocxError> {
         let kind = attr_value(marker, b"fldCharType", PAGE_REGION_XML)?;
-        let supported = supported && !page_region_field_locked(marker)?;
+        let supported = supported && !page_field_locked(marker, PAGE_REGION_XML)?;
         if kind.as_deref() == Some("begin") {
             if let Some(field) = self.complex.as_mut() {
                 field.depth += 1;
@@ -3268,12 +3351,11 @@ impl PageRegionInlines {
                 if field.depth == 0 {
                     let field = self.complex.take().expect("complex field is active");
                     // A field with no result may omit the separator.
-                    if let Some(inline) =
-                        page_region_field_from_instruction(Some(&field.instruction))
-                            .filter(|_| {
-                                field.can_promote && (field.separated || field.visible.is_empty())
-                            })
-                            .and_then(|kind| formatted_page_field(kind, &field.visible))
+                    if let Some(inline) = page_field_from_complex_instruction(&field.instruction)
+                        .filter(|_| {
+                            field.can_promote && (field.separated || field.visible.is_empty())
+                        })
+                        .and_then(|kind| formatted_page_field(kind, &field.visible))
                     {
                         self.inlines.push(inline);
                     } else {
@@ -3337,15 +3419,11 @@ fn parse_page_region_run_event(
     }
 
     if !text.is_empty() {
-        parsed.append_visible(vec![inline_from_run(
-            std::mem::take(text),
-            properties,
-            None,
-        )]);
+        parsed.append_visible(vec![inline_from_run(std::mem::take(text), properties)]);
     }
 
-    // Keep raw XML text so removing nested elements or references cannot turn an
-    // unsupported instruction into a supported literal code.
+    // Keep the XML as written. Complex field instructions decode only references
+    // for the quotation marks that delimit the allowlisted date patterns.
     let contents = if empty {
         None
     } else {
@@ -3373,32 +3451,93 @@ fn parse_page_region_run_event(
     Ok(true)
 }
 
-fn page_region_field_from_instruction(instruction: Option<&str>) -> Option<PageField> {
-    let mut tokens = instruction?.split_ascii_whitespace();
-    let code = tokens.next()?;
-    // MERGEFORMAT preserves formatting on updates without changing the value.
-    // Anything else (including extra switches) needs its visible cached result.
-    if let Some(switch) = tokens.next() {
-        if switch != r"\*"
-            || !tokens.next()?.eq_ignore_ascii_case("MERGEFORMAT")
-            || tokens.next().is_some()
-        {
+fn page_field_from_complex_instruction(instruction: &str) -> Option<PageField> {
+    let Some((head, references)) = instruction.split_once('&') else {
+        return page_field_from_instruction(instruction);
+    };
+    let mut decoded = head.to_owned();
+    for reference in references.split('&') {
+        let (name, rest) = reference.split_once(';')?;
+        if !matches!(name, "quot" | "#34" | "#x22") {
+            return None;
+        }
+        decoded.push('"');
+        decoded.push_str(rest);
+    }
+    page_field_from_instruction(&decoded)
+}
+
+fn page_field_from_instruction(instruction: &str) -> Option<PageField> {
+    let (code, mut remainder) = split_field_token(instruction.trim_ascii_start());
+    let mut field = if code.eq_ignore_ascii_case("PAGE") {
+        PageField::PageNumber
+    } else if code.eq_ignore_ascii_case("NUMPAGES") {
+        PageField::PageCount
+    } else if code.eq_ignore_ascii_case("DATE") {
+        PageField::Date
+    } else {
+        return None;
+    };
+    let mut merge_format = false;
+    loop {
+        remainder = remainder.trim_ascii_start();
+        if remainder.is_empty() {
+            return Some(field);
+        }
+        if let Some(after_switch) = remainder.strip_prefix(r"\@") {
+            if field != PageField::Date {
+                return None;
+            }
+            let (pattern, after_pattern) = after_switch
+                .trim_ascii_start()
+                .strip_prefix('"')?
+                .split_once('"')?;
+            // Writer escapes literal date separators when saving DOCX. Map
+            // only the observed spellings without interpreting other escapes.
+            let pattern = match pattern {
+                r"M\/d\/yy" => "M/d/yy",
+                r"MM\/dd\/yyyy" => "MM/dd/yyyy",
+                r"dd\/MM\/yyyy" => "dd/MM/yyyy",
+                r"yyyy\-MM\-dd" => "yyyy-MM-dd",
+                _ => pattern,
+            };
+            field = PageField::from_date_pattern(pattern)?;
+            remainder = after_pattern;
+        } else if let Some(after_switch) = remainder.strip_prefix(r"\*") {
+            // MERGEFORMAT does not change the field value.
+            let (argument, after_argument) = split_field_token(after_switch.trim_ascii_start());
+            if merge_format || !argument.eq_ignore_ascii_case("MERGEFORMAT") {
+                return None;
+            }
+            merge_format = true;
+            remainder = after_argument;
+        } else {
             return None;
         }
     }
-    if code.eq_ignore_ascii_case("PAGE") {
-        Some(PageField::PageNumber)
-    } else if code.eq_ignore_ascii_case("NUMPAGES") {
-        Some(PageField::PageCount)
-    } else if code.eq_ignore_ascii_case("DATE") {
-        Some(PageField::Date)
-    } else {
-        None
-    }
 }
 
-fn page_region_field_locked(start: &BytesStart<'_>) -> Result<bool, DocxError> {
-    Ok(attr_value(start, b"fldLock", PAGE_REGION_XML)?
+fn split_field_token(instruction: &str) -> (&str, &str) {
+    let end = instruction
+        .find(|character: char| character.is_ascii_whitespace() || character == '\\')
+        .unwrap_or(instruction.len());
+    instruction.split_at(end)
+}
+
+fn page_field_from_simple_element(
+    start: &BytesStart<'_>,
+    part_name: &str,
+) -> Result<Option<PageField>, DocxError> {
+    if page_field_locked(start, part_name)? {
+        return Ok(None);
+    }
+    Ok(attr_value(start, b"instr", part_name)?
+        .as_deref()
+        .and_then(page_field_from_instruction))
+}
+
+fn page_field_locked(start: &BytesStart<'_>, part_name: &str) -> Result<bool, DocxError> {
+    Ok(attr_value(start, b"fldLock", part_name)?
         .is_some_and(|value| !matches!(value.as_str(), "0" | "false" | "off")))
 }
 
@@ -3579,18 +3718,14 @@ fn parse_paragraph(
             Event::Start(start) if local_name(start.name().as_ref()) == b"fldSimple" => {
                 mark_generated_caption_rich(&mut properties);
                 mark_image_alignment_rich(&mut properties);
-                let field = page_field_from_instruction(
-                    attr_value(&start, b"instr", DOCUMENT_XML)?.as_deref(),
-                );
+                let field = page_field_from_simple_element(&start, DOCUMENT_XML)?;
                 let run = parse_simple_field(reader, field, state.warnings, DOCUMENT_XML)?;
                 append_inline_content(&mut content, run);
             }
             Event::Empty(start) if local_name(start.name().as_ref()) == b"fldSimple" => {
                 mark_generated_caption_rich(&mut properties);
                 mark_image_alignment_rich(&mut properties);
-                if let Some(field) = page_field_from_instruction(
-                    attr_value(&start, b"instr", DOCUMENT_XML)?.as_deref(),
-                ) {
+                if let Some(field) = page_field_from_simple_element(&start, DOCUMENT_XML)? {
                     content.push(ParagraphContent::Inline(Box::new(Inline::field(field))));
                 } else {
                     state.warnings.warn(
@@ -3656,7 +3791,7 @@ fn parse_paragraph_properties(
     let mut generated_layout_supported = true;
     let mut generated_spacing = false;
     let mut generated_indent = false;
-    let mut caption_centered = false;
+    let mut caption_aligned = false;
 
     loop {
         match reader
@@ -3686,10 +3821,17 @@ fn parse_paragraph_properties(
                 properties.format.alignment =
                     attr_value(&start, b"val", DOCUMENT_XML)?.and_then(docx_paragraph_alignment);
                 if properties.generated_role == Some(GeneratedParagraphRole::ImageCaption)
-                    && properties.format.alignment == Some(ParagraphAlignment::Center)
-                    && !caption_centered
+                    && matches!(
+                        properties.format.alignment,
+                        Some(
+                            ParagraphAlignment::Left
+                                | ParagraphAlignment::Center
+                                | ParagraphAlignment::Right
+                        )
+                    )
+                    && !caption_aligned
                 {
-                    caption_centered = true;
+                    caption_aligned = true;
                 } else {
                     generated_layout_supported = false;
                 }
@@ -3812,7 +3954,13 @@ fn parse_paragraph_properties(
     // A structured label has no place to retain a user's direct formatting.
     // Accept the untouched style or the complete generated layout, never a partial match.
     let layout_matches = match properties.generated_role {
-        Some(GeneratedParagraphRole::ImageCaption) => generated_spacing == caption_centered,
+        Some(GeneratedParagraphRole::ImageCaption) => {
+            generated_spacing == caption_aligned
+                || matches!(
+                    properties.format.alignment,
+                    Some(ParagraphAlignment::Left | ParagraphAlignment::Right)
+                )
+        }
         Some(GeneratedParagraphRole::TocEntry(2 | 3)) => generated_spacing == generated_indent,
         _ => true,
     };
@@ -3941,7 +4089,7 @@ fn parse_num_properties(
             {
                 properties.level = attr_value(&start, b"val", DOCUMENT_XML)?
                     .and_then(|value| value.parse::<u8>().ok())
-                    .map(|value| value.saturating_add(1).clamp(1, 9));
+                    .map(|value| value.saturating_add(1).clamp(1, MAX_DOCX_LIST_LEVEL));
             }
             Event::End(end) if local_name(end.name().as_ref()) == b"numPr" => break,
             Event::Start(start)
@@ -3984,6 +4132,8 @@ fn parse_num_properties(
     Ok(Some(ListMarker {
         ordered,
         level: properties.level.unwrap_or(1),
+        instance: numbering.instance(&num_id),
+        num_id,
     }))
 }
 
@@ -4362,51 +4512,96 @@ fn parse_drawing(
     let mut embed_id = None;
     let mut linked_id = None;
     let mut alt_text = None;
-    let mut presentation = ImagePresentation::default();
+    let mut layout_extent = None;
+    let mut transform_extent = None;
+    let mut geometry_unsupported = false;
+    let mut depth = 0_usize;
+    let mut inline_layout = false;
+    let mut transform_depth = None;
+    let mut saw_transform = false;
+    let mut saw_blip = false;
     let mut saw_inline = false;
     let mut saw_anchor = false;
     loop {
-        match reader.read_event().map_err(|err| xml_error(name, err))? {
-            Event::Empty(start) | Event::Start(start)
-                if local_name(start.name().as_ref()) == b"inline" =>
-            {
-                saw_inline = true;
-            }
-            Event::Empty(start) | Event::Start(start)
-                if local_name(start.name().as_ref()) == b"anchor" =>
-            {
-                saw_anchor = true;
-            }
-            Event::Empty(start) | Event::Start(start)
-                if matches!(local_name(start.name().as_ref()), b"docPr" | b"cNvPr") =>
-            {
-                if alt_text.is_none() {
-                    alt_text = image_alt_text(&start, name)?;
+        let event = reader.read_event().map_err(|err| xml_error(name, err))?;
+        let has_children = matches!(event, Event::Start(_));
+        match event {
+            Event::Empty(start) | Event::Start(start) => {
+                let qualified_name = start.name();
+                let element = local_name(qualified_name.as_ref());
+                match element {
+                    b"inline" => {
+                        geometry_unsupported |= saw_inline;
+                        saw_inline = true;
+                        inline_layout = depth == 0 && has_children;
+                    }
+                    b"anchor" => saw_anchor = true,
+                    b"docPr" | b"cNvPr" if alt_text.is_none() => {
+                        alt_text = image_alt_text(&start, name)?;
+                    }
+                    b"extent" => {
+                        if inline_layout && depth == 1 {
+                            geometry_unsupported |=
+                                !record_docx_image_extent(&mut layout_extent, &start, name)?;
+                        }
+                        if has_children {
+                            skip_element(reader, element, name)?;
+                            continue;
+                        }
+                    }
+                    b"xfrm" if inline_layout => {
+                        geometry_unsupported |=
+                            saw_transform || docx_image_is_transformed(&start, name)?;
+                        saw_transform = true;
+                        transform_depth = has_children.then_some(depth + 1);
+                    }
+                    b"ext" if transform_depth == Some(depth) => {
+                        geometry_unsupported |=
+                            !record_docx_image_extent(&mut transform_extent, &start, name)?;
+                        if has_children {
+                            skip_element(reader, element, name)?;
+                            continue;
+                        }
+                    }
+                    b"off" if transform_depth == Some(depth) => {
+                        geometry_unsupported |= parse_docx_u64_attr(&start, b"x", name)? != Some(0)
+                            || parse_docx_u64_attr(&start, b"y", name)? != Some(0);
+                    }
+                    b"srcRect" | b"fillRect" => {
+                        for side in [b"l", b"t", b"r", b"b"] {
+                            geometry_unsupported |= attr_value(&start, side, name)?
+                                .is_some_and(|value| value.parse::<i32>().ok() != Some(0));
+                        }
+                    }
+                    b"tile" => geometry_unsupported = true,
+                    b"blip" => {
+                        geometry_unsupported |= saw_blip;
+                        saw_blip = true;
+                        if embed_id.is_none() {
+                            embed_id = attr_value(&start, b"embed", name)?;
+                        }
+                        if linked_id.is_none() {
+                            linked_id = attr_value(&start, b"link", name)?;
+                        }
+                    }
+                    _ => {}
+                }
+                if has_children {
+                    depth += 1;
                 }
             }
-            Event::Empty(start) if local_name(start.name().as_ref()) == b"extent" => {
-                if let Some(scale_percent) = docx_image_scale_percent(&start, name)? {
-                    presentation.scale_percent = scale_percent;
+            Event::End(end) => {
+                if depth == 0 && local_name(end.name().as_ref()) == b"drawing" {
+                    break;
                 }
+                if transform_depth == Some(depth) {
+                    transform_depth = None;
+                }
+                if depth == 1 && local_name(end.name().as_ref()) == b"inline" {
+                    inline_layout = false;
+                }
+                depth = depth.saturating_sub(1);
             }
-            Event::Start(start) if local_name(start.name().as_ref()) == b"extent" => {
-                if let Some(scale_percent) = docx_image_scale_percent(&start, name)? {
-                    presentation.scale_percent = scale_percent;
-                }
-                skip_element(reader, b"extent", name)?;
-            }
-            Event::Empty(start) | Event::Start(start)
-                if local_name(start.name().as_ref()) == b"blip" =>
-            {
-                if embed_id.is_none() {
-                    embed_id = attr_value(&start, b"embed", name)?;
-                }
-                if linked_id.is_none() {
-                    linked_id = attr_value(&start, b"link", name)?;
-                }
-            }
-            Event::End(end) if local_name(end.name().as_ref()) == b"drawing" => break,
-            Event::Start(_) => {}
             Event::Eof => break,
             _ => {}
         }
@@ -4449,13 +4644,22 @@ fn parse_drawing(
             allow_paragraph_alignment: false,
         });
     };
+    let allow_paragraph_alignment = saw_inline && !saw_anchor && !has_linked_reference;
+    let mut presentation = ImagePresentation::default();
+    if allow_paragraph_alignment && !geometry_unsupported {
+        if let Some(scale_percent) = layout_extent.and_then(|extent| {
+            docx_image_scale_percent(extent, transform_extent, imported.dimensions)
+        }) {
+            presentation.scale_percent = scale_percent;
+        }
+    }
     Ok(ParsedDrawing {
         image: Some(ImageBlock {
             asset_id: imported.asset_id.clone(),
             presentation,
             alt_text,
         }),
-        allow_paragraph_alignment: saw_inline && !saw_anchor && !has_linked_reference,
+        allow_paragraph_alignment,
     })
 }
 
@@ -4466,26 +4670,71 @@ fn image_alt_text(start: &BytesStart<'_>, name: &str) -> Result<Option<String>, 
         .filter(|value| !value.is_empty()))
 }
 
-fn docx_image_scale_percent(start: &BytesStart<'_>, name: &str) -> Result<Option<u16>, DocxError> {
-    let Some(cx) = parse_docx_u64_attr(start, b"cx", name)? else {
-        return Ok(None);
-    };
-    let Some(cy) = parse_docx_u64_attr(start, b"cy", name)? else {
-        return Ok(None);
-    };
-    if cx != cy || cx == 0 {
-        return Ok(None);
+fn record_docx_image_extent(
+    extent: &mut Option<(u64, u64)>,
+    start: &BytesStart<'_>,
+    name: &str,
+) -> Result<bool, DocxError> {
+    let declared = parse_docx_u64_attr(start, b"cx", name)?
+        .zip(parse_docx_u64_attr(start, b"cy", name)?)
+        .filter(|&(width, height)| width > 0 && height > 0);
+    let valid = extent.is_none() && declared.is_some();
+    *extent = declared;
+    Ok(valid)
+}
+
+fn docx_image_is_transformed(start: &BytesStart<'_>, name: &str) -> Result<bool, DocxError> {
+    if attr_value(start, b"rot", name)?.is_some_and(|value| value.parse::<i32>().ok() != Some(0)) {
+        return Ok(true);
     }
-    let scale = cx
+    for attribute in [b"flipH", b"flipV"] {
+        if attr_value(start, attribute, name)?
+            .is_some_and(|value| !matches!(value.as_str(), "0" | "false" | "off"))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn docx_image_scale_percent(
+    layout: (u64, u64),
+    transform: Option<(u64, u64)>,
+    dimensions: Option<(u32, u32)>,
+) -> Option<u16> {
+    let (width, height) = layout;
+    if transform.is_some_and(|(x, y)| {
+        x.abs_diff(width) > DOCX_IMAGE_EMU_PER_TWIP || y.abs_diff(height) > DOCX_IMAGE_EMU_PER_TWIP
+    }) {
+        return None;
+    }
+    let scale = width
+        .max(height)
         .saturating_mul(100)
         .saturating_add(DOCX_IMAGE_BASE_EXTENT_EMU / 2)
         / DOCX_IMAGE_BASE_EXTENT_EMU;
-    if scale < u64::from(MIN_DOCX_IMAGE_SCALE_PERCENT)
-        || scale > u64::from(MAX_DOCX_IMAGE_SCALE_PERCENT)
-    {
-        return Ok(None);
+    let scale = u16::try_from(scale).ok()?;
+    if !(MIN_DOCX_IMAGE_SCALE_PERCENT..=MAX_DOCX_IMAGE_SCALE_PERCENT).contains(&scale) {
+        return None;
     }
-    Ok(u16::try_from(scale).ok())
+    // Older 900Word exports used square boxes even for rectangular assets.
+    if width == height {
+        return Some(scale);
+    }
+
+    let dimensions = dimensions?;
+    let expected = word_core::scaled_image_extents_emu(Some(dimensions), scale);
+    let matches_axis = |actual: u64, expected: u32| {
+        let difference = actual.abs_diff(u64::from(expected));
+        difference <= 1
+            || (actual.is_multiple_of(DOCX_IMAGE_EMU_PER_TWIP)
+                && difference < DOCX_IMAGE_EMU_PER_TWIP)
+    };
+    [Some(layout), transform]
+        .into_iter()
+        .flatten()
+        .all(|(x, y)| matches_axis(x, expected.0) && matches_axis(y, expected.1))
+        .then_some(scale)
 }
 
 fn parse_revision_container(
@@ -4644,30 +4893,28 @@ fn flush_run_text_content(
     })));
 }
 
-fn parse_run(
+fn parse_field_run(
     reader: &mut Reader<&[u8]>,
-    link: Option<String>,
+    parsed: &mut PageRegionInlines,
     warnings: &mut WarningSink,
     name: &str,
-    mut page_region: Option<(&mut PageRegionInlines, bool)>,
-) -> Result<Vec<Inline>, DocxError> {
+    allow_complex: bool,
+) -> Result<(), DocxError> {
     let mut properties = RunProperties::default();
     let mut text = String::new();
 
     loop {
         let event = reader.read_event().map_err(|err| xml_error(name, err))?;
-        if let Some((parsed, allow_complex)) = page_region.as_mut() {
-            if parse_page_region_run_event(
-                reader,
-                &event,
-                parsed,
-                warnings,
-                *allow_complex,
-                &mut text,
-                &properties,
-            )? {
-                continue;
-            }
+        if parse_page_region_run_event(
+            reader,
+            &event,
+            parsed,
+            warnings,
+            allow_complex,
+            &mut text,
+            &properties,
+        )? {
+            continue;
         }
         match event {
             Event::Start(start) if local_name(start.name().as_ref()) == b"rPr" => {
@@ -4712,11 +4959,7 @@ fn parse_run(
             Event::Empty(start)
                 if matches!(
                     local_name(start.name().as_ref()),
-                    b"footnoteReference"
-                        | b"endnoteReference"
-                        | b"commentReference"
-                        | b"fldChar"
-                        | b"instrText"
+                    b"footnoteReference" | b"endnoteReference" | b"commentReference"
                 ) =>
             {
                 warnings.warn(
@@ -4727,11 +4970,7 @@ fn parse_run(
             Event::Start(start)
                 if matches!(
                     local_name(start.name().as_ref()),
-                    b"footnoteReference"
-                        | b"endnoteReference"
-                        | b"commentReference"
-                        | b"fldChar"
-                        | b"instrText"
+                    b"footnoteReference" | b"endnoteReference" | b"commentReference"
                 ) =>
             {
                 warnings.warn(
@@ -4761,23 +5000,17 @@ fn parse_run(
         }
     }
 
-    if text.is_empty() {
-        return Ok(Vec::new());
+    if !text.is_empty() {
+        parsed.append_visible(vec![inline_from_run(text, &properties)]);
     }
-    let inline = inline_from_run(text, &properties, link);
-    if let Some((parsed, _)) = page_region {
-        parsed.append_visible(vec![inline]);
-        Ok(Vec::new())
-    } else {
-        Ok(vec![inline])
-    }
+    Ok(())
 }
 
-fn inline_from_run(text: String, properties: &RunProperties, link: Option<String>) -> Inline {
+fn inline_from_run(text: String, properties: &RunProperties) -> Inline {
     Inline {
         text,
         marks: properties.marks(),
-        link,
+        link: None,
         comment_ids: Vec::new(),
         style: properties.style.clone(),
         field: None,
@@ -4938,8 +5171,11 @@ fn parse_simple_field(
     warnings: &mut WarningSink,
     name: &str,
 ) -> Result<Vec<Inline>, DocxError> {
-    let inlines = parse_simple_field_inlines(reader, warnings, name)?;
-    if let Some(inline) = field.and_then(|kind| formatted_page_field(kind, &inlines)) {
+    let result = parse_page_region_inlines(reader, b"fldSimple", name, warnings)?;
+    if let Some(inline) = field
+        .filter(|_| !result.degraded)
+        .and_then(|kind| formatted_page_field(kind, &result.inlines))
+    {
         return Ok(vec![inline]);
     }
 
@@ -4947,46 +5183,7 @@ fn parse_simple_field(
         "docx_field_degraded",
         "Unsupported DOCX fields were imported as visible text when available",
     );
-    Ok(inlines)
-}
-
-fn parse_simple_field_inlines(
-    reader: &mut Reader<&[u8]>,
-    warnings: &mut WarningSink,
-    name: &str,
-) -> Result<Vec<Inline>, DocxError> {
-    let mut inlines = Vec::new();
-    loop {
-        match reader.read_event().map_err(|err| xml_error(name, err))? {
-            Event::Start(start) if local_name(start.name().as_ref()) == b"r" => {
-                let run = parse_run(reader, None, warnings, name, None)?;
-                append_inlines(&mut inlines, run);
-            }
-            Event::End(end) if local_name(end.name().as_ref()) == b"fldSimple" => break,
-            Event::Start(start) => {
-                let end = local_name(start.name().as_ref()).to_vec();
-                skip_element(reader, &end, name)?;
-            }
-            Event::Eof => break,
-            _ => {}
-        }
-    }
-    Ok(inlines)
-}
-
-fn page_field_from_instruction(instruction: Option<&str>) -> Option<PageField> {
-    let instruction = instruction?;
-    let first_token = instruction
-        .trim()
-        .split(|ch: char| !ch.is_ascii_alphabetic())
-        .find(|token| !token.is_empty())?
-        .to_ascii_uppercase();
-    match first_token.as_str() {
-        "PAGE" => Some(PageField::PageNumber),
-        "NUMPAGES" => Some(PageField::PageCount),
-        "DATE" => Some(PageField::Date),
-        _ => None,
-    }
+    Ok(result.inlines)
 }
 
 fn hyperlink_ref(
@@ -5019,7 +5216,7 @@ fn hyperlink_ref(
     Ok(HyperlinkRef { href })
 }
 
-fn push_parsed_block(blocks: &mut Vec<ParsedBlock>, parsed: ParsedBlock) {
+fn push_parsed_block(blocks: &mut Vec<ParsedBlock>, mut parsed: ParsedBlock) {
     if parsed.list_marker.is_none() {
         if parsed.generated_role == Some(GeneratedParagraphRole::ImageCaption) {
             if push_image_caption_parsed_block(blocks, &parsed.block) {
@@ -5032,7 +5229,7 @@ fn push_parsed_block(blocks: &mut Vec<ParsedBlock>, parsed: ParsedBlock) {
         }
     }
 
-    let Some(marker) = parsed.list_marker else {
+    let Some(marker) = parsed.list_marker.take() else {
         blocks.push(parsed);
         return;
     };
@@ -5045,14 +5242,26 @@ fn push_parsed_block(blocks: &mut Vec<ParsedBlock>, parsed: ParsedBlock) {
 
     if let Some(ParsedBlock {
         block: Block::List(list),
+        list_marker: Some(previous),
         ..
     }) = blocks.last_mut()
     {
-        if list.definition_id == definition_id {
+        // Writer may give just the first item a new numId to restart at 1.
+        // Only a child is unambiguous. A sibling may open a separate list.
+        let writer_continuation = marker.ordered
+            && list.items.len() == 1
+            && previous.level == 1
+            && marker.level > previous.level
+            && matches!((previous.instance, marker.instance),
+                (Some(NumberingInstance::RestartAtOne(a)), Some(NumberingInstance::Base(b))) if a == b);
+        if (previous.num_id == marker.num_id || writer_continuation)
+            && list.definition_id == definition_id
+        {
             list.items.push(ListItem {
                 level: marker.level,
                 blocks: vec![parsed.block],
             });
+            *previous = marker;
             return;
         }
     }
@@ -5065,7 +5274,7 @@ fn push_parsed_block(blocks: &mut Vec<ParsedBlock>, parsed: ParsedBlock) {
                 blocks: vec![parsed.block],
             }],
         }),
-        list_marker: None,
+        list_marker: Some(marker),
         generated_role: None,
         counts_for_cell_alignment: false,
         paragraph_alignment: None,
@@ -5129,6 +5338,15 @@ fn push_image_caption_parsed_block(blocks: &mut [ParsedBlock], block: &Block) ->
     else {
         return false;
     };
+    if let Block::Paragraph(paragraph) = block {
+        if let Some(side @ (ParagraphAlignment::Left | ParagraphAlignment::Right)) =
+            paragraph.format.alignment
+        {
+            if image_alignment_to_paragraph_alignment(image.presentation.alignment) != Some(side) {
+                return false;
+            }
+        }
+    }
     if image
         .presentation
         .caption
@@ -5320,7 +5538,7 @@ fn paragraph_content_to_blocks(
                 properties.bookmark_id.clone(),
                 properties.format.clone(),
             ),
-            list_marker: properties.list_marker,
+            list_marker: properties.list_marker.clone(),
             generated_role: generated_role_for_paragraph(properties),
             counts_for_cell_alignment: true,
             paragraph_alignment: properties.format.alignment,
@@ -5389,7 +5607,7 @@ fn flush_paragraph_block(
             properties.bookmark_id.clone(),
             properties.format.clone(),
         ),
-        list_marker: properties.list_marker,
+        list_marker: properties.list_marker.clone(),
         generated_role: generated_role_for_paragraph(properties),
         counts_for_cell_alignment: true,
         paragraph_alignment: properties.format.alignment,
@@ -6311,7 +6529,7 @@ fn render_section_page_region_refs(page_regions: &DocxPageRegionExports, output:
     }
 }
 
-fn render_page_region_part_xml(part: &DocxPageRegionPart) -> String {
+fn render_page_region_part_xml(part: &DocxPageRegionPart, modified_date: Date) -> String {
     let root = match part.kind {
         PageRegionPartKind::Header => "hdr",
         PageRegionPartKind::Footer => "ftr",
@@ -6326,7 +6544,7 @@ fn render_page_region_part_xml(part: &DocxPageRegionPart) -> String {
         output.push_str("<w:p/>");
     } else {
         for block in &part.blocks {
-            render_page_region_block_xml(block, &mut output);
+            render_page_region_block_xml(block, modified_date, &mut output);
         }
     }
     output.push_str("</w:");
@@ -6335,7 +6553,7 @@ fn render_page_region_part_xml(part: &DocxPageRegionPart) -> String {
     output
 }
 
-fn render_page_region_block_xml(block: &PageRegionBlock, output: &mut String) {
+fn render_page_region_block_xml(block: &PageRegionBlock, modified_date: Date, output: &mut String) {
     match block {
         PageRegionBlock::Paragraph(paragraph) => {
             output.push_str("<w:p>");
@@ -6345,6 +6563,7 @@ fn render_page_region_block_xml(block: &PageRegionBlock, output: &mut String) {
                 &DocxCommentExports::default(),
                 &DocxNoteExports::default(),
                 &DocxRevisionExports::default(),
+                modified_date,
                 output,
             );
             output.push_str("</w:p>");
@@ -6395,6 +6614,8 @@ fn render_image_block_xml(
     {
         render_styled_paragraph_xml(
             DOCX_IMAGE_CAPTION_STYLE_ID,
+            image_alignment_to_paragraph_alignment(image.presentation.alignment)
+                .filter(|alignment| *alignment != ParagraphAlignment::Center),
             vec![Inline::text(caption.to_string())],
             context,
             output,
@@ -6408,7 +6629,10 @@ fn render_image_xml(
     drawing_id: u32,
     output: &mut String,
 ) {
-    let extent = image_extent_emu(image);
+    let (width, height) =
+        word_core::scaled_image_extents_emu(export.dimensions, image.presentation.scale_percent);
+    let width = width.to_string();
+    let height = height.to_string();
     output.push_str("<w:p>");
     if let Some(alignment) = image_alignment_to_paragraph_alignment(image.presentation.alignment) {
         output.push_str("<w:pPr><w:jc w:val=\"");
@@ -6416,9 +6640,9 @@ fn render_image_xml(
         output.push_str("\"/></w:pPr>");
     }
     output.push_str("<w:r><w:drawing><wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\"><wp:extent cx=\"");
-    output.push_str(&extent.to_string());
+    output.push_str(&width);
     output.push_str("\" cy=\"");
-    output.push_str(&extent.to_string());
+    output.push_str(&height);
     output.push_str("\"/><wp:docPr id=\"");
     output.push_str(&drawing_id.to_string());
     output.push_str("\" name=\"900Word image\"");
@@ -6430,9 +6654,9 @@ fn render_image_xml(
     output.push_str("/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed=\"");
     output.push_str(&escape_xml(&export.rel_id));
     output.push_str("\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"");
-    output.push_str(&extent.to_string());
+    output.push_str(&width);
     output.push_str("\" cy=\"");
-    output.push_str(&extent.to_string());
+    output.push_str(&height);
     output.push_str("\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>");
 }
 
@@ -6456,14 +6680,6 @@ fn image_alignment_to_paragraph_alignment(alignment: ImageAlignment) -> Option<P
         ImageAlignment::Center => Some(ParagraphAlignment::Center),
         ImageAlignment::Right => Some(ParagraphAlignment::Right),
     }
-}
-
-fn image_extent_emu(image: &ImageBlock) -> u32 {
-    let scale = image
-        .presentation
-        .scale_percent
-        .clamp(MIN_DOCX_IMAGE_SCALE_PERCENT, MAX_DOCX_IMAGE_SCALE_PERCENT) as u64;
-    u32::try_from(DOCX_IMAGE_BASE_EXTENT_EMU.saturating_mul(scale) / 100).unwrap_or(u32::MAX)
 }
 
 fn image_fallback_text(image: &ImageBlock) -> String {
@@ -6497,6 +6713,7 @@ fn render_table_of_contents_xml(
     if !table_of_contents.title.trim().is_empty() {
         render_styled_paragraph_xml(
             DOCX_TOC_TITLE_STYLE_ID,
+            None,
             vec![Inline::text(table_of_contents.title.trim().to_string())],
             context,
             output,
@@ -6512,25 +6729,34 @@ fn render_table_of_contents_xml(
                 inline.link = Some(format!("#{target}"));
             }
         }
-        render_styled_paragraph_xml(&style_id, vec![inline], context, output);
+        render_styled_paragraph_xml(&style_id, None, vec![inline], context, output);
     }
 }
 
 fn render_styled_paragraph_xml(
     style_id: &str,
+    alignment: Option<ParagraphAlignment>,
     inlines: Vec<Inline>,
     context: &DocxRenderContext<'_>,
     output: &mut String,
 ) {
     output.push_str("<w:p><w:pPr><w:pStyle w:val=\"");
     output.push_str(&escape_xml(style_id));
-    output.push_str("\"/></w:pPr>");
+    output.push_str(r#""/>"#);
+    if let Some(alignment) = alignment {
+        output.push_str(&format!(
+            r#"<w:jc w:val="{}"/>"#,
+            docx_alignment_value(alignment)
+        ));
+    }
+    output.push_str("</w:pPr>");
     render_inlines_xml(
         &inlines,
         context.hyperlinks,
         context.comments,
         context.notes,
         context.revisions,
+        context.modified_date,
         output,
     );
     output.push_str("</w:p>");
@@ -6558,6 +6784,7 @@ fn render_heading_xml(
         context.comments,
         context.notes,
         context.revisions,
+        context.modified_date,
         output,
     );
     render_bookmark_end_xml(context.bookmarks, heading.bookmark_id.as_deref(), output);
@@ -6566,7 +6793,7 @@ fn render_heading_xml(
 
 fn render_paragraph_xml(
     paragraph: &Paragraph,
-    list_marker: Option<ListMarker>,
+    list_marker: Option<ExportListMarker>,
     context: &DocxRenderContext<'_>,
     output: &mut String,
 ) {
@@ -6575,7 +6802,7 @@ fn render_paragraph_xml(
 
 fn render_paragraph_xml_with_alignment(
     paragraph: &Paragraph,
-    list_marker: Option<ListMarker>,
+    list_marker: Option<ExportListMarker>,
     alignment_override: Option<ParagraphAlignment>,
     context: &DocxRenderContext<'_>,
     output: &mut String,
@@ -6592,7 +6819,7 @@ fn render_paragraph_xml_with_alignment(
             output.push_str("<w:numPr><w:ilvl w:val=\"");
             output.push_str(&marker.level.saturating_sub(1).to_string());
             output.push_str("\"/><w:numId w:val=\"");
-            output.push_str(if marker.ordered { "2" } else { "1" });
+            output.push_str(&marker.num_id.to_string());
             output.push_str("\"/></w:numPr>");
         }
         render_docx_paragraph_spacing(&paragraph.format, output);
@@ -6611,6 +6838,7 @@ fn render_paragraph_xml_with_alignment(
         context.comments,
         context.notes,
         context.revisions,
+        context.modified_date,
         output,
     );
     render_bookmark_end_xml(context.bookmarks, paragraph.bookmark_id.as_deref(), output);
@@ -6726,16 +6954,23 @@ fn render_list_xml(
     context: &mut DocxRenderContext<'_>,
     output: &mut String,
 ) {
-    let ordered = list.definition_id == "900w-ordered";
+    let abstract_id = if list.definition_id == "900w-ordered" {
+        DOCX_DECIMAL_ABSTRACT_NUM_ID
+    } else {
+        DOCX_BULLET_ABSTRACT_NUM_ID
+    };
+    context.numbering_instances.push(abstract_id);
+    let num_id = context.numbering_instances.len();
     for item in &list.items {
+        let marker = ExportListMarker {
+            level: item.level.clamp(1, MAX_DOCX_LIST_LEVEL),
+            num_id,
+        };
         for block in &item.blocks {
             match block {
                 Block::Paragraph(paragraph) => render_paragraph_xml_with_alignment(
                     paragraph,
-                    Some(ListMarker {
-                        ordered,
-                        level: item.level.clamp(1, 9),
-                    }),
+                    Some(marker),
                     alignment_override,
                     context,
                     output,
@@ -6749,10 +6984,7 @@ fn render_list_xml(
                     };
                     render_paragraph_xml_with_alignment(
                         &paragraph,
-                        Some(ListMarker {
-                            ordered,
-                            level: item.level.clamp(1, 9),
-                        }),
+                        Some(marker),
                         alignment_override,
                         context,
                         output,
@@ -6956,6 +7188,7 @@ fn render_inlines_xml(
     comments: &DocxCommentExports,
     notes: &DocxNoteExports,
     revisions: &DocxRevisionExports,
+    modified_date: Date,
     output: &mut String,
 ) {
     if inlines.is_empty() {
@@ -6978,7 +7211,7 @@ fn render_inlines_xml(
                 output.push_str("<w:hyperlink w:anchor=\"");
                 output.push_str(&escape_xml(anchor));
                 output.push_str("\">");
-                render_inline_xml(inline, notes, revisions, output);
+                render_inline_xml(inline, notes, revisions, modified_date, output);
                 output.push_str("</w:hyperlink>");
                 render_comment_range_ends_xml(
                     &comment_ids_exiting(&current_comment_ids, &next_comment_ids),
@@ -6992,7 +7225,7 @@ fn render_inlines_xml(
                 output.push_str("<w:hyperlink r:id=\"");
                 output.push_str(&escape_xml(id));
                 output.push_str("\" w:history=\"1\">");
-                render_inline_xml(inline, notes, revisions, output);
+                render_inline_xml(inline, notes, revisions, modified_date, output);
                 output.push_str("</w:hyperlink>");
                 render_comment_range_ends_xml(
                     &comment_ids_exiting(&current_comment_ids, &next_comment_ids),
@@ -7003,7 +7236,7 @@ fn render_inlines_xml(
                 continue;
             }
         }
-        render_inline_xml(inline, notes, revisions, output);
+        render_inline_xml(inline, notes, revisions, modified_date, output);
         render_comment_range_ends_xml(
             &comment_ids_exiting(&current_comment_ids, &next_comment_ids),
             comments,
@@ -7063,6 +7296,7 @@ fn render_inline_xml(
     inline: &Inline,
     notes: &DocxNoteExports,
     revisions: &DocxRevisionExports,
+    modified_date: Date,
     output: &mut String,
 ) {
     if let Some(reference) = inline.note_reference.as_ref() {
@@ -7077,7 +7311,7 @@ fn render_inline_xml(
             return;
         }
     }
-    render_run_xml_with_text_element(inline, "t", output);
+    render_run_xml_with_text_element(inline, "t", Some(modified_date), output);
 }
 
 fn render_note_reference_xml(
@@ -7121,6 +7355,7 @@ fn render_tracked_change_xml(
             TrackedChangeKind::Insertion => "t",
             TrackedChangeKind::Deletion => "delText",
         },
+        None,
         output,
     );
     output.push_str("</w:");
@@ -7128,19 +7363,36 @@ fn render_tracked_change_xml(
     output.push('>');
 }
 
-fn render_run_xml_with_text_element(inline: &Inline, text_element: &str, output: &mut String) {
+fn render_run_xml_with_text_element(
+    inline: &Inline,
+    text_element: &str,
+    modified_date: Option<Date>,
+    output: &mut String,
+) {
     if let Some(field) = inline.field {
         output.push_str("<w:fldSimple w:instr=\"");
         output.push_str(match field {
             PageField::PageNumber => " PAGE ",
             PageField::PageCount => " NUMPAGES ",
-            PageField::Date => " DATE ",
+            PageField::Date
+            | PageField::DateMdyShort
+            | PageField::DateMdy
+            | PageField::DateDmy
+            | PageField::DateIso => " DATE ",
         });
+        if let Some(pattern) = field.date_pattern() {
+            output.push_str(r"\@&quot;");
+            output.push_str(pattern);
+            output.push_str("&quot; ");
+        }
         output.push_str("\">");
-        let mut fallback = Inline::text(field.fallback_text());
+        let mut fallback = match modified_date.filter(|_| field.date_pattern().is_some()) {
+            Some(date) => Inline::text(field.display_text(date)),
+            None => Inline::text(field.fallback_text()),
+        };
         fallback.marks = inline.marks.clone();
         fallback.style = inline.style.clone();
-        render_run_xml_with_text_element(&fallback, text_element, output);
+        render_run_xml_with_text_element(&fallback, text_element, None, output);
         output.push_str("</w:fldSimple>");
         return;
     }
@@ -7285,15 +7537,54 @@ fn render_styles_xml() -> String {
         .to_string()
 }
 
-fn render_numbering_xml() -> String {
-    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-  <w:abstractNum w:abstractNumId="1"><w:multiLevelType w:val="hybridMultilevel"/><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val="•"/><w:lvlJc w:val="left"/></w:lvl></w:abstractNum>
-  <w:abstractNum w:abstractNumId="2"><w:multiLevelType w:val="hybridMultilevel"/><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:lvlJc w:val="left"/></w:lvl></w:abstractNum>
-  <w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num>
-  <w:num w:numId="2"><w:abstractNumId w:val="2"/></w:num>
-</w:numbering>"#
-        .to_string()
+fn render_numbering_xml(instances: &[u8]) -> String {
+    let mut output = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+    );
+    render_abstract_numbering_xml(DOCX_BULLET_ABSTRACT_NUM_ID, false, &mut output);
+    render_abstract_numbering_xml(DOCX_DECIMAL_ABSTRACT_NUM_ID, true, &mut output);
+    for (index, abstract_id) in instances.iter().copied().enumerate() {
+        let num_id = index + 1;
+        output.push_str(&format!(
+            r#"<w:num w:numId="{num_id}"><w:abstractNumId w:val="{abstract_id}"/>"#
+        ));
+        if abstract_id == DOCX_DECIMAL_ABSTRACT_NUM_ID {
+            output.push_str(
+                r#"<w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride>"#,
+            );
+        }
+        output.push_str("</w:num>");
+    }
+    output.push_str("</w:numbering>");
+    output
+}
+
+fn render_abstract_numbering_xml(abstract_id: u8, ordered: bool, output: &mut String) {
+    output.push_str(&format!(
+        r#"<w:abstractNum w:abstractNumId="{abstract_id}"><w:multiLevelType w:val="multilevel"/>"#
+    ));
+    let number_format = if ordered { "decimal" } else { "bullet" };
+    for level in 0..MAX_DOCX_LIST_LEVEL {
+        output.push_str(&format!(
+            r#"<w:lvl w:ilvl="{level}"><w:start w:val="1"/><w:numFmt w:val="{number_format}"/>"#
+        ));
+        // Use the default restart under the preceding level. With explicit
+        // lvlRestart Word for Mac hid child labels in this multilevel template.
+        let text = if ordered {
+            format!("%{}.", level + 1)
+        } else {
+            "•".to_string()
+        };
+        let indent = u32::from(level + 2) * DOCX_LIST_INDENT_STEP_DXA;
+        output.push_str(&format!(
+            r#"<w:suff w:val="tab"/><w:lvlText w:val="{text}"/><w:lvlJc w:val="left"/><w:pPr>"#
+        ));
+        output.push_str(&format!(
+            r#"<w:tabs><w:tab w:val="num" w:pos="{indent}"/></w:tabs><w:ind w:left="{indent}" w:hanging="{DOCX_LIST_INDENT_STEP_DXA}"/></w:pPr></w:lvl>"#
+        ));
+    }
+    output.push_str("</w:abstractNum>");
 }
 
 fn render_comments_xml(comments: &DocxCommentExports) -> String {
@@ -7369,7 +7660,7 @@ fn render_note_body_xml(body: &str, reference: &str, output: &mut String) {
             output.push_str("/></w:r>");
         }
         if !line.is_empty() {
-            render_run_xml_with_text_element(&Inline::text(line), "t", output);
+            render_run_xml_with_text_element(&Inline::text(line), "t", None, output);
         }
         output.push_str("</w:p>");
         first = false;
@@ -7468,16 +7759,16 @@ fn collect_docx_image_exports(
         let Some(asset) = document.assets.get(&asset_id) else {
             continue;
         };
-        let Some(media_type) = detect_image_media_type(&asset.bytes) else {
-            continue;
-        };
-        if asset.media_type != media_type || asset.byte_len != asset.bytes.len() {
-            continue;
-        }
         let byte_len = asset.bytes.len() as u64;
         if byte_len > PackageLimits::default().max_entry_size
             || total_bytes.saturating_add(byte_len) > MAX_DOCX_IMAGE_BYTES
         {
+            continue;
+        }
+        let Some((media_type, dimensions)) = validate_docx_image_payload(&asset.bytes) else {
+            continue;
+        };
+        if asset.media_type != media_type || asset.byte_len != asset.bytes.len() {
             continue;
         }
         let extension = image_extension(media_type);
@@ -7492,6 +7783,7 @@ fn collect_docx_image_exports(
             target: format!("media/{file_name}"),
             media_type,
             bytes: asset.bytes.clone(),
+            dimensions,
         });
         total_bytes = total_bytes.saturating_add(byte_len);
         next_id += 1;
@@ -8104,7 +8396,7 @@ fn detect_image_media_type(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
-fn validate_image_media_type(bytes: &[u8]) -> Option<&'static str> {
+fn validate_docx_image_payload(bytes: &[u8]) -> Option<(&'static str, Option<(u32, u32)>)> {
     let media_type = detect_image_media_type(bytes)?;
     match image_pixel_dimensions(bytes) {
         Some((width, height)) => {
@@ -8114,10 +8406,11 @@ fn validate_image_media_type(bytes: &[u8]) -> Option<&'static str> {
             {
                 return None;
             }
-            Some(media_type)
+            let dimensions = (width != 0 && height != 0).then_some((width, height));
+            Some((media_type, dimensions))
         }
         None if media_type == "image/jpeg" => None,
-        None => Some(media_type),
+        None => Some((media_type, None)),
     }
 }
 
@@ -10249,6 +10542,246 @@ mod tests {
     }
 
     #[test]
+    fn formatted_docx_page_region_dates_round_trip_with_explicit_switches() {
+        let xml = r#"<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p>
+<w:r><w:t xml:space="preserve">Before </w:t><w:fldChar w:fldCharType="begin"/></w:r>
+<w:r><w:instrText xml:space="preserve"> DATE \@&quot;M/</w:instrText></w:r>
+<w:r><w:instrText xml:space="preserve">d/yy&quot; </w:instrText><w:fldChar w:fldCharType="separate"/></w:r>
+<w:r><w:rPr><w:b/></w:rPr><w:t>12/28/26</w:t><w:fldChar w:fldCharType="end"/></w:r>
+<w:fldSimple w:instr='DATE \@ "MM/dd/yyyy"' w:fldLock="0"><w:r><w:t>12/28/2026</w:t></w:r></w:fldSimple>
+<w:r><w:fldChar w:fldCharType="begin"/><w:instrText> date \* MERGEFORMAT \@ "dd/MM/yyyy" </w:instrText>
+<w:fldChar w:fldCharType="separate"/><w:t>28/12/2026</w:t><w:fldChar w:fldCharType="end"/></w:r>
+<w:r><w:fldChar w:fldCharType="begin"/><w:instrText>DATE\@&#34;yyyy-MM-dd&#x22; \* mergeformat</w:instrText>
+<w:fldChar w:fldCharType="separate"/><w:t>2026-12-28</w:t><w:fldChar w:fldCharType="end"/>
+<w:t xml:space="preserve"> after</w:t></w:r>
+</w:p></w:ftr>"#;
+        let mut warnings = WarningSink::default();
+        let region = parse_page_region_xml(xml, &mut warnings).expect("footer should import");
+        assert!(warnings.warnings.is_empty(), "{:?}", warnings.warnings);
+        let PageRegionBlock::Paragraph(paragraph) = &region.blocks[0];
+        assert_eq!(
+            paragraph.inlines,
+            [
+                Inline::text("Before "),
+                Inline {
+                    marks: vec![InlineMark::Bold],
+                    ..Inline::field(PageField::DateMdyShort)
+                },
+                Inline::field(PageField::DateMdy),
+                Inline::field(PageField::DateDmy),
+                Inline::field(PageField::DateIso),
+                Inline::text(" after"),
+            ]
+        );
+
+        let mut document = Document::new_untitled();
+        document.meta.modified_at = "2024-07-09T12:00:00Z".parse().unwrap();
+        document.sections[0].page_regions.footer = region;
+        let bytes = write_docx_bytes(&document).expect("footer should export again");
+        let xml = read_zip_text_part(&bytes, "word/footer1.xml");
+        for (pattern, cached) in [
+            ("M/d/yy", "7/9/24"),
+            ("MM/dd/yyyy", "07/09/2024"),
+            ("dd/MM/yyyy", "09/07/2024"),
+            ("yyyy-MM-dd", "2024-07-09"),
+        ] {
+            assert!(xml.contains(&format!(
+                r#"<w:fldSimple w:instr=" DATE \@&quot;{pattern}&quot; ">"#
+            )));
+            assert!(xml.contains(&format!(r#"<w:t xml:space="preserve">{cached}</w:t>"#)));
+        }
+        let reopened = read_docx_bytes(&bytes).expect("footer should reopen");
+        assert!(reopened.warnings.is_empty(), "{:?}", reopened.warnings);
+        assert_eq!(
+            reopened.sections[0].page_regions.footer,
+            document.sections[0].page_regions.footer
+        );
+    }
+
+    #[test]
+    fn formatted_docx_page_region_dates_accept_exact_writer_escapes() {
+        let cases = [
+            (r"M\/d\/yy", PageField::DateMdyShort),
+            (r"MM\/dd\/yyyy", PageField::DateMdy),
+            (r"dd\/MM\/yyyy", PageField::DateDmy),
+            (r"yyyy\-MM\-dd", PageField::DateIso),
+        ];
+        for (pattern, field) in cases {
+            let xml = format!(
+                r#"<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p>
+<w:fldSimple w:instr=" DATE \@&quot;{pattern}&quot; "/>
+<w:r><w:fldChar w:fldCharType="begin"/><w:instrText xml:space="preserve"> DATE \@&quot;{pattern}&quot; \* MERGEFORMAT </w:instrText>
+<w:fldChar w:fldCharType="separate"/><w:t>Cached date</w:t><w:fldChar w:fldCharType="end"/></w:r>
+</w:p></w:ftr>"#,
+            );
+            let mut warnings = WarningSink::default();
+            let region = parse_page_region_xml(&xml, &mut warnings).expect("footer should import");
+            let PageRegionBlock::Paragraph(paragraph) = &region.blocks[0];
+            assert_eq!(
+                paragraph.inlines,
+                [Inline::field(field), Inline::field(field)]
+            );
+            assert!(warnings.warnings.is_empty(), "{:?}", warnings.warnings);
+        }
+
+        let xml = format!(
+            r#"<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p>
+<w:fldSimple w:instr=" DATE \@&quot;M\/d/yy&quot; "><w:r><w:t>Mixed escapes</w:t></w:r></w:fldSimple>
+<w:r><w:fldChar w:fldCharType="begin"/><w:instrText xml:space="preserve">{}DATE \@&quot;M\/d\/yy&quot; \* MERGEFORMAT</w:instrText>
+<w:fldChar w:fldCharType="separate"/><w:t> and overlength</w:t><w:fldChar w:fldCharType="end"/></w:r>
+</w:p></w:ftr>"#,
+            " ".repeat(65),
+        );
+        let mut warnings = WarningSink::default();
+        let region = parse_page_region_xml(&xml, &mut warnings).expect("footer should import");
+        let PageRegionBlock::Paragraph(paragraph) = &region.blocks[0];
+        assert_eq!(
+            paragraph.inlines,
+            [Inline::text("Mixed escapes and overlength")]
+        );
+        assert!(warnings.seen.contains("docx_field_degraded"));
+    }
+
+    #[test]
+    fn formatted_docx_page_region_dates_keep_unsupported_and_malformed_results() {
+        let cases = [
+            r"DATE \@&quot;dd MMM yyyy&quot;",
+            r"DATE \@&amp;quot;M/d/yy&amp;quot;",
+            r#"DATE \@&quot;M/&amp;#x64;/yy&quot;"#,
+            r#"DATE \@&#x+22;M/d/yy&#x+22;"#,
+            r#"DATE \@ "M/<w:tab/>d/yy""#,
+            r#"DATE \@ "M/d/yy"#,
+            r#"DATE \@ M/d/yy"#,
+            r#"DATE \@ "M/d/yy" trailing"#,
+            r#"DATE \@ "M/d/yy" \@ "yyyy-MM-dd""#,
+            r#"DATE \@ "M/d/yy" \* MERGEFORMAT \* MERGEFORMAT"#,
+            r#"DATE \@ "M/d/yy" \* ROMAN"#,
+            r#"DATE \@ "M/d/yy" \z"#,
+            r#"DATE \@ "M/d\/yy""#,
+            r#"DATE \@ "yyyy\-MM-dd""#,
+            r#"DATE \@ "M\\/d\/yy""#,
+            r#"DATE \@ "M\.d\.yy""#,
+            r#"DATE \@ "d\/M\/yy""#,
+            r#"TIME \@ "M/d/yy""#,
+        ];
+        for instruction in cases {
+            let xml = format!(
+                r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p>
+<w:r><w:t>Before </w:t><w:fldChar w:fldCharType="begin"/><w:instrText>{instruction}</w:instrText>
+<w:fldChar w:fldCharType="separate"/></w:r>
+<w:r><w:rPr><w:b/></w:rPr><w:t>Cached date</w:t></w:r>
+<w:r><w:fldChar w:fldCharType="end"/><w:t> after</w:t></w:r></w:p></w:hdr>"#,
+            );
+            let mut warnings = WarningSink::default();
+            let region = parse_page_region_xml(&xml, &mut warnings).expect("visible text remains");
+            let PageRegionBlock::Paragraph(paragraph) = &region.blocks[0];
+            assert_eq!(inline_text(&paragraph.inlines), "Before Cached date after");
+            assert_eq!(paragraph.inlines[1].marks, [InlineMark::Bold]);
+            assert!(paragraph
+                .inlines
+                .iter()
+                .all(|inline| inline.field.is_none()));
+            assert!(
+                warnings.seen.contains("docx_field_degraded"),
+                "{instruction}"
+            );
+        }
+
+        let xml = r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p>
+<w:fldSimple w:instr="DATE \@&quot;M/d/yy&quot;"><w:r><w:t>Cached date</w:t></w:r>"#;
+        let mut warnings = WarningSink::default();
+        let region = parse_page_region_xml(xml, &mut warnings).expect("visible text remains");
+        let PageRegionBlock::Paragraph(paragraph) = &region.blocks[0];
+        assert_eq!(paragraph.inlines, [Inline::text("Cached date")]);
+        assert!(warnings.seen.contains("docx_field_degraded"));
+    }
+
+    #[test]
+    fn formatted_docx_body_dates_cache_the_document_modified_date() {
+        let fields = [
+            (
+                PageField::DateMdyShort,
+                r" DATE \@&quot;M/d/yy&quot; ",
+                "7/9/24",
+            ),
+            (
+                PageField::DateMdy,
+                r" DATE \@&quot;MM/dd/yyyy&quot; ",
+                "07/09/2024",
+            ),
+            (
+                PageField::DateDmy,
+                r" DATE \@&quot;dd/MM/yyyy&quot; ",
+                "09/07/2024",
+            ),
+            (
+                PageField::DateIso,
+                r" DATE \@&quot;yyyy-MM-dd&quot; ",
+                "2024-07-09",
+            ),
+            (PageField::Date, " DATE ", "1970-01-01"),
+        ];
+        let mut document = Document::new_untitled();
+        document.meta.modified_at = "2024-07-09T12:00:00Z".parse().unwrap();
+        document.sections[0].blocks = vec![Block::Paragraph(Paragraph {
+            bookmark_id: None,
+            style: StyleId::from("body"),
+            format: Default::default(),
+            inlines: fields
+                .iter()
+                .map(|(field, _, _)| Inline::field(*field))
+                .collect(),
+        })];
+
+        let bytes = write_docx_bytes(&document).expect("body should export");
+        let xml = read_zip_text_part(&bytes, DOCUMENT_XML);
+        for (_, instruction, cache) in fields {
+            assert!(xml.contains(&format!(
+                r#"<w:fldSimple w:instr="{instruction}"><w:r><w:t xml:space="preserve">{cache}</w:t></w:r></w:fldSimple>"#
+            )));
+        }
+        let reopened = read_docx_bytes(&bytes).expect("body date fields should reopen");
+        assert!(reopened.warnings.is_empty(), "{:?}", reopened.warnings);
+        assert_eq!(reopened.sections[0].blocks, document.sections[0].blocks);
+    }
+
+    #[test]
+    fn formatted_docx_body_simple_dates_keep_unsupported_and_nested_results() {
+        let bytes = synthetic_docx(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>
+<w:fldSimple w:instr="DATE \@&quot;M/d/yy&quot;"/><w:fldSimple w:instr=" DATE "/>
+<w:fldSimple w:instr="DATE \@&quot;dd MMM yyyy&quot;"><w:r><w:t>28 Dec 2026</w:t></w:r></w:fldSimple>
+<w:fldSimple w:instr="DATE \@&amp;quot;M/d/yy&amp;quot;"><w:r><w:t> entity</w:t></w:r></w:fldSimple>
+<w:fldSimple w:instr="DATE \@&quot;dd/MM/yyyy&quot;" w:fldLock="true"><w:r><w:t> locked</w:t></w:r></w:fldSimple>
+<w:fldSimple w:instr="DATE \@&quot;dd/MM/yyyy&quot;"><w:fldSimple w:instr="PAGE"><w:r><w:rPr><w:i/></w:rPr>
+<w:t> nested</w:t></w:r></w:fldSimple></w:fldSimple><w:r><w:t> after</w:t></w:r></w:p></w:body></w:document>"#,
+            None,
+            None,
+        );
+        let document = read_docx_bytes(&bytes).expect("body should import");
+        let Block::Paragraph(paragraph) = &document.sections[0].blocks[0] else {
+            panic!("body paragraph expected");
+        };
+        assert_eq!(
+            paragraph.inlines,
+            [
+                Inline::field(PageField::DateMdyShort),
+                Inline::field(PageField::Date),
+                Inline::text("28 Dec 2026 entity locked"),
+                Inline {
+                    marks: vec![InlineMark::Italic],
+                    ..Inline::text(" nested")
+                },
+                Inline::text(" after"),
+            ]
+        );
+        assert!(document
+            .warnings
+            .iter()
+            .any(|w| w.code == "docx_field_degraded"));
+    }
+
+    #[test]
     fn page_region_complex_fields_preserve_order_and_common_cached_formatting() {
         let xml = r#"<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p>
 <w:r><w:t xml:space="preserve">Page </w:t></w:r>
@@ -10692,6 +11225,203 @@ mod tests {
             assert!(!warning.message.contains("example.invalid"));
             assert!(!warning.message.contains("C:/"));
         }
+    }
+
+    #[test]
+    fn exports_nested_list_numbering_for_every_docx_level() {
+        let document = Document::new_untitled();
+        let bytes = write_docx_bytes(&document).expect("docx should export numbering templates");
+        let xml = read_zip_text_part(&bytes, NUMBERING_XML);
+        let abstracts: Vec<&str> = xml.split("</w:abstractNum>").take(2).collect();
+        assert_eq!(abstracts.len(), 2);
+
+        for (ordered, abstract_xml) in [false, true].into_iter().zip(abstracts) {
+            let levels: Vec<&str> = abstract_xml.split("</w:lvl>").collect();
+            assert_eq!(levels.len(), usize::from(MAX_DOCX_LIST_LEVEL) + 1);
+            assert!(levels[0].contains(r#"<w:multiLevelType w:val="multilevel"/>"#));
+            for (level, level_xml) in (0..MAX_DOCX_LIST_LEVEL).zip(levels) {
+                let format = if ordered { "decimal" } else { "bullet" };
+                let expected_label = if ordered {
+                    format!("%{}.", level + 1)
+                } else {
+                    "•".to_string()
+                };
+                let indent = u32::from(level + 2) * DOCX_LIST_INDENT_STEP_DXA;
+                assert!(level_xml.contains(&format!(r#"<w:lvl w:ilvl="{level}">"#)));
+                assert!(level_xml.contains(r#"<w:start w:val="1"/>"#));
+                assert!(level_xml.contains(&format!(r#"<w:numFmt w:val="{format}"/>"#)));
+                assert!(level_xml.contains(&format!(r#"<w:lvlText w:val="{expected_label}"/>"#)));
+                assert!(!level_xml.contains("w:lvlRestart"));
+                assert!(level_xml.contains(&format!(r#"<w:tab w:val="num" w:pos="{indent}"/>"#)));
+                assert!(
+                    level_xml.contains(&format!(r#"<w:ind w:left="{indent}" w:hanging="360"/>"#))
+                );
+            }
+        }
+
+        let reopened = read_docx_bytes(&bytes).expect("docx should import without used numbering");
+        assert!(!reopened
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "docx_numbering_part_degraded"));
+    }
+
+    #[test]
+    fn adjacent_nested_docx_lists_round_trip_as_distinct_blocks() {
+        let mut document = Document::new_untitled();
+        let blocks = vec![
+            simple_list(
+                "900w-ordered",
+                &[
+                    (1, "First parent"),
+                    (2, "Nested & visible"),
+                    (1, "Second parent"),
+                ],
+            ),
+            simple_list(
+                "900w-ordered",
+                &[
+                    (1, "New list"),
+                    (2, "Repeated local 1"),
+                    (2, "Second child"),
+                    (3, "Grandchild"),
+                    (4, "Four"),
+                    (5, "Five"),
+                    (6, "Six"),
+                    (7, "Seven"),
+                    (8, "Eight"),
+                    (9, "Last level 李明"),
+                    (1, "Next parent"),
+                    (2, "New parent's first child"),
+                ],
+            ),
+            simple_list(
+                "900w-unordered",
+                &[(1, "First bullet"), (2, "Child"), (1, "Second bullet")],
+            ),
+            simple_list(
+                "900w-unordered",
+                &[(1, "Separate bullet list"), (9, "Deep bullet < >")],
+            ),
+        ];
+        document.sections[0].blocks = blocks.clone();
+
+        for _ in 0..2 {
+            let bytes = write_docx_bytes(&document).expect("docx should export nested lists");
+            validate_docx_package(&bytes, PackageLimits::default())
+                .expect("generated DOCX validates");
+            let xml = read_zip_text_part(&bytes, NUMBERING_XML);
+            for (id, abstract_id) in [(1, 2), (2, 2), (3, 1), (4, 1)] {
+                assert!(xml.contains(&format!(
+                    r#"<w:num w:numId="{id}"><w:abstractNumId w:val="{abstract_id}"/>"#
+                )));
+            }
+            assert_eq!(xml.matches(r#"<w:startOverride w:val="1"/>"#).count(), 2);
+            let document_xml = read_zip_text_part(&bytes, DOCUMENT_XML);
+            let numbering_references: Vec<_> = document_xml
+                .split("<w:numPr>")
+                .skip(1)
+                .map(|properties| properties.split_once("</w:numPr>").unwrap().0)
+                .collect();
+            let mut reference_index = 0;
+            for (list_index, block) in blocks.iter().enumerate() {
+                let Block::List(list) = block else {
+                    panic!("expected a list");
+                };
+                for item in &list.items {
+                    let level = item.level - 1;
+                    let num_id = list_index + 1;
+                    let entry = format!(r#"<w:ilvl w:val="{level}"/><w:numId w:val="{num_id}"/>"#);
+                    assert_eq!(numbering_references[reference_index], entry);
+                    reference_index += 1;
+                }
+            }
+            assert_eq!(numbering_references.len(), reference_index);
+            document = read_docx_bytes(&bytes).expect("docx should import nested lists");
+            assert_eq!(document.sections[0].blocks, blocks);
+        }
+    }
+
+    #[test]
+    fn writer_restart_only_joins_its_matching_base_instance_for_a_child() {
+        let restart = r#"<w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride>"#;
+        let duplicate = restart.repeat(2);
+        for (template, overrides, level, joins) in [
+            (1, restart, 2, true),
+            (1, restart, 1, false),
+            (2, restart, 2, false),
+            (1, "", 2, false),
+            (1, duplicate.as_str(), 2, false),
+            (
+                1,
+                r#"<w:lvlOverride w:ilvl="1"><w:startOverride w:val="1"/></w:lvlOverride>"#,
+                2,
+                false,
+            ),
+            (
+                1,
+                r#"<w:lvlOverride w:ilvl="0"><w:startOverride w:val="5"/></w:lvlOverride>"#,
+                2,
+                false,
+            ),
+            (
+                1,
+                r#"<w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/><w:lvl w:ilvl="0"/></w:lvlOverride>"#,
+                2,
+                false,
+            ),
+        ] {
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="3"/></w:numPr></w:pPr><w:r><w:t>Start</w:t></w:r></w:p>
+<w:p><w:pPr><w:numPr><w:ilvl w:val="{}"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Middle</w:t></w:r></w:p>
+<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Next</w:t></w:r></w:p>
+</w:body></w:document>"#,
+                level - 1
+            );
+            let numbering = format!(
+                r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/></w:lvl></w:abstractNum>
+<w:abstractNum w:abstractNumId="2"><w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/></w:lvl></w:abstractNum>
+<w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num>
+<w:num w:numId="3"><w:abstractNumId w:val="{template}"/>{overrides}</w:num></w:numbering>"#
+            );
+            let bytes = synthetic_docx(&xml, None, Some(&numbering));
+            let doc = read_docx_bytes(&bytes).unwrap();
+            let expected = if joins {
+                vec![simple_list(
+                    "900w-ordered",
+                    &[(1, "Start"), (level, "Middle"), (1, "Next")],
+                )]
+            } else {
+                vec![
+                    simple_list("900w-ordered", &[(1, "Start")]),
+                    simple_list("900w-ordered", &[(level, "Middle"), (1, "Next")]),
+                ]
+            };
+            assert_eq!(
+                doc.sections[0].blocks, expected,
+                "{template} {overrides} {level}"
+            );
+        }
+    }
+
+    fn simple_list(definition_id: &str, entries: &[(u8, &str)]) -> Block {
+        Block::List(ListBlock {
+            definition_id: definition_id.to_string(),
+            items: entries
+                .iter()
+                .map(|(level, text)| ListItem {
+                    level: *level,
+                    blocks: vec![Block::Paragraph(Paragraph {
+                        bookmark_id: None,
+                        style: StyleId::from("body"),
+                        format: ParagraphFormat::default(),
+                        inlines: vec![Inline::text(*text)],
+                    })],
+                })
+                .collect(),
+        })
     }
 
     #[test]
@@ -12483,6 +13213,101 @@ mod tests {
     }
 
     #[test]
+    fn restores_rectangular_docx_image_scale_only_for_generated_or_twip_rounded_dimensions() {
+        let dimensions = Some((3, 2));
+        let (width, height) = (1_216_152, 810_768);
+        let writer_extent = (1_216_025, 810_895);
+        assert_eq!(
+            docx_image_scale_percent((width, height), Some((width, height)), dimensions),
+            Some(133)
+        );
+        assert_eq!(
+            docx_image_scale_percent((width + 1, height - 1), None, dimensions),
+            Some(133)
+        );
+        assert_eq!(
+            docx_image_scale_percent(writer_extent, Some((width, height)), dimensions),
+            Some(133)
+        );
+        assert_eq!(
+            docx_image_scale_percent((width, height + 400), None, dimensions),
+            None
+        );
+        assert_eq!(
+            docx_image_scale_percent((width, height), Some((width, height + 636)), dimensions),
+            None
+        );
+        assert_eq!(
+            docx_image_scale_percent((width, height), None, Some((2, 3))),
+            None
+        );
+        assert_eq!(docx_image_scale_percent((width, height), None, None), None);
+        assert_eq!(
+            docx_image_scale_percent((1_371_600, 1_371_600), None, dimensions),
+            Some(150),
+            "legacy square extent with a rectangular image"
+        );
+        assert_eq!(
+            docx_image_scale_percent((228_600, 14), None, Some((16_384, 1))),
+            Some(25),
+            "minimum scale with the widest supported aspect"
+        );
+    }
+
+    #[test]
+    fn cropped_and_other_unsupported_docx_image_geometry_keeps_default_scale() {
+        for (case, layout, fill, transform, expected_scale) in [
+            ("valid rectangular box", "", "", "", 150),
+            ("zero crop", "", r#"<a:srcRect l="0"/>"#, "", 150),
+            ("cropped source", "", r#"<a:srcRect l="5000"/>"#, "", 100),
+            ("cropped fill", "", r#"<a:fillRect r="5000"/>"#, "", 100),
+            ("tiled fill", "", "<a:tile/>", "", 100),
+            (
+                "rotated transform",
+                "",
+                "",
+                r#"<a:xfrm rot="5400000"><a:ext cx="1371600" cy="914400"/></a:xfrm>"#,
+                100,
+            ),
+            (
+                "conflicting transform",
+                "",
+                "",
+                r#"<a:xfrm><a:ext cx="1371600" cy="1000000"/></a:xfrm>"#,
+                100,
+            ),
+            (
+                "ambiguous extent",
+                r#"<wp:extent cx="1371600" cy="914400"/>"#,
+                "",
+                "",
+                100,
+            ),
+        ] {
+            let bytes = synthetic_docx_with_binary_parts(
+                &format!(
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+<w:body><w:p><w:r><w:drawing><wp:inline><wp:extent cx="1371600" cy="914400"/>{layout}<a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rImg1"/>{fill}</pic:blipFill><pic:spPr>{transform}</pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p></w:body></w:document>"#
+                ),
+                Some(
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/>
+</Relationships>"#,
+                ),
+                None,
+                &[],
+                &[("word/media/image1.png", LANDSCAPE_PNG)],
+            );
+            let document = read_docx_bytes(&bytes).expect("import raster image with geometry");
+            let [Block::Image(image)] = document.sections[0].blocks.as_slice() else {
+                panic!("expected one raster image for {case}");
+            };
+            assert_eq!(image.presentation.scale_percent, expected_scale, "{case}");
+            assert_eq!(document.assets[&image.asset_id].bytes, LANDSCAPE_PNG);
+        }
+    }
+
+    #[test]
     fn imports_docx_image_alignment_for_single_image_paragraph() {
         for (case, jc, expected) in [
             ("left", "left", ImageAlignment::Left),
@@ -12787,6 +13612,10 @@ mod tests {
                 false,
             ),
             (r#"<w:jc w:val="right"/>"#, false),
+            (
+                r#"<w:spacing w:before="80" w:after="120"/><w:jc w:val="right"/>"#,
+                false,
+            ),
         ] {
             let xml = format!(
                 r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><w:body>
@@ -12955,6 +13784,85 @@ mod tests {
         assert!(document_xml.contains("Visible caption"));
         assert_eq!(media, SAMPLE_PNG);
     }
+
+    #[test]
+    fn exports_and_reimports_rectangular_docx_images_with_proportional_extents() {
+        for (case, png, scale, (width, height), alignment, side) in [
+            (
+                "landscape",
+                LANDSCAPE_PNG,
+                125,
+                (1_143_000, 762_000),
+                ImageAlignment::Left,
+                "left",
+            ),
+            (
+                "portrait",
+                PORTRAIT_PNG,
+                150,
+                (914_400, 1_371_600),
+                ImageAlignment::Right,
+                "right",
+            ),
+        ] {
+            let mut document = Document::new_untitled();
+            document.assets.insert(
+                "image.png".to_string(),
+                AssetRef {
+                    id: "image.png".to_string(),
+                    media_type: "image/png".to_string(),
+                    byte_len: png.len(),
+                    bytes: png.to_vec(),
+                    original_name: None,
+                },
+            );
+            let presentation = ImagePresentation {
+                alignment,
+                scale_percent: scale,
+                caption: Some("Rectangular image caption".to_string()),
+            };
+            document.sections[0].blocks = vec![Block::Image(ImageBlock {
+                asset_id: "image.png".to_string(),
+                presentation: presentation.clone(),
+                alt_text: Some("Synthetic colored raster".to_string()),
+            })];
+
+            let bytes = write_docx_bytes(&document).expect("export rectangular image");
+            let xml = read_zip_text_part(&bytes, DOCUMENT_XML);
+            assert_eq!(
+                xml.matches(&format!(r#"<w:jc w:val="{side}"/>"#)).count(),
+                2,
+                "{case} image and caption must share alignment"
+            );
+            for tag in ["wp:extent", "a:ext"] {
+                assert!(
+                    xml.contains(&format!(r#"<{tag} cx="{width}" cy="{height}"/>"#)),
+                    "{case}: proportional {tag}"
+                );
+            }
+            let reopened = read_docx_bytes(&bytes).expect("reopen rectangular image");
+            let [Block::Image(image)] = reopened.sections[0].blocks.as_slice() else {
+                panic!("expected one captioned image for {case}");
+            };
+            assert_eq!(image.presentation, presentation, "{case}");
+            assert_eq!(image.alt_text.as_deref(), Some("Synthetic colored raster"));
+            assert_eq!(reopened.assets[&image.asset_id].bytes, png);
+            assert!(reopened.warnings.is_empty(), "{:?}", reopened.warnings);
+        }
+    }
+
+    const LANDSCAPE_PNG: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 3, 0, 0, 0, 2, 8, 2,
+        0, 0, 0, 18, 22, 241, 77, 0, 0, 0, 28, 73, 68, 65, 84, 120, 218, 99, 56, 161, 109, 243, 85,
+        59, 84, 73, 59, 143, 225, 68, 82, 252, 215, 164, 10, 165, 164, 137, 0, 76, 213, 7, 205,
+        168, 65, 255, 10, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    const PORTRAIT_PNG: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 3, 8, 2,
+        0, 0, 0, 54, 136, 73, 214, 0, 0, 0, 30, 73, 68, 65, 84, 120, 218, 99, 56, 161, 109, 243,
+        85, 59, 148, 225, 68, 82, 252, 215, 164, 10, 134, 19, 51, 155, 190, 206, 156, 13, 0, 97, 8,
+        10, 9, 111, 175, 46, 243, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
 
     #[test]
     fn clamps_docx_image_extent_export_to_local_scale_range() {

@@ -11,7 +11,15 @@ export interface Inline {
   tracked_change?: TrackedChange | null;
 }
 
-export type PageField = 'page_number' | 'page_count' | 'date';
+export const formattedDateFields = [
+  { field: 'date_mdy_short', pattern: 'M/d/yy' },
+  { field: 'date_mdy', pattern: 'MM/dd/yyyy' },
+  { field: 'date_dmy', pattern: 'dd/MM/yyyy' },
+  { field: 'date_iso', pattern: 'yyyy-MM-dd' }
+] as const;
+
+export type DatePageField = 'date' | (typeof formattedDateFields)[number]['field'];
+export type PageField = 'page_number' | 'page_count' | DatePageField;
 export type NoteKind = 'footnote' | 'endnote';
 
 export interface InlineNoteReference {
@@ -495,8 +503,28 @@ export type DocumentCommand =
 export const pageFieldTokens: Record<PageField, string> = {
   page_number: '{{page_number}}',
   page_count: '{{page_count}}',
-  date: '{{date}}'
+  date: '{{date}}',
+  date_mdy_short: '{{date_mdy_short}}',
+  date_mdy: '{{date_mdy}}',
+  date_dmy: '{{date_dmy}}',
+  date_iso: '{{date_iso}}'
 };
+
+const pageFieldFallbacks: Record<PageField, string> = {
+  page_number: '1',
+  page_count: '1',
+  date: '1970-01-01',
+  date_mdy_short: '1/1/70',
+  date_mdy: '01/01/1970',
+  date_dmy: '01/01/1970',
+  date_iso: '1970-01-01'
+};
+
+const pageFieldTokenPattern = new RegExp(`\\{\\{(${Object.keys(pageFieldTokens).join('|')})\\}\\}`, 'g');
+
+export function pageFieldFallbackText(field: PageField): string {
+  return pageFieldFallbacks[field] ?? '';
+}
 
 export function documentToText(document: DocumentState): string {
   const blocks: Block[] = [];
@@ -1397,44 +1425,34 @@ function inlineToPlainText(inline: Inline): string {
   if (reference) {
     return reference.label;
   }
-  if (inline.field === 'page_number' || inline.field === 'page_count') {
-    return '1';
+  if (inline.field && inline.field !== 'page_number' && inline.field !== 'page_count') {
+    return inlineToTokenText(inline);
   }
-  if (inline.field === 'date') {
-    return pageFieldTokens.date;
-  }
-  return inline.text;
+  return inline.field ? (pageFieldFallbackText(inline.field) || inline.text) : inline.text;
 }
 
 function inlineToTokenText(inline: Inline): string {
-  return inline.field ? pageFieldTokens[inline.field] : inline.text;
+  return inline.field ? (pageFieldTokens[inline.field] ?? inline.text) : inline.text;
 }
 
 function parsePageFieldTokens(text: string): Inline[] {
-  const tokenPattern = /(\{\{page_number\}\}|\{\{page_count\}\}|\{\{date\}\})/g;
   const inlines: Inline[] = [];
   let offset = 0;
-  for (const match of text.matchAll(tokenPattern)) {
+  for (const match of text.matchAll(pageFieldTokenPattern)) {
     if (match.index === undefined) {
       continue;
     }
     if (match.index > offset) {
       inlines.push({ text: text.slice(offset, match.index), marks: [], link: null });
     }
-    const field = pageFieldFromToken(match[0]);
-    if (field) {
-      inlines.push({ text: field === 'date' ? '1970-01-01' : '1', marks: [], link: null, field });
-    }
+    const field = match[1] as PageField;
+    inlines.push({ text: pageFieldFallbackText(field), marks: [], link: null, field });
     offset = match.index + match[0].length;
   }
   if (offset < text.length) {
     inlines.push({ text: text.slice(offset), marks: [], link: null });
   }
   return inlines;
-}
-
-function pageFieldFromToken(token: string): PageField | undefined {
-  return Object.entries(pageFieldTokens).find(([, value]) => value === token)?.[0] as PageField | undefined;
 }
 
 function isEditableTableBlock(block: TableBlock): boolean {

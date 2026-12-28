@@ -13,13 +13,15 @@ import {
   documentToEditorDoc,
   documentToText,
   editorDocToWordCoreBlocks,
+  formattedDateFields,
   nextNoteLabelInDocument,
   noteSummariesInDocument,
   pageFieldTokens,
   pageRegionTextToBlocks,
   pageRegionToText,
   trackedChangesInDocument,
-  type DocumentState
+  type DocumentState,
+  type PageRegion
 } from './documentProjection';
 
 it('round-trips edits to a Rust-serialized untitled document with omitted style properties', () => {
@@ -237,6 +239,49 @@ describe('documentToText', () => {
       }
     ]);
     expect(pageRegionToText({ blocks })).toBe(`Page ${pageFieldTokens.page_number} of ${pageFieldTokens.page_count}\n${pageFieldTokens.date}`);
+  });
+
+  it.each([
+    { field: 'date_mdy_short', pattern: 'M/d/yy', fallback: '1/1/70' },
+    { field: 'date_mdy', pattern: 'MM/dd/yyyy', fallback: '01/01/1970' },
+    { field: 'date_dmy', pattern: 'dd/MM/yyyy', fallback: '01/01/1970' },
+    { field: 'date_iso', pattern: 'yyyy-MM-dd', fallback: '1970-01-01' }
+  ] as const)('preserves the $pattern field while surrounding header or footer text changes', ({ field, pattern, fallback }) => {
+    const region: PageRegion = {
+      blocks: [{
+        type: 'Paragraph',
+        value: { inlines: [{ text: 'Before ' }, { text: 'Imported cached date', field }, { text: ' after' }] }
+      }]
+    };
+
+    expect(formattedDateFields).toContainEqual({ field, pattern });
+    const text = pageRegionToText(region);
+    expect(text).toBe(`Before {{${field}}} after`);
+    const edited = text.replace('Before', 'New prefix').replace('after', 'new suffix');
+    const blocks = pageRegionTextToBlocks(edited);
+
+    expect(blocks).toEqual([{
+      type: 'Paragraph',
+      value: {
+        inlines: [
+          { text: 'New prefix ', marks: [], link: null },
+          { text: fallback, marks: [], link: null, field },
+          { text: ' new suffix', marks: [], link: null }
+        ]
+      }
+    }]);
+    expect(pageRegionToText({ blocks })).toBe(edited);
+    expect(documentToText({ meta: { title: 'Body date' }, sections: [{ blocks }] })).toBe(edited);
+  });
+
+  it('only treats supported date patterns as fields', () => {
+    const text = '{{date_long}} {{date:MMM d, yyyy}} {{date}}';
+    const blocks = pageRegionTextToBlocks(text);
+    expect(blocks[0].value.inlines).toEqual([
+      { text: '{{date_long}} {{date:MMM d, yyyy}} ', marks: [], link: null },
+      { text: '1970-01-01', field: 'date', marks: [], link: null }
+    ]);
+    expect(pageRegionToText({ blocks })).toBe(text);
   });
 
   it('warns when imported page regions are read-only', () => {

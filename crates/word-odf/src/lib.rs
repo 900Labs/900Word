@@ -1,21 +1,23 @@
-use jiff::{tz::Offset, Timestamp};
+use jiff::{civil::Date, tz::Offset, Timestamp};
 use quick_xml::events::{BytesStart, Event};
-use quick_xml::{Reader, XmlVersion};
+use quick_xml::name::{Namespace, QName, ResolveResult};
+use quick_xml::{NsReader, Reader, XmlVersion};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::io::{Cursor, Read, Write};
 use thiserror::Error;
 use word_core::{
     jpeg_dimensions, normalize_comment_author, sanitize_table_cell_background_color,
-    sanitize_table_column_widths, validate_comment_body, validate_comment_id, validate_note_body,
-    validate_note_id, validate_note_label, validate_note_reference, validate_tracked_change_id,
-    AssetRef, Block, CommentThread, Document, DocumentWarning, Heading, ImageAlignment, ImageBlock,
-    ImagePresentation, Inline, InlineMark, InlineNoteReference, InlineStyle, ListBlock,
-    ListDefinition, ListItem, Note, NoteKind, PageField, PageRegion, PageRegionBlock,
-    PageRegionKind, PageRegionParagraph, PageRegions, PageSetup, Paragraph, ParagraphAlignment,
-    ParagraphFormat, Section, Style, StyleId, StyleKind, Table, TableCell, TableCellBorder,
-    TableCellPresentation, TableOfContents, TableOfContentsEntry, TableRow, TrackChangesState,
-    TrackedChange, TrackedChangeKind, MAX_TABLE_WIDTH_COLUMNS,
+    sanitize_table_column_widths, scaled_image_extents_emu, validate_comment_body,
+    validate_comment_id, validate_note_body, validate_note_id, validate_note_label,
+    validate_note_reference, validate_tracked_change_id, AssetRef, Block, CommentThread, Document,
+    DocumentWarning, Heading, ImageAlignment, ImageBlock, ImagePresentation, Inline, InlineMark,
+    InlineNoteReference, InlineStyle, ListBlock, ListDefinition, ListItem, Note, NoteKind,
+    PageField, PageRegion, PageRegionBlock, PageRegionKind, PageRegionParagraph, PageRegions,
+    PageSetup, Paragraph, ParagraphAlignment, ParagraphFormat, Section, Style, StyleId, StyleKind,
+    Table, TableCell, TableCellBorder, TableCellPresentation, TableOfContents,
+    TableOfContentsEntry, TableRow, TrackChangesState, TrackedChange, TrackedChangeKind,
+    MAX_TABLE_WIDTH_COLUMNS,
 };
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -25,7 +27,80 @@ const TEXT_STYLE_PREFIX: &str = "900w";
 const PARAGRAPH_STYLE_PREFIX: &str = "900wp";
 const ORDERED_LIST_STYLE: &str = "900w-ordered";
 const UNORDERED_LIST_STYLE: &str = "900w-unordered";
+const MAX_LIST_LEVEL: u8 = 8;
 const IMAGE_PARAGRAPH_STYLE: &str = "900w-image";
+const IMAGE_ALIGNMENT_STYLES: [(ImageAlignment, ParagraphAlignment, &str); 3] = [
+    (
+        ImageAlignment::Left,
+        ParagraphAlignment::Left,
+        "900w-image-left",
+    ),
+    (
+        ImageAlignment::Center,
+        ParagraphAlignment::Center,
+        "900w-image-center",
+    ),
+    (
+        ImageAlignment::Right,
+        ParagraphAlignment::Right,
+        "900w-image-right",
+    ),
+];
+type ImagePixelDimensions<'a> = BTreeMap<&'a str, (u32, u32)>;
+struct DateStyle {
+    field: PageField,
+    name: &'static str,
+    components: [&'static str; 3],
+    separator: char,
+    width: &'static str,
+}
+
+const DATE_STYLES: [DateStyle; 4] = [
+    DateStyle {
+        field: PageField::DateMdyShort,
+        name: "900w-date-mdy-short",
+        components: ["month", "day", "year"],
+        separator: '/',
+        width: "short",
+    },
+    DateStyle {
+        field: PageField::DateMdy,
+        name: "900w-date-mdy",
+        components: ["month", "day", "year"],
+        separator: '/',
+        width: "long",
+    },
+    DateStyle {
+        field: PageField::DateDmy,
+        name: "900w-date-dmy",
+        components: ["day", "month", "year"],
+        separator: '/',
+        width: "long",
+    },
+    DateStyle {
+        field: PageField::DateIso,
+        name: "900w-date-iso",
+        components: ["year", "month", "day"],
+        separator: '-',
+        width: "long",
+    },
+];
+const OFFICE_NAMESPACE: Namespace<'static> =
+    Namespace(b"urn:oasis:names:tc:opendocument:xmlns:office:1.0");
+const STYLE_NAMESPACE: Namespace<'static> =
+    Namespace(b"urn:oasis:names:tc:opendocument:xmlns:style:1.0");
+const NUMBER_NAMESPACE: Namespace<'static> =
+    Namespace(b"urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0");
+
+#[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
+enum DateStyleMatch {
+    #[default]
+    Missing,
+    Native,
+    Conflict,
+}
+
+type DateStyleMatches = [DateStyleMatch; DATE_STYLES.len()];
 const TOC_PARAGRAPH_STYLE: &str = "900w-toc";
 const PAGE_LAYOUT_STYLE: &str = "900w-page-layout";
 const MASTER_PAGE_STYLE: &str = "Standard";
@@ -139,10 +214,13 @@ pub fn write_odt_bytes_with_limits(
     validate_entry_count(5 + assets.len(), limits)?;
     let mut expanded_size = 0;
     let mut pictures = Vec::with_capacity(assets.len());
+    let mut image_dimensions = BTreeMap::new();
     for asset in assets {
         let path = asset_package_path(asset)?;
         account_entry_size(&path, asset.bytes.len() as u64, &mut expanded_size, limits)?;
-        validate_image_asset(asset)?;
+        if let Some(dimensions) = validate_image_asset(asset)? {
+            image_dimensions.insert(asset.id.as_str(), dimensions);
+        }
         pictures.push((path, asset));
     }
 
@@ -168,10 +246,13 @@ pub fn write_odt_bytes_with_limits(
         writer.write_all(xml.as_bytes())?;
         Ok(())
     };
-    write_xml("content.xml", render_content_xml(document)?)?;
+    write_xml(
+        "content.xml",
+        render_content_xml(document, &image_dimensions)?,
+    )?;
     write_xml("meta.xml", render_meta_xml(document))?;
     write_xml("styles.xml", render_styles_xml(document))?;
-    write_xml("META-INF/manifest.xml", render_manifest_xml(document)?)?;
+    write_xml("META-INF/manifest.xml", render_manifest_xml(&pictures))?;
 
     let compressed = deflated_options();
     for (path, asset) in pictures {
@@ -530,11 +611,14 @@ fn validate_xml_preflight(
     Ok(())
 }
 
-fn render_content_xml(document: &Document) -> Result<String, OdtError> {
+fn render_content_xml(
+    document: &Document,
+    image_dimensions: &ImagePixelDimensions<'_>,
+) -> Result<String, OdtError> {
     let mut body = String::new();
     for section in &document.sections {
         for block in &section.blocks {
-            render_block(block, document, &mut body)?;
+            render_block(block, document, image_dimensions, &mut body)?;
         }
     }
 
@@ -545,6 +629,7 @@ fn render_content_xml(document: &Document) -> Result<String, OdtError> {
          xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" \
          xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" \
          xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\" \
+         xmlns:number=\"urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0\" \
          xmlns:fo=\"urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0\" \
          xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" \
          xmlns:draw=\"urn:oasis:names:tc:opendocument:xmlns:drawing:1.0\" \
@@ -568,19 +653,26 @@ fn render_automatic_styles(document: &Document) -> String {
         .map(|section| &section.page)
         .unwrap_or(&default_page);
     output.push_str(&render_page_layout_style(page));
+    render_date_styles(&mut output);
+    render_list_style(UNORDERED_LIST_STYLE, false, &mut output);
+    render_list_style(ORDERED_LIST_STYLE, true, &mut output);
     output.push_str(
-        "<text:list-style style:name=\"900w-unordered\">\
-         <text:list-level-style-bullet text:level=\"1\" text:bullet-char=\"&#8226;\"/>\
-         </text:list-style>\
-         <text:list-style style:name=\"900w-ordered\">\
-         <text:list-level-style-number text:level=\"1\" style:num-format=\"1\"/>\
-         </text:list-style>\
-         <style:style style:name=\"900w-image\" style:family=\"paragraph\"/>\
+        "<style:style style:name=\"900w-image\" style:family=\"paragraph\"/>\
          <style:style style:name=\"900w-toc\" style:family=\"paragraph\"/>",
     );
+    for (_, alignment, name) in IMAGE_ALIGNMENT_STYLES {
+        let format = ParagraphFormat {
+            alignment: Some(alignment),
+            ..ParagraphFormat::default()
+        };
+        output.push_str(&render_paragraph_style(name, None, Some(&format)));
+    }
 
     for style in document.styles.values() {
-        if style.kind == StyleKind::Paragraph && safe_style_name(style.id.as_str()) {
+        if style.kind == StyleKind::Paragraph
+            && safe_style_name(style.id.as_str())
+            && !is_image_paragraph_style(style.id.as_str())
+        {
             output.push_str(&render_paragraph_style(
                 style.id.as_str(),
                 Some(&style.name),
@@ -726,7 +818,12 @@ fn render_text_style(name: &str) -> String {
     )
 }
 
-fn render_block(block: &Block, document: &Document, output: &mut String) -> Result<(), OdtError> {
+fn render_block(
+    block: &Block,
+    document: &Document,
+    image_dimensions: &ImagePixelDimensions<'_>,
+    output: &mut String,
+) -> Result<(), OdtError> {
     match block {
         Block::Paragraph(paragraph) => {
             let style_name = if paragraph.format.is_default() {
@@ -739,7 +836,12 @@ fn render_block(block: &Block, document: &Document, output: &mut String) -> Resu
                 escape_xml(&style_name),
             ));
             render_bookmark(paragraph.bookmark_id.as_deref(), output);
-            render_inlines(&paragraph.inlines, Some(document), output);
+            render_inlines(
+                &paragraph.inlines,
+                Some(document),
+                document.meta.modified_date(),
+                output,
+            );
             output.push_str("</text:p>");
         }
         Block::Heading(heading) => {
@@ -748,15 +850,25 @@ fn render_block(block: &Block, document: &Document, output: &mut String) -> Resu
                 heading.level.clamp(1, 6),
             ));
             render_bookmark(heading.bookmark_id.as_deref(), output);
-            render_inlines(&heading.inlines, Some(document), output);
+            render_inlines(
+                &heading.inlines,
+                Some(document),
+                document.meta.modified_date(),
+                output,
+            );
             output.push_str("</text:h>");
         }
         Block::TableOfContents(table_of_contents) => {
             render_table_of_contents(table_of_contents, output);
         }
-        Block::List(list) => render_list(list, document, output)?,
-        Block::Table(table) => render_table(table, document, output)?,
-        Block::Image(image) => render_image(image, document, output)?,
+        Block::List(list) => render_list(list, document, image_dimensions, output)?,
+        Block::Table(table) => render_table(table, document, image_dimensions, output)?,
+        Block::Image(image) => render_image(
+            image,
+            document,
+            image_dimensions.get(image.asset_id.as_str()).copied(),
+            output,
+        )?,
         Block::PageBreak => {
             output.push_str("<text:soft-page-break/>");
         }
@@ -795,7 +907,33 @@ fn render_table_of_contents(table_of_contents: &TableOfContents, output: &mut St
     output.push_str("</text:p>");
 }
 
-fn render_list(list: &ListBlock, document: &Document, output: &mut String) -> Result<(), OdtError> {
+fn render_list_style(name: &str, ordered: bool, output: &mut String) {
+    let (element, marker) = if ordered {
+        ("number", r#"style:num-format="1" style:num-suffix=".""#)
+    } else {
+        ("bullet", r#"text:bullet-char="&#8226;""#)
+    };
+    output.push_str(&format!("<text:list-style style:name=\"{name}\">"));
+    for level in 1..=MAX_LIST_LEVEL {
+        let indent_mm = level * 6;
+        output.push_str(&format!(
+            "<text:list-level-style-{element} text:level=\"{level}\" {marker}>\
+             <style:list-level-properties text:list-level-position-and-space-mode=\"label-alignment\">\
+             <style:list-level-label-alignment text:label-followed-by=\"listtab\" \
+             text:list-tab-stop-position=\"{indent_mm}mm\" fo:margin-left=\"{indent_mm}mm\" \
+             fo:text-indent=\"-6mm\"/>\
+             </style:list-level-properties></text:list-level-style-{element}>",
+        ));
+    }
+    output.push_str("</text:list-style>");
+}
+
+fn render_list(
+    list: &ListBlock,
+    document: &Document,
+    image_dimensions: &ImagePixelDimensions<'_>,
+    output: &mut String,
+) -> Result<(), OdtError> {
     let ordered = document
         .lists
         .get(&list.definition_id)
@@ -808,24 +946,65 @@ fn render_list(list: &ListBlock, document: &Document, output: &mut String) -> Re
     };
 
     output.push_str(&format!(
-        "<text:list text:style-name=\"{}\">",
-        escape_xml(style_name)
+        "<text:list text:style-name=\"{style_name}\" word900:flat-list=\"true\">"
     ));
-    for item in &list.items {
-        output.push_str(&format!(
-            "<text:list-item text:level=\"{}\">",
-            item.level.clamp(1, 8)
-        ));
-        for block in &item.blocks {
-            render_block(block, document, output)?;
-        }
-        output.push_str("</text:list-item>");
-    }
+    render_list_items(
+        &mut list.items.iter().peekable(),
+        1,
+        1,
+        document,
+        image_dimensions,
+        output,
+    )?;
     output.push_str("</text:list>");
     Ok(())
 }
 
-fn render_table(table: &Table, document: &Document, output: &mut String) -> Result<(), OdtError> {
+fn render_list_items(
+    items: &mut std::iter::Peekable<std::slice::Iter<'_, ListItem>>,
+    min_level: u8,
+    depth: u8,
+    document: &Document,
+    image_dimensions: &ImagePixelDimensions<'_>,
+    output: &mut String,
+) -> Result<(), OdtError> {
+    while let Some(item) = items.next_if(|item| item.level.clamp(1, MAX_LIST_LEVEL) >= min_level) {
+        let level = item.level.clamp(1, MAX_LIST_LEVEL);
+        if level == depth {
+            output.push_str("<text:list-item>");
+        } else {
+            // A jump can be rendered under the nearest parent without creating empty list items.
+            output.push_str(&format!("<text:list-item word900:list-level=\"{level}\">"));
+        }
+        for block in &item.blocks {
+            render_block(block, document, image_dimensions, output)?;
+        }
+        if items
+            .peek()
+            .is_some_and(|next| next.level.clamp(1, MAX_LIST_LEVEL) > level)
+        {
+            output.push_str("<text:list word900:list-continuation=\"true\">");
+            render_list_items(
+                items,
+                level + 1,
+                depth + 1,
+                document,
+                image_dimensions,
+                output,
+            )?;
+            output.push_str("</text:list>");
+        }
+        output.push_str("</text:list-item>");
+    }
+    Ok(())
+}
+
+fn render_table(
+    table: &Table,
+    document: &Document,
+    image_dimensions: &ImagePixelDimensions<'_>,
+    output: &mut String,
+) -> Result<(), OdtError> {
     let widths = table.sanitized_column_widths();
     output.push_str("<table:table");
     if let Some(widths) = &widths {
@@ -856,7 +1035,7 @@ fn render_table(table: &Table, document: &Document, output: &mut String) -> Resu
             output.push_str(&table_cell_presentation_attrs(&cell.presentation));
             output.push('>');
             for block in &cell.blocks {
-                render_block(block, document, output)?;
+                render_block(block, document, image_dimensions, output)?;
             }
             output.push_str("</table:table-cell>");
         }
@@ -943,6 +1122,7 @@ fn table_cell_border_name(border: TableCellBorder) -> &'static str {
 fn render_image(
     image: &ImageBlock,
     document: &Document,
+    dimensions: Option<(u32, u32)>,
     output: &mut String,
 ) -> Result<(), OdtError> {
     let asset = document
@@ -959,19 +1139,28 @@ fn render_image(
         .as_deref()
         .filter(|caption| !caption.trim().is_empty());
     let caption_attr = caption
-        .map(|caption| format!(" word900:caption=\"{}\"", escape_xml(caption)))
+        .map(|caption| format!(" word900:caption=\"{}\"", escape_xml_attribute(caption)))
         .unwrap_or_default();
     let visible_caption_attr = caption
         .map(|_| " word900:visible-caption=\"true\"")
         .unwrap_or_default();
     let scale = image.presentation.scale_percent.clamp(25, 200);
+    let style_name = IMAGE_ALIGNMENT_STYLES
+        .iter()
+        .find(|(alignment, _, _)| *alignment == image.presentation.alignment)
+        .map_or(IMAGE_PARAGRAPH_STYLE, |(_, _, name)| *name);
+    let (width, height) = scaled_image_extents_emu(dimensions, scale);
+    let width_inches = f64::from(width) / 914_400.0;
+    let height_inches = f64::from(height) / 914_400.0;
     output.push_str(&format!(
-        "<text:p text:style-name=\"{IMAGE_PARAGRAPH_STYLE}\"{visible_caption_attr}>\
-         <draw:frame draw:name=\"{}\" svg:title=\"{}\" word900:alignment=\"{}\" word900:scale-percent=\"{}\"{}>\
+        "<text:p text:style-name=\"{style_name}\"{visible_caption_attr}>\
+         <draw:frame draw:name=\"{}\" svg:title=\"{}\" text:anchor-type=\"as-char\" \
+         svg:width=\"{width_inches:.6}in\" svg:height=\"{height_inches:.6}in\" \
+         word900:alignment=\"{}\" word900:scale-percent=\"{}\"{}>\
          <draw:image xlink:href=\"{}\" xlink:type=\"simple\" xlink:show=\"embed\" xlink:actuate=\"onLoad\"/>\
          </draw:frame>",
         escape_xml(&image.asset_id),
-        escape_xml(alt),
+        escape_xml_attribute(alt),
         image_alignment_name(image.presentation.alignment),
         scale,
         caption_attr,
@@ -980,7 +1169,7 @@ fn render_image(
     if let Some(caption) = caption {
         for line in caption.split('\n') {
             output.push_str("<text:line-break/>");
-            output.push_str(&escape_xml(line));
+            output.push_str(&escape_xml(line).replace('\r', "&#13;"));
         }
     }
     output.push_str("</text:p>");
@@ -1004,7 +1193,19 @@ fn image_alignment_name(alignment: ImageAlignment) -> &'static str {
     }
 }
 
-fn render_inlines(inlines: &[Inline], document: Option<&Document>, output: &mut String) {
+fn is_image_paragraph_style(name: &str) -> bool {
+    name == IMAGE_PARAGRAPH_STYLE
+        || IMAGE_ALIGNMENT_STYLES
+            .iter()
+            .any(|(_, _, style)| *style == name)
+}
+
+fn render_inlines(
+    inlines: &[Inline],
+    document: Option<&Document>,
+    modified_date: Date,
+    output: &mut String,
+) {
     let mut active_comments: Vec<String> = Vec::new();
     for inline in inlines {
         let next_comments = inline_comment_ids(inline, document);
@@ -1016,11 +1217,16 @@ fn render_inlines(inlines: &[Inline], document: Option<&Document>, output: &mut 
             continue;
         }
 
-        if let Some(field) = inline.field {
-            output.push_str(&render_page_field(field, &inline.text));
-            continue;
-        }
-        let mut rendered = escape_xml(&inline.text);
+        let mut rendered = if let Some(field) = inline.field {
+            let rendered = render_page_field(field, &inline.text, modified_date);
+            if field.date_pattern().is_none() {
+                output.push_str(&rendered);
+                continue;
+            }
+            rendered
+        } else {
+            escape_xml(&inline.text)
+        };
         let style_name = text_style_name(&inline.marks, &inline.style);
         let span_attrs = inline_span_attrs(style_name.as_deref(), inline.tracked_change.as_ref());
         if !span_attrs.is_empty() {
@@ -1185,7 +1391,163 @@ fn render_annotation_start(comment: &CommentThread) -> String {
     )
 }
 
-fn render_page_field(field: PageField, fallback: &str) -> String {
+fn render_date_styles(output: &mut String) {
+    for style in &DATE_STYLES {
+        render_date_style(style, output);
+    }
+}
+
+fn render_date_style(style: &DateStyle, output: &mut String) {
+    output.push_str(&format!(
+        "<number:date-style style:name=\"{}\" number:format-source=\"fixed\" number:automatic-order=\"false\">",
+        style.name,
+    ));
+    for (index, component) in style.components.into_iter().enumerate() {
+        if index > 0 {
+            output.push_str(&format!("<number:text>{}</number:text>", style.separator));
+        }
+        output.push_str(&format!(
+            "<number:{component} number:style=\"{}\"/>",
+            style.width
+        ));
+    }
+    output.push_str("</number:date-style>");
+}
+
+fn scan_native_date_styles(xml: &str, part: &str) -> Result<DateStyleMatches, OdtError> {
+    let mut matches = DateStyleMatches::default();
+    if !DATE_STYLES.iter().any(|style| xml.contains(style.name)) {
+        return Ok(matches);
+    }
+
+    // The package preflight already checked XML size, depth and entity declarations.
+    // Inspect only direct definitions in the part's style containers.
+    let mut reader = NsReader::from_str(xml);
+    let mut depth = 0_usize;
+    loop {
+        let offset = reader.buffer_position() as usize;
+        let (start, empty) = match reader.read_event().map_err(|err| xml_error(part, err))? {
+            Event::Start(start) => (start, false),
+            Event::Empty(start) => (start, true),
+            Event::End(_) => {
+                depth = depth.saturating_sub(1);
+                continue;
+            }
+            Event::Eof => return Ok(matches),
+            _ => continue,
+        };
+        let (ns, local) = reader.resolver().resolve_element(start.name());
+        if depth == 1
+            && ns == ResolveResult::Bound(OFFICE_NAMESPACE)
+            && matches!(local.as_ref(), b"body" | b"master-styles")
+        {
+            return Ok(matches);
+        }
+        if depth == 0
+            || (depth == 1
+                && ns == ResolveResult::Bound(OFFICE_NAMESPACE)
+                && matches!(local.as_ref(), b"styles" | b"automatic-styles"))
+        {
+            if !empty {
+                depth += 1;
+            }
+            continue;
+        }
+
+        let is_date = ns == ResolveResult::Bound(NUMBER_NAMESPACE)
+            && local.as_ref() == b"date-style"
+            && reader.resolver().resolve_attribute(QName(b"style:name")).0
+                == ResolveResult::Bound(STYLE_NAMESPACE);
+        let slot = if depth == 2 && ns == ResolveResult::Bound(NUMBER_NAMESPACE) {
+            date_style_definition_slot(&start, reader.resolver(), part)?
+        } else {
+            None
+        };
+        if !empty {
+            reader
+                .read_to_end(start.name())
+                .map_err(|err| xml_error(part, err))?;
+        }
+        if let Some(slot) = slot {
+            // Trust the exact native definition and reject duplicate uses of its name.
+            if is_date && matches[slot] == DateStyleMatch::Missing {
+                let mut expected = String::new();
+                render_date_style(&DATE_STYLES[slot], &mut expected);
+                let definition = &xml.as_bytes()[offset..reader.buffer_position() as usize];
+                if definition == expected.as_bytes() {
+                    matches[slot] = DateStyleMatch::Native;
+                    continue;
+                }
+            }
+            matches[slot] = DateStyleMatch::Conflict;
+        }
+    }
+}
+
+fn date_style_definition_slot(
+    start: &BytesStart<'_>,
+    resolver: &quick_xml::name::NamespaceResolver,
+    part: &str,
+) -> Result<Option<usize>, OdtError> {
+    for attribute in start.attributes().with_checks(true) {
+        let attribute = attribute.map_err(|err| xml_error(part, err))?;
+        let (ns, local) = resolver.resolve_attribute(attribute.key);
+        if ns == ResolveResult::Bound(STYLE_NAMESPACE) && local.as_ref() == b"name" {
+            let name = attribute
+                .decoded_and_normalized_value(XmlVersion::Implicit1_0, start.decoder())
+                .map_err(|err| xml_error(part, err))?;
+            return Ok(DATE_STYLES.iter().position(|style| style.name == name));
+        }
+    }
+    Ok(None)
+}
+
+fn parse_date_field(
+    start: &BytesStart<'_>,
+    styles: &DateStyleMatches,
+    warnings: &mut Vec<DocumentWarning>,
+) -> Result<Option<PageField>, OdtError> {
+    if matches!(attr_value(start, b"fixed")?.as_deref(), Some("true" | "1"))
+        || attr_value(start, b"date-adjust")?.is_some()
+    {
+        // Keep the displayed value for fixed or offset dates.
+        return Ok(None);
+    }
+
+    let Some(style_name) = attr_value(start, b"data-style-name")? else {
+        return Ok(Some(PageField::Date));
+    };
+    if let Some(slot) = DATE_STYLES
+        .iter()
+        .position(|style| style.name == style_name)
+    {
+        if styles[slot] == DateStyleMatch::Native {
+            return Ok(Some(DATE_STYLES[slot].field));
+        }
+    }
+
+    let code = "odt_unsupported_date_style";
+    if !warnings.iter().any(|warning| warning.code == code) {
+        warnings.push(DocumentWarning {
+            code: code.to_string(),
+            message: "A date field with an unsupported format was imported as visible text"
+                .to_string(),
+        });
+    }
+    Ok(None)
+}
+
+fn is_native_date_style(start: &BytesStart<'_>) -> Result<bool, OdtError> {
+    if start.name().as_ref() != b"number:date-style" {
+        return Ok(false);
+    }
+    let name = attr_value_exact(start, b"style:name")?;
+    Ok(DATE_STYLES
+        .iter()
+        .any(|style| Some(style.name) == name.as_deref()))
+}
+
+fn render_page_field(field: PageField, fallback: &str, modified_date: Date) -> String {
     let text = if fallback.is_empty() {
         field.fallback_text()
     } else {
@@ -1197,6 +1559,17 @@ fn render_page_field(field: PageField, fallback: &str) -> String {
         }
         PageField::PageCount => format!("<text:page-count>{}</text:page-count>", escape_xml(text)),
         PageField::Date => format!("<text:date>{}</text:date>", escape_xml(text)),
+        PageField::DateMdyShort | PageField::DateMdy | PageField::DateDmy | PageField::DateIso => {
+            let style = DATE_STYLES
+                .iter()
+                .find(|style| style.field == field)
+                .expect("each formatted date field has an ODF style");
+            format!(
+                "<text:date style:data-style-name=\"{}\" text:fixed=\"false\">{}</text:date>",
+                style.name,
+                escape_xml(&field.display_text(modified_date)),
+            )
+        }
     }
 }
 
@@ -1225,12 +1598,34 @@ fn render_styles_xml(document: &Document) -> String {
          xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" \
          xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" \
          xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\" \
+         xmlns:number=\"urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0\" \
          xmlns:fo=\"urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0\" \
+         xmlns:xlink=\"http://www.w3.org/1999/xlink\" \
          xmlns:word900=\"urn:900labs:900word:metadata\" \
          office:version=\"1.3\">\
-         <office:automatic-styles>{}</office:automatic-styles>",
+         <office:automatic-styles>{}",
         render_page_layout_style(page)
     );
+    render_date_styles(&mut output);
+    if let Some(section) = document.sections.first() {
+        let regions = &section.page_regions;
+        let mut styles = BTreeSet::new();
+        for region in [
+            &regions.header,
+            &regions.footer,
+            &regions.first_header,
+            &regions.first_footer,
+        ] {
+            for block in &region.blocks {
+                let PageRegionBlock::Paragraph(paragraph) = block;
+                collect_text_styles_from_inlines(&paragraph.inlines, &mut styles);
+            }
+        }
+        for name in styles {
+            output.push_str(&render_text_style(&name));
+        }
+    }
+    output.push_str("</office:automatic-styles>");
 
     output.push_str(&format!(
         "<office:master-styles><style:master-page style:name=\"{MASTER_PAGE_STYLE}\" style:page-layout-name=\"{PAGE_LAYOUT_STYLE}\" word900:different-first-page=\"{}\">",
@@ -1243,13 +1638,15 @@ fn render_styles_xml(document: &Document) -> String {
 
     if let Some(section) = document.sections.first() {
         let regions = &section.page_regions;
-        render_page_region("style:header", &regions.header, &mut output);
-        render_page_region("style:footer", &regions.footer, &mut output);
+        let modified_date = document.meta.modified_date();
+        render_page_region("style:header", &regions.header, modified_date, &mut output);
+        render_page_region("style:footer", &regions.footer, modified_date, &mut output);
         render_first_page_region(
             "header-first",
             &regions.first_header,
             &regions.header,
             regions.different_first_page,
+            modified_date,
             &mut output,
         );
         render_first_page_region(
@@ -1257,6 +1654,7 @@ fn render_styles_xml(document: &Document) -> String {
             &regions.first_footer,
             &regions.footer,
             regions.different_first_page,
+            modified_date,
             &mut output,
         );
     }
@@ -1270,21 +1668,22 @@ fn render_first_page_region(
     first: &PageRegion,
     regular: &PageRegion,
     different_first_page: bool,
+    modified_date: Date,
     output: &mut String,
 ) {
     if different_first_page {
         if first.blocks.is_empty() && !regular.blocks.is_empty() {
             output.push_str(&format!("<style:{name}/>"));
         } else {
-            render_page_region(&format!("style:{name}"), first, output);
+            render_page_region(&format!("style:{name}"), first, modified_date, output);
         }
     } else {
         // Keep the editable content for re-enabling the first-page region.
-        render_page_region(&format!("word900:{name}"), first, output);
+        render_page_region(&format!("word900:{name}"), first, modified_date, output);
     }
 }
 
-fn render_page_region(tag: &str, region: &PageRegion, output: &mut String) {
+fn render_page_region(tag: &str, region: &PageRegion, modified_date: Date, output: &mut String) {
     if region.blocks.is_empty() {
         return;
     }
@@ -1292,24 +1691,17 @@ fn render_page_region(tag: &str, region: &PageRegion, output: &mut String) {
     output.push_str(tag);
     output.push('>');
     for block in &region.blocks {
-        render_page_region_block(block, output);
+        let PageRegionBlock::Paragraph(paragraph) = block;
+        output.push_str("<text:p>");
+        render_inlines(&paragraph.inlines, None, modified_date, output);
+        output.push_str("</text:p>");
     }
     output.push_str("</");
     output.push_str(tag);
     output.push('>');
 }
 
-fn render_page_region_block(block: &PageRegionBlock, output: &mut String) {
-    match block {
-        PageRegionBlock::Paragraph(paragraph) => {
-            output.push_str("<text:p>");
-            render_inlines(&paragraph.inlines, None, output);
-            output.push_str("</text:p>");
-        }
-    }
-}
-
-fn render_manifest_xml(document: &Document) -> Result<String, OdtError> {
+fn render_manifest_xml(pictures: &[(String, &AssetRef)]) -> String {
     let mut output = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
          <manifest:manifest xmlns:manifest=\"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0\" manifest:version=\"1.3\">\
@@ -1319,17 +1711,16 @@ fn render_manifest_xml(document: &Document) -> Result<String, OdtError> {
          <manifest:file-entry manifest:full-path=\"styles.xml\" manifest:media-type=\"text/xml\"/>"
     );
 
-    for asset in image_assets_in_document(document)? {
-        let media_type = validate_image_asset(asset)?;
+    for (path, asset) in pictures {
         output.push_str(&format!(
             "<manifest:file-entry manifest:full-path=\"{}\" manifest:media-type=\"{}\"/>",
-            escape_xml(&asset_package_path(asset)?),
-            escape_xml(media_type)
+            escape_xml(path),
+            escape_xml(&asset.media_type)
         ));
     }
 
     output.push_str("</manifest:manifest>");
-    Ok(output)
+    output
 }
 
 fn image_assets_in_document(document: &Document) -> Result<Vec<&AssetRef>, OdtError> {
@@ -1380,17 +1771,18 @@ fn asset_package_path(asset: &AssetRef) -> Result<String, OdtError> {
     Ok(format!("Pictures/{}", asset.id))
 }
 
-fn validate_image_asset(asset: &AssetRef) -> Result<&'static str, OdtError> {
-    let detected =
-        validate_image_payload(&asset.bytes).ok_or_else(|| OdtError::UnsupportedImageType {
+fn validate_image_asset(asset: &AssetRef) -> Result<Option<(u32, u32)>, OdtError> {
+    let (detected, dimensions) = validated_image_type_and_size(&asset.bytes).ok_or_else(|| {
+        OdtError::UnsupportedImageType {
             name: asset.id.clone(),
-        })?;
+        }
+    })?;
     if asset.media_type != detected || asset.byte_len != asset.bytes.len() {
         return Err(OdtError::UnsupportedImageType {
             name: asset.id.clone(),
         });
     }
-    Ok(detected)
+    Ok(dimensions)
 }
 
 fn safe_asset_name(value: &str) -> bool {
@@ -1497,7 +1889,8 @@ fn parse_content_xml(
     reader.config_mut().trim_text(false);
 
     let annotations = scan_annotation_ids(content)?;
-    let mut state = ParseState::new(asset_payloads, annotations);
+    let date_styles = scan_native_date_styles(content, "content.xml")?;
+    let mut state = ParseState::new(asset_payloads, annotations, date_styles);
     loop {
         match reader
             .read_event()
@@ -1707,7 +2100,10 @@ fn parse_page_regions_xml(styles: &str) -> Result<ParsedPageRegions, OdtError> {
     let mut reader = Reader::from_str(styles);
     reader.config_mut().trim_text(false);
 
-    let mut state = PageRegionParseState::default();
+    let mut state = PageRegionParseState {
+        date_styles: scan_native_date_styles(styles, "styles.xml")?,
+        ..PageRegionParseState::default()
+    };
     loop {
         match reader
             .read_event()
@@ -1772,6 +2168,7 @@ struct PageRegionParseState {
     regions: PageRegions,
     different_first_page_setting: Option<bool>,
     warnings: Vec<DocumentWarning>,
+    date_styles: DateStyleMatches,
     active_region: Option<PageRegionKind>,
     active_text: Option<ActiveText>,
     unsupported_depth: usize,
@@ -1850,7 +2247,12 @@ impl PageRegionParseState {
             }
             b"page-number" => self.start_page_field(PageField::PageNumber),
             b"page-count" => self.start_page_field(PageField::PageCount),
-            b"date" => self.start_page_field(PageField::Date),
+            b"date" => {
+                if let Some(field) = parse_date_field(start, &self.date_styles, &mut self.warnings)?
+                {
+                    self.start_page_field(field);
+                }
+            }
             b"document-styles"
             | b"automatic-styles"
             | b"master-styles"
@@ -1887,7 +2289,12 @@ impl PageRegionParseState {
             }
             b"page-number" => self.push_page_field(PageField::PageNumber),
             b"page-count" => self.push_page_field(PageField::PageCount),
-            b"date" => self.push_page_field(PageField::Date),
+            b"date" => {
+                if let Some(field) = parse_date_field(start, &self.date_styles, &mut self.warnings)?
+                {
+                    self.push_page_field(field);
+                }
+            }
             b"header-first" | b"footer-first" => self.read_first_page_setting(start),
             b"header" | b"footer" => {}
             b"document-styles"
@@ -2010,6 +2417,7 @@ struct ParseState<'a> {
     track_changes: TrackChangesState,
     notes: BTreeMap<String, Note>,
     warnings: Vec<DocumentWarning>,
+    date_styles: DateStyleMatches,
     unsupported_elements: BTreeSet<String>,
     unsupported_depth: usize,
     list_counter: usize,
@@ -2026,6 +2434,7 @@ impl<'a> ParseState<'a> {
     fn new(
         asset_payloads: &'a BTreeMap<String, AssetPayload>,
         annotation_ids: AnnotationIds,
+        date_styles: DateStyleMatches,
     ) -> Self {
         Self {
             blocks: Vec::new(),
@@ -2042,6 +2451,7 @@ impl<'a> ParseState<'a> {
             track_changes: TrackChangesState::default(),
             notes: BTreeMap::new(),
             warnings: Vec::new(),
+            date_styles,
             unsupported_elements: BTreeSet::new(),
             unsupported_depth: 0,
             list_counter: 0,
@@ -2094,18 +2504,15 @@ impl<'a> ParseState<'a> {
             b"annotation-end" => self.end_annotation_anchor(start, position)?,
             b"page-number" => self.start_page_field(PageField::PageNumber),
             b"page-count" => self.start_page_field(PageField::PageCount),
-            b"date" => self.start_page_field(PageField::Date),
-            b"list" => self.start_list(start)?,
-            b"list-item" => {
-                let level = attr_value(start, b"level")?
-                    .and_then(|value| value.parse::<u8>().ok())
-                    .unwrap_or(1)
-                    .clamp(1, 8);
-                self.contexts.push(ParseContext::ListItem {
-                    level,
-                    blocks: Vec::new(),
-                });
+            b"date" => {
+                if let Some(field) = parse_date_field(start, &self.date_styles, &mut self.warnings)?
+                {
+                    self.start_page_field(field);
+                }
             }
+            b"date-style" if is_native_date_style(start)? => self.unsupported_depth = 1,
+            b"list" => self.start_list(start)?,
+            b"list-item" => self.start_list_item(start)?,
             b"table" => {
                 let column_widths = match attr_value_exact(start, b"word900:column-widths")? {
                     Some(value) => match parse_table_column_widths_metadata(&value) {
@@ -2142,6 +2549,7 @@ impl<'a> ParseState<'a> {
             | b"list-style"
             | b"list-level-style-bullet"
             | b"list-level-style-number" => {}
+            b"list-level-properties" => self.unsupported_depth = 1,
             b"frame" => self.start_frame(start)?,
             b"image" => self.start_image(start)?,
             unknown => {
@@ -2209,7 +2617,13 @@ impl<'a> ParseState<'a> {
             }
             b"page-number" => self.push_page_field(PageField::PageNumber),
             b"page-count" => self.push_page_field(PageField::PageCount),
-            b"date" => self.push_page_field(PageField::Date),
+            b"date" => {
+                if let Some(field) = parse_date_field(start, &self.date_styles, &mut self.warnings)?
+                {
+                    self.push_page_field(field);
+                }
+            }
+            b"date-style" if is_native_date_style(start)? => {}
             b"image" => self.start_image(start)?,
             b"frame" => {
                 self.start_frame(start)?;
@@ -2227,7 +2641,8 @@ impl<'a> ParseState<'a> {
             | b"text-properties"
             | b"list-style"
             | b"list-level-style-bullet"
-            | b"list-level-style-number" => {}
+            | b"list-level-style-number"
+            | b"list-level-properties" => {}
             b"paragraph-properties" => self.read_paragraph_style_properties(start)?,
             b"table-column-properties" => {}
             b"table-column" => self.read_table_column(start)?,
@@ -2310,7 +2725,7 @@ impl<'a> ParseState<'a> {
         let Some(style_name) = attr_value(start, b"name")? else {
             return Ok(());
         };
-        if style_name == IMAGE_PARAGRAPH_STYLE {
+        if is_image_paragraph_style(&style_name) {
             return Ok(());
         }
         if !safe_style_name(&style_name) {
@@ -2486,7 +2901,7 @@ impl<'a> ParseState<'a> {
         let (style, format) = paragraph_style_from_name(&style);
         let bookmark_id = self.read_bookmark_id(start)?;
         let mut active = ActiveText::paragraph(StyleId::from(style.as_str()), format, bookmark_id);
-        active.visible_image_caption = style == IMAGE_PARAGRAPH_STYLE
+        active.visible_image_caption = is_image_paragraph_style(&style)
             && attr_value_exact(start, b"word900:visible-caption")?.as_deref() == Some("true");
         self.set_active_text(active);
         Ok(())
@@ -2929,8 +3344,31 @@ impl<'a> ParseState<'a> {
     }
 
     fn start_list(&mut self, start: &BytesStart<'_>) -> Result<(), OdtError> {
-        self.list_counter += 1;
         let style = attr_value(start, b"style-name")?;
+        if style.is_none()
+            && self.active_text.is_none()
+            && attr_value_exact(start, b"word900:list-continuation")?.as_deref() == Some("true")
+        {
+            if let [.., ParseContext::List {
+                definition_id,
+                ordered,
+                native_depth: Some(depth),
+                ..
+            }, ParseContext::ListItem { .. }] = self.contexts.as_slice()
+            {
+                if *depth < MAX_LIST_LEVEL {
+                    self.contexts.push(ParseContext::List {
+                        definition_id: definition_id.clone(),
+                        ordered: *ordered,
+                        native_depth: Some(depth + 1),
+                        items: Vec::new(),
+                    });
+                    return Ok(());
+                }
+            }
+        }
+
+        self.list_counter += 1;
         let ordered = style
             .as_deref()
             .map(|value| {
@@ -2938,6 +3376,12 @@ impl<'a> ParseState<'a> {
                 lower == ORDERED_LIST_STYLE || lower.ends_with("-ordered")
             })
             .unwrap_or(false);
+        let native_depth = (matches!(
+            style.as_deref(),
+            Some(ORDERED_LIST_STYLE | UNORDERED_LIST_STYLE)
+        ) && attr_value_exact(start, b"word900:flat-list")?.as_deref()
+            == Some("true"))
+        .then_some(1);
         let definition_id = style.unwrap_or_else(|| format!("list-{}", self.list_counter));
         self.lists.insert(
             definition_id.clone(),
@@ -2949,7 +3393,32 @@ impl<'a> ParseState<'a> {
         self.contexts.push(ParseContext::List {
             definition_id,
             ordered,
+            native_depth,
             items: Vec::new(),
+        });
+        Ok(())
+    }
+
+    fn start_list_item(&mut self, start: &BytesStart<'_>) -> Result<(), OdtError> {
+        let native_depth = match self.contexts.last() {
+            Some(ParseContext::List { native_depth, .. }) => *native_depth,
+            _ => None,
+        };
+        let native_level = if native_depth.is_some() {
+            attr_value_exact(start, b"word900:list-level")?
+                .and_then(|value| value.parse::<u8>().ok())
+        } else {
+            None
+        };
+        let legacy_level = attr_value(start, b"level")?.and_then(|value| value.parse::<u8>().ok());
+        self.contexts.push(ParseContext::ListItem {
+            level: native_level
+                .or(legacy_level)
+                .or(native_depth)
+                .unwrap_or(1)
+                .clamp(1, MAX_LIST_LEVEL),
+            blocks: Vec::new(),
+            continuation: None,
         });
         Ok(())
     }
@@ -2996,7 +3465,7 @@ impl<'a> ParseState<'a> {
         let embedded = std::mem::take(&mut active.embedded_blocks);
         let is_image_paragraph = matches!(
             &active.kind,
-            ActiveTextKind::Paragraph { style, .. } if style.as_str() == IMAGE_PARAGRAPH_STYLE
+            ActiveTextKind::Paragraph { style, .. } if is_image_paragraph_style(style.as_str())
         );
         if active.visible_image_caption {
             if let ([Block::Image(image)], [inline]) =
@@ -3065,12 +3534,22 @@ impl<'a> ParseState<'a> {
     }
 
     fn finish_list_item(&mut self) {
-        let Some(ParseContext::ListItem { level, blocks }) = self.contexts.pop() else {
+        let Some(ParseContext::ListItem {
+            level,
+            blocks,
+            continuation,
+        }) = self.contexts.pop()
+        else {
             self.warn("odt_misnested_list_item", "Misnested list item was ignored");
             return;
         };
         match self.contexts.last_mut() {
-            Some(ParseContext::List { items, .. }) => items.push(ListItem { level, blocks }),
+            Some(ParseContext::List { items, .. }) => {
+                items.push(ListItem { level, blocks });
+                if let Some(continuation) = continuation {
+                    items.extend(continuation.items);
+                }
+            }
             _ => self.warn(
                 "odt_misnested_list_item",
                 "List item outside a list was ignored",
@@ -3082,6 +3561,7 @@ impl<'a> ParseState<'a> {
         let Some(ParseContext::List {
             definition_id,
             ordered,
+            native_depth,
             items,
         }) = self.contexts.pop()
         else {
@@ -3095,10 +3575,24 @@ impl<'a> ParseState<'a> {
                 marker: None,
             },
         );
-        self.push_block(Block::List(ListBlock {
+        let list = ListBlock {
             definition_id,
             items,
-        }));
+        };
+        if native_depth.is_some_and(|depth| depth > 1) {
+            if let Some(ParseContext::ListItem {
+                blocks,
+                continuation,
+                ..
+            }) = self.contexts.last_mut()
+            {
+                if let Some(earlier) = continuation.replace(list) {
+                    blocks.push(Block::List(earlier));
+                }
+                return;
+            }
+        }
+        self.push_block(Block::List(list));
     }
 
     fn finish_table_cell(&mut self) {
@@ -3225,8 +3719,18 @@ impl<'a> ParseState<'a> {
 
     fn push_block(&mut self, block: Block) {
         match self.contexts.last_mut() {
-            Some(ParseContext::ListItem { blocks, .. })
-            | Some(ParseContext::TableCell { blocks, .. }) => blocks.push(block),
+            Some(ParseContext::ListItem {
+                blocks,
+                continuation,
+                ..
+            }) => {
+                // Only a trailing generated sublist can be lifted without reordering text.
+                if let Some(earlier) = continuation.take() {
+                    blocks.push(Block::List(earlier));
+                }
+                blocks.push(block);
+            }
+            Some(ParseContext::TableCell { blocks, .. }) => blocks.push(block),
             Some(_) => self.warn(
                 "odt_unsupported_structure",
                 "Block appeared in an unsupported ODT container and was ignored",
@@ -3306,11 +3810,13 @@ enum ParseContext {
     List {
         definition_id: String,
         ordered: bool,
+        native_depth: Option<u8>,
         items: Vec<ListItem>,
     },
     ListItem {
         level: u8,
         blocks: Vec<Block>,
+        continuation: Option<ListBlock>,
     },
     Table {
         column_widths: Vec<u16>,
@@ -4268,8 +4774,12 @@ fn detect_image_media_type(bytes: &[u8]) -> Option<&'static str> {
 }
 
 fn validate_image_payload(bytes: &[u8]) -> Option<&'static str> {
+    validated_image_type_and_size(bytes).map(|(media_type, _)| media_type)
+}
+
+fn validated_image_type_and_size(bytes: &[u8]) -> Option<(&'static str, Option<(u32, u32)>)> {
     let media_type = detect_image_media_type(bytes)?;
-    match image_pixel_dimensions(bytes) {
+    let dimensions = match image_pixel_dimensions(bytes) {
         ImageDimensions::Known(width, height) => {
             if width > MAX_IMAGE_DIMENSION
                 || height > MAX_IMAGE_DIMENSION
@@ -4277,11 +4787,12 @@ fn validate_image_payload(bytes: &[u8]) -> Option<&'static str> {
             {
                 return None;
             }
+            Some((width, height))
         }
-        ImageDimensions::Unknown => {}
+        ImageDimensions::Unknown => None,
         ImageDimensions::Malformed => return None,
-    }
-    Some(media_type)
+    };
+    Some((media_type, dimensions))
 }
 
 enum ImageDimensions {
@@ -4421,6 +4932,14 @@ fn escape_xml(input: &str) -> String {
         }
     }
     output
+}
+
+fn escape_xml_attribute(input: &str) -> String {
+    // XML parsers normalize literal attribute whitespace to spaces.
+    escape_xml(input)
+        .replace('\t', "&#9;")
+        .replace('\n', "&#10;")
+        .replace('\r', "&#13;")
 }
 
 fn decode_general_ref(content: &str) -> Option<String> {
@@ -5389,6 +5908,171 @@ mod tests {
         let PageRegionBlock::Paragraph(footer) = &parsed.sections[0].page_regions.footer.blocks[0];
         assert_eq!(footer.inlines[1].field, Some(PageField::Date));
         assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+    }
+
+    #[test]
+    fn formatted_live_dates_use_fixed_odf_styles_and_round_trip() {
+        let mut document = Document::new_untitled();
+        document.meta.modified_at = "2026-03-09T12:00:00Z".parse().unwrap();
+        let mut paragraph_style = document.styles[&StyleId::from("body")].clone();
+        paragraph_style.id = StyleId::from("900w-date-iso");
+        document
+            .styles
+            .insert(paragraph_style.id.clone(), paragraph_style);
+        let fields = [
+            (PageField::DateMdyShort, "900w-date-mdy-short", "3/9/26"),
+            (PageField::DateMdy, "900w-date-mdy", "03/09/2026"),
+            (PageField::DateDmy, "900w-date-dmy", "09/03/2026"),
+            (PageField::DateIso, "900w-date-iso", "2026-03-09"),
+        ];
+        let mut inlines = vec![
+            Inline::text("Current date "),
+            Inline::field(PageField::Date),
+        ];
+        inlines.extend(fields.map(|(field, _, _)| {
+            let mut inline = Inline::field(field);
+            inline.marks = vec![InlineMark::Bold];
+            inline
+        }));
+        let section = &mut document.sections[0];
+        section.blocks = vec![Block::Paragraph(Paragraph {
+            bookmark_id: None,
+            style: "body".into(),
+            format: Default::default(),
+            inlines: inlines.clone(),
+        })];
+        let date_paragraph = PageRegionBlock::Paragraph(PageRegionParagraph {
+            inlines: inlines.clone(),
+        });
+        section.page_regions.header.blocks = vec![date_paragraph.clone()];
+        section.page_regions.footer.blocks = vec![date_paragraph];
+
+        let bytes = write_odt_bytes(&document).unwrap();
+        let content = content_xml_from_package(&bytes);
+        let mut styles = String::new();
+        ZipArchive::new(Cursor::new(&bytes))
+            .unwrap()
+            .by_name("styles.xml")
+            .unwrap()
+            .read_to_string(&mut styles)
+            .unwrap();
+        for xml in [&content, &styles] {
+            assert!(xml.contains("<text:date>1970-01-01</text:date>"));
+            for (_, name, cached) in fields {
+                assert!(xml.contains(&format!(
+                    r#"<number:date-style style:name="{name}" number:format-source="fixed" number:automatic-order="false">"#
+                )));
+                assert!(xml.contains(&format!(
+                    r#"<text:date style:data-style-name="{name}" text:fixed="false">{cached}</text:date>"#
+                )));
+            }
+            assert!(xml.contains(concat!(
+                r#"<number:year number:style="long"/><number:text>-</number:text>"#,
+                r#"<number:month number:style="long"/><number:text>-</number:text>"#,
+                r#"<number:day number:style="long"/></number:date-style>"#,
+            )));
+        }
+
+        let parsed = read_odt_bytes(&bytes).unwrap();
+        assert_eq!(parsed.sections[0].blocks, document.sections[0].blocks);
+        assert_eq!(
+            parsed.sections[0].page_regions,
+            document.sections[0].page_regions
+        );
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+    }
+
+    #[test]
+    fn unsupported_date_styles_leave_cached_body_and_page_region_text() {
+        let mut document = Document::new_untitled();
+        document.meta.modified_at = "2026-03-09T12:00:00Z".parse().unwrap();
+        let inlines = vec![
+            Inline::text("Current date "),
+            Inline::field(PageField::DateIso),
+            Inline::text(" after date"),
+        ];
+        let section = &mut document.sections[0];
+        section.blocks = vec![Block::Paragraph(Paragraph {
+            bookmark_id: None,
+            style: "body".into(),
+            format: Default::default(),
+            inlines: inlines.clone(),
+        })];
+        let region = PageRegionBlock::Paragraph(PageRegionParagraph { inlines });
+        section.page_regions.header.blocks = vec![region.clone()];
+        section.page_regions.footer.blocks = vec![region];
+
+        let content = render_content_xml(&document, &BTreeMap::new()).unwrap();
+        let styles = render_styles_xml(&document);
+        let mut definition = String::new();
+        render_date_style(&DATE_STYLES[3], &mut definition);
+        let changed_width =
+            definition.replacen("number:style=\"long\"", "number:style=\"short\"", 1);
+        let duplicate = format!(
+            r#"{definition}<number:text-style xmlns:s="urn:oasis:names:tc:opendocument:xmlns:style:1.0" s:name="900w-date-iso"/>"#
+        );
+        let comment = format!("<!--{definition}-->");
+        let cached = "Current date 2026-03-09 after date";
+        for (original, replacement) in [
+            (
+                r#"style:data-style-name="900w-date-iso""#,
+                r#"style:data-style-name="WriterDate""#,
+            ),
+            (definition.as_str(), ""),
+            (definition.as_str(), changed_width.as_str()),
+            (definition.as_str(), duplicate.as_str()),
+            (definition.as_str(), comment.as_str()),
+        ] {
+            let package = test_package_with_content_and_styles(
+                &content.replace(original, replacement),
+                &styles.replace(original, replacement),
+            );
+            let parsed = read_odt_bytes(&package).unwrap();
+            let section = &parsed.sections[0];
+            assert_eq!(section.blocks, vec![paragraph_block(cached)]);
+            for region in [&section.page_regions.header, &section.page_regions.footer] {
+                assert_eq!(
+                    region.blocks,
+                    vec![PageRegionBlock::Paragraph(PageRegionParagraph {
+                        inlines: vec![Inline::text(cached)],
+                    })]
+                );
+            }
+            assert!(parsed
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "odt_unsupported_date_style"));
+        }
+    }
+
+    #[test]
+    fn unknown_empty_date_keeps_surrounding_text_and_legacy_dates() {
+        let body = concat!(
+            r#"<text:p xmlns:other="urn:oasis:names:tc:opendocument:xmlns:style:1.0">"#,
+            r#"Before <text:date other:data-style-name="foreign"/>after<text:date>legacy</text:date></text:p>"#,
+        );
+        let parsed = read_odt_bytes(&test_package_with_text_body(body)).unwrap();
+        let Block::Paragraph(paragraph) = &parsed.sections[0].blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(
+            paragraph.inlines,
+            vec![Inline::text("Before after"), Inline::field(PageField::Date)]
+        );
+    }
+
+    #[test]
+    fn fixed_dates_keep_their_text_even_with_a_native_date_style() {
+        let body = concat!(
+            r#"<text:p><text:date xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" "#,
+            r#"style:data-style-name="900w-date-iso" text:fixed="true">2026-03-09</text:date></text:p>"#,
+        );
+        let package = test_package_with_text_body(body);
+        let document = read_odt_bytes(&package).unwrap();
+        assert_eq!(
+            document.sections[0].blocks,
+            vec![paragraph_block("2026-03-09")]
+        );
     }
 
     #[test]
@@ -6800,6 +7484,266 @@ mod tests {
                 .map(|definition| definition.ordered),
             Some(true)
         );
+    }
+
+    #[test]
+    fn ordered_and_bullet_lists_use_standard_nested_items_and_reopen_flat() {
+        let rows = [
+            (1, "First"),
+            (2, "Nested one"),
+            (2, "Nested two"),
+            (1, "Second"),
+        ];
+        let mut document = Document::new_untitled();
+        document.sections[0].blocks = vec![
+            list_block(ORDERED_LIST_STYLE, &rows),
+            list_block(UNORDERED_LIST_STYLE, &rows),
+        ];
+
+        let bytes = write_odt_bytes(&document).expect("lists should write");
+        let xml = content_xml_from_package(&bytes);
+        for level in 1..=MAX_LIST_LEVEL {
+            assert!(xml.contains(&format!(
+                r#"<text:list-level-style-number text:level="{level}""#
+            )));
+            assert!(xml.contains(&format!(
+                r#"<text:list-level-style-bullet text:level="{level}""#
+            )));
+        }
+        assert_eq!(
+            xml.matches(r#"<text:list word900:list-continuation="true"><text:list-item>"#)
+                .count(),
+            2
+        );
+        assert!(!xml.contains("<text:list-item text:level="));
+
+        let parsed = read_odt_bytes(&bytes).expect("lists should reopen");
+        assert_eq!(parsed.sections[0].blocks, document.sections[0].blocks);
+        assert!(parsed.lists[ORDERED_LIST_STYLE].ordered);
+        assert!(!parsed.lists[UNORDERED_LIST_STYLE].ordered);
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+    }
+
+    #[test]
+    fn list_depth_jumps_keep_item_text_and_exact_bounded_levels() {
+        let rows = [
+            (4, "First at four"),
+            (8, "Jump to eight"),
+            (7, "To seven"),
+            (2, "Back to two"),
+            (0, "Below range"),
+            (2, "Two"),
+            (3, "Three"),
+            (4, "Four"),
+            (5, "Five"),
+            (6, "Six"),
+            (7, "Seven"),
+            (8, "Eight"),
+            (9, "Above range"),
+            (1, "Last"),
+        ];
+        let mut document = Document::new_untitled();
+        document.sections[0].blocks = vec![list_block(ORDERED_LIST_STYLE, &rows)];
+        let bytes = write_odt_bytes(&document).expect("list should write");
+        let xml = content_xml_from_package(&bytes);
+        assert_eq!(xml.matches("<text:list-item").count(), rows.len());
+        assert!(xml.contains(r#"<text:list-item word900:list-level="4">"#));
+        assert!(xml.contains(r#"<text:list-item word900:list-level="8">"#));
+        assert!(xml.contains(r#"<text:list-item word900:list-level="7">"#));
+
+        let rows = rows.map(|(level, text)| (level.clamp(1, MAX_LIST_LEVEL), text));
+        let parsed = read_odt_bytes(&bytes).expect("list should reopen");
+        assert_eq!(
+            parsed.sections[0].blocks,
+            [list_block(ORDERED_LIST_STYLE, &rows)]
+        );
+    }
+
+    #[test]
+    fn nested_list_blocks_keep_their_own_ordered_flag() {
+        let mut document = Document::new_untitled();
+        let Block::List(mut list) = list_block(
+            ORDERED_LIST_STYLE,
+            &[(1, "Root"), (2, "Continuation"), (1, "Last")],
+        ) else {
+            unreachable!("list fixture");
+        };
+        list.items[0].blocks.push(list_block(
+            UNORDERED_LIST_STYLE,
+            &[(1, "Bullet"), (2, "Nested bullet")],
+        ));
+        document.sections[0].blocks = vec![Block::List(list)];
+        let bytes = write_odt_bytes(&document).expect("list should write");
+        let parsed = read_odt_bytes(&bytes).expect("list should reopen");
+        assert_eq!(parsed.sections[0].blocks, document.sections[0].blocks);
+        assert!(parsed.lists[ORDERED_LIST_STYLE].ordered);
+        assert!(!parsed.lists[UNORDERED_LIST_STYLE].ordered);
+    }
+
+    #[test]
+    fn legacy_flat_levels_and_unmarked_nested_lists_keep_their_shape() {
+        let content = r#"<office:document-content
+          xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+          xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.3">
+          <office:body><office:text>
+            <text:list text:style-name="900w-ordered">
+              <text:list-item text:level="1"><text:p>One</text:p></text:list-item>
+              <text:list-item text:level="2"><text:p>Two</text:p></text:list-item>
+              <text:list-item text:level="8"><text:p>Eight</text:p></text:list-item>
+            </text:list>
+            <text:list text:style-name="external-ordered"><text:list-item>
+              <text:p>Before</text:p>
+              <text:list text:style-name="external-bullet"><text:list-item>
+                <text:p>Child</text:p>
+              </text:list-item></text:list>
+              <text:p>After</text:p>
+            </text:list-item></text:list>
+          </office:text></office:body></office:document-content>"#;
+        let parsed =
+            read_odt_bytes(&test_package_with_content(content)).expect("list should import");
+        let [legacy, Block::List(external)] = &parsed.sections[0].blocks[..] else {
+            panic!("two lists expected");
+        };
+        assert_eq!(
+            legacy,
+            &list_block(ORDERED_LIST_STYLE, &[(1, "One"), (2, "Two"), (8, "Eight")])
+        );
+        assert_eq!(
+            external.items[0].blocks,
+            [
+                paragraph_block("Before"),
+                list_block("external-bullet", &[(1, "Child")]),
+                paragraph_block("After"),
+            ]
+        );
+    }
+
+    #[test]
+    fn marked_list_continuation_followed_by_text_does_not_reorder_it() {
+        let content = r#"<office:document-content
+          xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+          xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+          xmlns:word900="urn:900labs:900word:metadata" office:version="1.3">
+          <office:body><office:text>
+            <text:list text:style-name="900w-ordered" word900:flat-list="true"><text:list-item>
+              <text:p>Before</text:p>
+              <text:list word900:list-continuation="true"><text:list-item>
+                <text:p>Child</text:p>
+              </text:list-item></text:list>
+              <text:p>After</text:p>
+            </text:list-item></text:list>
+          </office:text></office:body></office:document-content>"#;
+        let parsed =
+            read_odt_bytes(&test_package_with_content(content)).expect("list should import");
+        let [Block::List(list)] = &parsed.sections[0].blocks[..] else {
+            panic!("list expected");
+        };
+        assert_eq!(
+            list.items[0].blocks,
+            [
+                paragraph_block("Before"),
+                list_block(ORDERED_LIST_STYLE, &[(2, "Child")]),
+                paragraph_block("After"),
+            ]
+        );
+    }
+
+    fn list_block(definition_id: &str, rows: &[(u8, &str)]) -> Block {
+        Block::List(ListBlock {
+            definition_id: definition_id.to_string(),
+            items: rows
+                .iter()
+                .map(|&(level, text)| ListItem {
+                    level,
+                    blocks: vec![paragraph_block(text)],
+                })
+                .collect(),
+        })
+    }
+
+    #[test]
+    fn landscape_and_portrait_frames_use_scaled_extents_and_alignment() {
+        let mut document = Document::new_untitled();
+        document.sections[0].blocks.clear();
+        for (id, width, height, alignment, scale, caption) in [
+            (
+                "landscape.png",
+                960_u32,
+                540_u32,
+                ImageAlignment::Right,
+                200,
+                "First\ncaption",
+            ),
+            (
+                "portrait.png",
+                480_u32,
+                720_u32,
+                ImageAlignment::Center,
+                150,
+                "Portrait caption",
+            ),
+        ] {
+            // Only the image header is needed to exercise the dimension and package validation.
+            let mut bytes = SAMPLE_PNG[..24].to_vec();
+            bytes[16..20].copy_from_slice(&width.to_be_bytes());
+            bytes[20..24].copy_from_slice(&height.to_be_bytes());
+            document.assets.insert(
+                id.to_owned(),
+                AssetRef {
+                    id: id.to_owned(),
+                    byte_len: bytes.len(),
+                    bytes,
+                    media_type: "image/png".to_owned(),
+                    original_name: None,
+                },
+            );
+            document.sections[0].blocks.push(Block::Image(ImageBlock {
+                asset_id: id.to_owned(),
+                presentation: ImagePresentation {
+                    alignment,
+                    scale_percent: scale,
+                    caption: Some(caption.to_owned()),
+                },
+                alt_text: Some(format!("Alt for {id}")),
+            }));
+        }
+
+        let bytes = write_odt_bytes(&document).unwrap();
+        let content = content_xml_from_package(&bytes);
+        for (name, width, height) in [
+            ("right", "2.000000in", "1.125000in"),
+            ("center", "1.000000in", "1.500000in"),
+        ] {
+            assert!(content.contains(&format!(
+                r#"<style:style style:name="900w-image-{name}" style:family="paragraph"><style:paragraph-properties fo:text-align="{name}"/>"#
+            )));
+            assert!(content.contains(&format!(r#"<text:p text:style-name="900w-image-{name}""#)));
+            assert!(content.contains(&format!(
+                r#"text:anchor-type="as-char" svg:width="{width}" svg:height="{height}" word900:alignment="{name}""#
+            )));
+        }
+        assert!(content.contains("</draw:frame><text:line-break/>First<text:line-break/>caption"));
+        assert!(content.contains(r#"word900:caption="First&#10;caption""#));
+        let parsed = read_odt_bytes(&bytes).unwrap();
+        assert_eq!(parsed.sections[0].blocks.len(), 2);
+        for (parsed_block, original_block) in parsed.sections[0]
+            .blocks
+            .iter()
+            .zip(document.sections[0].blocks.iter())
+        {
+            let (Block::Image(parsed_image), Block::Image(original)) =
+                (parsed_block, original_block)
+            else {
+                panic!("image and caption should reopen as one image block");
+            };
+            assert_eq!(parsed_image.presentation, original.presentation);
+            assert_eq!(parsed_image.alt_text, original.alt_text);
+            assert_eq!(
+                parsed.assets[&parsed_image.asset_id].bytes,
+                document.assets[&original.asset_id].bytes,
+            );
+        }
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
     }
 
     #[test]

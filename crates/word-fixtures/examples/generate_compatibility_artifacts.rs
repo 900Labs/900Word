@@ -1,4 +1,8 @@
-use std::{env, fs, path::PathBuf};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
+use word_core::Document;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output_dir = env::args_os()
@@ -9,22 +13,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let document = word_fixtures::compatibility_sample();
     let base = output_dir.join("900word-compatibility-sample");
-
-    fs::write(
-        base.with_extension("odt"),
-        word_odf::write_odt_bytes(&document)?,
-    )?;
-    fs::write(
-        base.with_extension("docx"),
-        word_docx::write_docx_bytes(&document)?,
-    )?;
+    write_document_artifacts(&base, &document)?;
     fs::write(
         base.with_extension("txt"),
         word_export::export_txt(&document)?,
-    )?;
-    fs::write(
-        base.with_extension("html"),
-        word_export::export_html(&document)?,
     )?;
     fs::write(
         output_dir.join("900word-compatibility-sample.print.html"),
@@ -35,9 +27,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         word_export::export_basic_pdf(&document)?,
     )?;
 
+    write_document_artifacts(
+        &output_dir.join("900word-visual-sample"),
+        &word_fixtures::visual_sample(),
+    )?;
+
     fs::write(output_dir.join("README.md"), compatibility_readme())?;
 
     println!("Generated compatibility artifacts.");
+    Ok(())
+}
+
+fn write_document_artifacts(
+    base: &Path,
+    document: &Document,
+) -> Result<(), Box<dyn std::error::Error>> {
+    fs::write(
+        base.with_extension("odt"),
+        word_odf::write_odt_bytes(document)?,
+    )?;
+    fs::write(
+        base.with_extension("docx"),
+        word_docx::write_docx_bytes(document)?,
+    )?;
+    fs::write(
+        base.with_extension("html"),
+        word_export::export_html(document)?,
+    )?;
     Ok(())
 }
 

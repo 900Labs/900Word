@@ -62,6 +62,8 @@ export type UiStringKey =
   | 'custom'
   | 'created'
   | 'dateField'
+  | 'dateFieldFormat'
+  | 'dateFieldDefault'
   | 'decreaseIndent'
   | 'deleteColumn'
   | 'deleteComment'
@@ -561,6 +563,8 @@ const english: UiStrings = {
   custom: 'Custom',
   created: 'Created',
   dateField: 'Date',
+  dateFieldFormat: 'Date format',
+  dateFieldDefault: 'Default',
   decreaseIndent: 'Decrease indent',
   deleteColumn: 'Delete column',
   deleteComment: 'Delete comment',
@@ -1012,6 +1016,9 @@ const spanish: Partial<UiStrings> = {
   chooseExportLocation: 'Elija formato y ubicacion de exportacion.',
   clearSpelling: 'Limpiar ortografia',
   custom: 'Personalizado',
+  dateField: 'Fecha',
+  dateFieldFormat: 'Formato de fecha',
+  dateFieldDefault: 'Predeterminado',
   dictionary: 'Diccionario',
   dictionaryAffFile: 'Archivo AFF',
   dictionaryAffNotSelected: 'AFF no seleccionado',
@@ -1255,6 +1262,9 @@ const dictionaries: Record<UiLocaleTag, Partial<UiStrings>> = {
   'en-US': english,
   'es-ES': spanish,
   ar: {
+    dateField: 'التاريخ',
+    dateFieldFormat: 'تنسيق التاريخ',
+    dateFieldDefault: 'افتراضي',
     discard: 'تجاهل',
     documentEditor: 'محرر المستندات',
     draftDecisionCancel: 'إلغاء',

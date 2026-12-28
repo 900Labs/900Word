@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 jiff.workspace = true
+png = "0.18.1"
 serde_json.workspace = true
 uuid.workspace = true
 word-core = { path = "../word-core" }
