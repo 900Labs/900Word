@@ -4,66 +4,15 @@
 import argparse
 import os
 from pathlib import Path
-import re
 import shutil
-import signal
 import subprocess
 import sys
-import tempfile
-import time
 
-
-def wait_for(description, check, timeout):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        value = check()
-        if value:
-            return value
-        time.sleep(0.1)
-    raise RuntimeError(f"Timed out waiting for {description}")
-
-
-def xdotool(env, *args, allow_no_match=False):
-    result = subprocess.run(["xdotool", *args], env=env, text=True, capture_output=True, timeout=5)
-    if allow_no_match and result.returncode == 1 and not result.stderr.strip():
-        return ""
-    if result.returncode:
-        raise RuntimeError(f"xdotool {args[0]} failed: {result.stderr.strip()}")
-    return result.stdout.strip()
+from linux_native import private_display, stop, wait_for, xdotool
 
 
 def print_windows(env):
     return set(xdotool(env, "search", "--onlyvisible", "--name", "^Print$", allow_no_match=True).splitlines())
-
-
-def stop(process):
-    if process.poll() is None:
-        os.killpg(process.pid, signal.SIGTERM)
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
-
-
-def isolated_environment(directory):
-    env = os.environ.copy()
-    for key in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "PRINTER", "LPDEST"):
-        env.pop(key, None)
-    for key in ("HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"):
-        env[key] = str(directory / key.lower())
-        Path(env[key]).mkdir(mode=0o700)
-    env.update(
-        DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={directory / 'no-system-bus'}",
-        GTK_PRINT_BACKENDS="file",
-        GTK_USE_PORTAL="0",
-        CUPS_SERVER=str(directory / "no-printer"),
-        GDK_BACKEND="x11",
-        NO_AT_BRIDGE="1",
-        LANG="C.UTF-8",
-        LC_ALL="C.UTF-8",
-    )
-    return env
 
 
 def cancel_dialogs(binary, directory, env):
@@ -105,37 +54,6 @@ def cancel_dialogs(binary, directory, env):
             print(log.read_text(encoding="utf-8", errors="replace"), end="")
 
 
-def run(binary):
-    with tempfile.TemporaryDirectory(prefix="900word-print-", dir="/tmp") as temp:
-        directory = Path(temp)
-        env = isolated_environment(directory)
-        authority = directory / "Xauthority"
-        ready = directory / "display"
-        # Hold a separate Xvfb display lease for as long as the stdin pipe is open.
-        lease = subprocess.Popen(
-            ["xvfb-run", "-a", "-f", str(authority), "-s", "-screen 0 1280x960x24 -nolisten tcp",
-             "/bin/sh", "-c", 'printf "%s\\n" "$DISPLAY" > "$1"; cat >/dev/null',
-             "xvfb-lease", str(ready)],
-            env=env, stdin=subprocess.PIPE, start_new_session=True,
-        )
-        try:
-            def display_is_ready():
-                if lease.poll() is not None:
-                    raise RuntimeError("The private Xvfb session exited during startup")
-                if ready.exists() and authority.is_file():
-                    return re.fullmatch(r":\d+", ready.read_text(encoding="ascii").strip())
-                return None
-
-            display = wait_for("the private Xvfb session", display_is_ready, 10)
-            cancel_dialogs(binary, directory, {**env, "DISPLAY": display.group(), "XAUTHORITY": str(authority)})
-        finally:
-            lease.stdin.close()
-            try:
-                lease.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                stop(lease)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("native_print_binary", type=Path)
@@ -149,7 +67,8 @@ def main():
         if shutil.which(tool) is None:
             parser.error(f"missing command: {tool}")
     try:
-        run(binary)
+        with private_display() as (directory, env):
+            cancel_dialogs(binary, directory, env)
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Linux print check failed: {error}\n")
 

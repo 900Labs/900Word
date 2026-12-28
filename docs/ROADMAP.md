@@ -735,3 +735,7 @@ Merged after v0.1.0. See the [hardening record](sprints/sprint-077-security-hard
 ## Sprint 081 — Native quit, printing and cross-platform acceptance
 
 [Implementation and local checks](sprints/sprint-081-native-acceptance.md) extend the draft guard to AppKit termination, release print previews on cancellation, and test fresh output from the menu and shortcut. The native editing workflow now has macOS, Linux and Windows CI jobs. The [evidence ledger](RELEASE_EVIDENCE.md) distinguishes actual dialog runs, target checks and remaining device work.
+
+## Sprint 082 — Windows runtime, file selection and keyboard access
+
+[Platform acceptance](sprints/sprint-082-windows-acceptance.md) covers Windows startup, Ctrl+P routing, print cancellation and failed saves, plus GTK file selection and native keyboard accessibility. Development continues with hosted Windows checks and repeatable Linux resource limits. Hands-on Windows testing, older physical hardware and Windows and macOS signing are deferred.

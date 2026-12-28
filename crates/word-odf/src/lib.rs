@@ -2269,6 +2269,7 @@ impl<'a> ParseState<'a> {
                     active.flush();
                     active.mark_stack.pop();
                     active.style_stack.pop();
+                    active.tracked_change_stack.pop();
                 }
             }
             b"a" => {
@@ -6037,6 +6038,40 @@ mod tests {
             Some(TrackedChangeKind::Deletion)
         );
         assert_eq!(deleted.marks, vec![InlineMark::Strikethrough]);
+    }
+
+    #[test]
+    fn body_revision_spans_leave_adjacent_plain_text_untracked() {
+        let package = test_package_with_text_body(concat!(
+            r#"<text:p><text:span word900:change-id="chg-insert" word900:change-kind="insertion" "#,
+            r#"word900:change-created-at="2026-01-01T00:00:00Z">Inserted</text:span> "#,
+            r#"<text:span word900:change-id="chg-delete" word900:change-kind="deletion" "#,
+            r#"word900:change-created-at="2026-01-01T00:00:00Z">deleted</text:span> suffix</text:p>"#,
+        ));
+        let parsed = read_odt_bytes(&package).expect("body parses");
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        let Block::Paragraph(paragraph) = &parsed.sections[0].blocks[0] else {
+            panic!("expected a paragraph");
+        };
+        let runs = paragraph
+            .inlines
+            .iter()
+            .map(|inline| {
+                (
+                    inline.text.as_str(),
+                    inline.tracked_change.as_ref().map(|change| change.kind),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            runs,
+            [
+                ("Inserted", Some(TrackedChangeKind::Insertion)),
+                (" ", None),
+                ("deleted", Some(TrackedChangeKind::Deletion)),
+                (" suffix", None),
+            ]
+        );
     }
 
     #[test]

@@ -102,3 +102,9 @@ On macOS 27.3 arm64, the generated compatibility sample from `99b25d5c8b` was op
 When 900Word reopened the LibreOffice copies, ODT retained the anchored comment and live footer fields but lost list nesting, table widths and fills, some image presentation, and structured contents, note and revision data. DOCX retained nested lists, table widths and fills, the comment, note, revisions and image alt text. Its caption association, image alignment, structured contents and live footer fields were lost.
 
 HTML is export-only in 900Word. The default HTML conversion produced ODF Text Web, which the native reader rejected. Choosing the Writer HTML import filter produced standard ODT that opened with warnings. Keep the original when testing conversions and check the visible copy for pending deletions.
+
+## Sprint 082 Word diagnostic
+
+Microsoft Word 16.118.1 on macOS 27.3 opened a fresh generated DOCX read-only. The object model confirmed a 3 × 3 table, one footnote with the expected body, one comment with its exact text and anchor, and two revisions. The original file stayed byte-identical.
+
+Word Save As timed out without producing a verified copy. The staged input is excluded from save-back evidence. In a separate control, 900Word reopened the original DOCX and its own ODT conversion. The table, comment, note, caption, revisions and footer fields survived. The original reader incorrectly marked a plain separator as inserted. Closing a body span now ends its revision context. A fresh conversion and reopen preserved the two revisions with a plain separator and no warnings. Existing files that explicitly mark the wrong text still need review. Keep Word save-back, visual review and the full interactive matrix open.

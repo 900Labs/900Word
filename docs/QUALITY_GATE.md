@@ -55,7 +55,7 @@ npm run build
 cargo run --locked -p nine-hundred-word --features tauri/custom-protocol --example native_workflow
 ```
 
-The example embeds the current frontend, substitutes temporary chooser results, and drives the real WebView, Tauri IPC and native codecs. It checks blank startup, bold text, Close and Quit cancellation, failed and canceled saves, ODT reopen, read-only transitions, pending deletions and PDF warnings. The CI matrix runs it in macOS, Linux and Windows jobs independently of the portable local gate.
+The example embeds the current frontend, substitutes temporary chooser results, and drives the real WebView, Tauri IPC and native codecs. It checks blank startup, bold text, Close and Quit cancellation, failed and canceled saves, ODT reopen, read-only transitions, pending deletions and PDF warnings. CI runs it on macOS, Linux and [Windows](../.github/workflows/windows-acceptance.yml) independently of the portable local gate.
 
 On macOS, append `-- --quit-test` to the Cargo command for two isolated AppKit termination cases. Append `-- --dialogs-test` separately to cancel the real Open and Save As sheets. Both use generated drafts. The earlier `-- --preview` diagnostic checks only the initial print request.
 
@@ -71,9 +71,22 @@ cargo build --locked -p nine-hundred-word --features tauri/custom-protocol --exa
 
 - On macOS run `target/debug/examples/native_print`. The example locates the attached sheet in its own preview, checks the page text, clicks Cancel and waits for that preview to disappear.
 - On Linux run `python3 scripts/check-linux-print.py target/debug/examples/native_print` with D-Bus, Xvfb, xauth and xdotool installed. The driver creates a private display and session, restricts GTK to file output, and dismisses each Print dialog with Escape.
-- On Windows run `.\target\debug\examples\native_print.exe` from an interactive terminal. Inspect the first dialog for “Generated sheet one”, click **Cancel**, then press Enter in the terminal. Repeat with “Generated sheet two”. Confirm both actual dialogs appeared and the new text replaced the old. Terminal confirmation alone does not establish a successful dialog check.
+- On an English Windows desktop, run `cargo run --locked -p nine-hundred-word --features tauri/custom-protocol --example native_print -- --auto-cancel`. The test looks for a visible Print dialog in its own application or WebView2 browser process, invokes only Cancel and verifies dismissal. The second request uses a synthetic shortcut. Both frames must report the expected content at `beforeprint` and complete `afterprint`.
+- For a separate hands-on Windows check, omit `-- --auto-cancel` and use an interactive terminal. Inspect the preview for “Generated sheet one” without editor controls, click **Cancel**, then type the line into the terminal. Focus the edited document, press **Ctrl+P** yourself and repeat with “Generated sheet two”. Confirm the first text is gone. Stop the test if a preview is missing or incorrect.
 
-Keep the test focused on the generated draft. Do not select a printer, submit a job or save a PDF. The first request comes from File → Print and the second from the keyboard shortcut. The test checks that dismissal preserves the unsaved draft. Record the OS, WebView version, revision and any unexpected dialog behavior in [the acceptance record](sprints/sprint-081-native-acceptance.md).
+Keep the test focused on the generated draft. Do not select a printer, submit a job or save a PDF. The first request comes from File → Print and the second from the keyboard shortcut. The test checks that dismissal preserves the unsaved draft. Record the OS, WebView version, revision and any unexpected dialog behavior in [the acceptance record](sprints/sprint-082-windows-acceptance.md).
+
+### Native Linux chooser and accessibility checks
+
+After building the UI, install the [Linux CI prerequisites](../.github/workflows/ci.yml). Use the system Python with PyGObject and AT-SPI bindings. The tests launch isolated X11 sessions with temporary profiles and generated text.
+
+```bash
+cargo build --locked -p nine-hundred-word --features tauri/custom-protocol --example native_choosers --bin nine-hundred-word
+python3 scripts/check-linux-choosers.py target/debug/examples/native_choosers
+/usr/bin/python3 scripts/check-linux-accessibility.py target/debug/nine-hundred-word
+```
+
+The chooser test cancels Save As and Open, verifies the draft and Undo history, then saves and reopens a formatted ODT. The accessibility test uses XTest and reads the native AT-SPI tree to verify the dialog description, focus, Tab order, caret and selection. Spoken screen-reader output requires a separate check.
 
 ### Additional source checks
 

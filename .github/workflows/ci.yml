@@ -16,6 +16,9 @@ permissions:
   contents: read
 
 jobs:
+  windows:
+    uses: ./.github/workflows/windows-acceptance.yml
+
   native-workflow:
     name: Native editing workflow / ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
@@ -28,8 +31,6 @@ jobs:
             runner: macos-latest
           - platform: Linux
             runner: ubuntu-22.04
-          - platform: Windows
-            runner: windows-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v6
@@ -48,6 +49,10 @@ jobs:
             libssl-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
+            at-spi2-core \
+            gir1.2-atspi-2.0 \
+            python3-gi \
+            libglib2.0-bin \
             dbus \
             xauth \
             xdotool \
@@ -66,11 +71,20 @@ jobs:
       - name: Check and cancel native print sheets
         if: runner.os == 'macOS'
         run: cargo run --locked -p nine-hundred-word --features tauri/custom-protocol --example native_print
+      - name: Cancel native Open and Save As sheets
+        if: runner.os == 'macOS'
+        run: cargo run --locked -p nine-hundred-word --features tauri/custom-protocol --example native_workflow -- --dialogs-test
       - name: Check and cancel GTK print dialogs
         if: runner.os == 'Linux'
         run: |
           cargo build --locked -p nine-hundred-word --features tauri/custom-protocol --example native_print
           python3 scripts/check-linux-print.py target/debug/examples/native_print
+      - name: Check native GTK file selection and keyboard focus through AT-SPI
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked -p nine-hundred-word --features tauri/custom-protocol --example native_choosers --bin nine-hundred-word
+          python3 scripts/check-linux-choosers.py target/debug/examples/native_choosers
+          /usr/bin/python3 scripts/check-linux-accessibility.py target/debug/nine-hundred-word
 
   quality-gate:
     name: Quality Gate

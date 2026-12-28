@@ -16,6 +16,7 @@ apps/desktop/src-tauri/gen/
 .tmp/
 .cache/
 coverage/
+scripts/__pycache__/
 artifacts/
 sbom/
 

@@ -15,6 +15,10 @@
   const pages = [];
   const printing = [];
   const dismissed = [];
+  let editorPrinted = false;
+  if (window.windowsCheck) {
+    window.addEventListener('beforeprint', () => { editorPrinted = true; });
+  }
   if (!window.macSheetCheck) {
     document.addEventListener('load', event => {
       const frame = event.target;
@@ -26,8 +30,12 @@
           // A loaded iframe can exist even when the browser blocks print().
           // Observe the exact document chosen for printing, before it is removed.
           const target = frame.contentWindow;
-          target.addEventListener('beforeprint', () => printing.push(doc.body.innerText.trim()));
-          target.addEventListener('afterprint', () => dismissed.push(doc));
+          target.addEventListener('beforeprint', event => {
+            if (event.isTrusted) printing.push(doc.body.innerText.trim());
+          });
+          target.addEventListener('afterprint', event => {
+            if (event.isTrusted) dismissed.push(doc);
+          });
         }
       }
     }, true);
@@ -57,6 +65,7 @@
       }
       await until('dismissal', () => window.cancelledSheet === index + 1 && idle());
       if (window.windowsCheck) {
+        if (editorPrinted) throw new Error('WebView2 printed the editor window');
         await until('missing WebView2 afterprint event', () => dismissed.length >= index + 1);
         if (printing.length !== index + 1 || printing[index] !== expected ||
             dismissed.length !== index + 1 || (index && dismissed[0] === dismissed[1])) {

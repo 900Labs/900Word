@@ -31,7 +31,7 @@ Public claims for this release are intentionally conservative:
 
 ## Testing the current source
 
-[Writing and draft protection](docs/sprints/sprint-078-writing-workflow.md), [document integrity](docs/sprints/sprint-079-document-integrity.md), [output qualification](docs/sprints/sprint-080-output-qualification.md) and [native acceptance](docs/sprints/sprint-081-native-acceptance.md) describe the unreleased changes after v0.1.0.
+[Writing and draft protection](docs/sprints/sprint-078-writing-workflow.md), [document integrity](docs/sprints/sprint-079-document-integrity.md), [output qualification](docs/sprints/sprint-080-output-qualification.md), [native acceptance](docs/sprints/sprint-081-native-acceptance.md) and [Windows and Linux checks](docs/sprints/sprint-082-windows-acceptance.md) describe the unreleased changes after v0.1.0.
 
 - **Save** opens a chooser if the document has no native path or the original ODT is protected after a warning. Keep the original and choose a different name. Export writes a separate copy.
 - **Autosave** is a manual local snapshot. Normal macOS Quit requests, including the AppKit path used by the Dock, now use the draft prompt. Save before logging out or shutting down. Force Quit can still discard work.

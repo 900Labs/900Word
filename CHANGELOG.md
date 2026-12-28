@@ -26,6 +26,7 @@ All notable changes to 900Word are tracked here.
 
 ### Fixed
 
+- Keep ordinary text after an ODT insertion or deletion outside the closed revision when reopening the document.
 - A blank document now opens when Rust omits default style properties. Formatting and review controls follow the current document.
 - New, Open, Recent, templates, recovery, window close and application Quit now check pending edits and offer Save, Discard or Cancel. A recovery-list warning no longer masks a successful save.
 - Apply multi-command editor actions as one undo step. Moved comments and notes retain their bodies through a paragraph split and ODT reopen.
@@ -38,6 +39,8 @@ All notable changes to 900Word are tracked here.
 - Release the macOS print preview after dismissal and isolate repeated Linux and Windows print requests in fresh frames.
 - Keep provisional input candidates out of tracked text edits. Preserve input method keystrokes, restore focus after menu dismissal and support keyboard navigation of ribbon tabs in both text directions.
 - Supply the Windows resource compiler with an ICO containing the existing application artwork.
+- Route Windows Ctrl+P through the document print action so WebView2 can display the generated document without the editing interface.
+- Restore the caret after dismissing a draft decision and handle Shift+Tab when WebKitGTK reports an unidentified key.
 - Editor undo/redo, open, open-recent, and template-load actions no longer race with in-flight editor syncs, which previously could silently re-apply edits the user had undone.
 
 ## 0.1.0 - 2026-07-07

@@ -1,6 +1,7 @@
 name: Windows acceptance
 
 on:
+  workflow_call:
   workflow_dispatch:
   push:
     branches: [codex/sprint-082-windows-acceptance]
@@ -11,6 +12,7 @@ permissions:
 
 jobs:
   webview2:
+    name: Native editing workflow / Windows
     runs-on: windows-latest
     timeout-minutes: 30
     env:
@@ -29,7 +31,7 @@ jobs:
         id: cache
         with:
           path: target/debug
-          key: windows-native-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          key: windows-native-${{ hashFiles('Cargo.lock') }}
           restore-keys: windows-native-
       - run: npm ci
       - run: npm run build
@@ -57,6 +59,6 @@ jobs:
         env:
           WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: --force-renderer-accessibility
         run: cargo run --locked -p nine-hundred-word --features tauri/custom-protocol --example native_print -- --auto-cancel
-      - name: Test Windows save protection and print shortcut routing
+      - name: Run the Windows workspace tests including file protection and print shortcut routing
         if: "!cancelled() && steps.build.outcome == 'success'"
-        run: cargo test --locked -p nine-hundred-word --lib --features tauri/custom-protocol -- windows_save_ intercepts_only_bare_ctrl_p_keydown
+        run: cargo test --locked --workspace --features tauri/custom-protocol
