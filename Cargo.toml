@@ -9,6 +9,12 @@ members = [
   "crates/word-fixtures",
 ]
 resolver = "2"
+exclude = ["vendor/glib", "vendor/tao"]
+
+# See vendor/README.md for the two Linux safety backports and upstream hashes.
+[patch.crates-io]
+glib = { path = "vendor/glib" }
+tao = { path = "vendor/tao" }
 
 [workspace.package]
 version = "0.2.0"

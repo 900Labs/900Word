@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { verifyBackports } from './backports.mjs';
 import { test } from 'node:test';
 
 const read = file => JSON.parse(readFileSync(file, 'utf8'));
@@ -53,6 +56,34 @@ test('the release inventory covers the locked packages without npm link duplicat
     .map(([path, pkg]) => [pkg.name ?? path.replace(/^.*node_modules\//, ''), pkg.version]);
   assert.deepEqual(npm.map(pkg => [pkg.name, pkg.version]).sort(), expected.sort());
   const local = cargo.filter(pkg => pkg.source === 'workspace');
-  assert.ok(local.length > 0 && local.every(pkg => pkg.version === version));
+  assert.equal(local.length, 7);
+  assert.ok(local.every(pkg => pkg.version === version));
+  const patched = cargo.filter(pkg => pkg.backport);
+  assert.deepEqual(patched.map(pkg => [pkg.source, pkg.version, pkg.backport.advisory]), [
+    ['vendor/glib', '0.18.5', 'RUSTSEC-2024-0429'],
+    ['vendor/tao', '0.35.3', 'RUSTSEC-2026-0717']
+  ]);
+  for (const { backport } of patched) {
+    assert.match(backport.upstreamSha256, /^[0-9a-f]{64}$/);
+    assert.match(backport.treeSha256, /^[0-9a-f]{64}$/);
+  }
   assert.ok(inventory.packages.every(pkg => pkg.name && pkg.version));
+});
+
+test('source inventory rejects registry fallback, shadow copies and modified backports', t => {
+  const root = mkdtempSync(join(tmpdir(), '900word-inventory-'));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  const dir = join(root, 'vendor', 'glib');
+  mkdirSync(dir, { recursive: true });
+  const glib = {
+    name: 'glib', version: '0.18.5', id: 'local', source: null,
+    manifest_path: join(dir, 'Cargo.toml')
+  };
+  const registry = { ...glib, source: 'registry+https://example.org' };
+  const verify = (...packages) => verifyBackports({ workspace_root: root, workspace_members: [], packages });
+  assert.throws(() => verify(registry), /locked local backport/);
+  assert.throws(() => verify(glib, registry), /locked local backport/);
+  assert.throws(() => verify({ ...glib, manifest_path: join(root, 'Cargo.toml') }), /locked local backport/);
+  writeFileSync(glib.manifest_path, 'changed');
+  assert.throws(() => verify(glib), /Unexpected glib tree SHA-256/);
 });

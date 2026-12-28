@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { verifyBackports } from './backports.mjs';
 import { execFileSync } from 'node:child_process';
 
 const outputPath = process.argv[2] ?? 'target/sbom/900word-sbom.json';
@@ -16,13 +17,16 @@ if (!projectVersion || packageLock.version !== projectVersion || packageLock.pac
   throw new Error('The npm lockfile must match the release version');
 }
 
+const backports = verifyBackports(cargoMetadata);
 const cargoPackages = cargoMetadata.packages.map((pkg) => ({
   ecosystem: 'cargo',
   name: pkg.name,
   version: pkg.version,
   license: pkg.license ?? null,
   repository: pkg.repository ?? null,
-  source: pkg.source ?? 'workspace'
+  ...(backports.get(pkg.id) ?? {
+    source: cargoMetadata.workspace_members.includes(pkg.id) ? 'workspace' : pkg.source
+  })
 }));
 
 // npm records both the workspace and a versionless symlink to it. Only the
@@ -41,8 +45,10 @@ const packages = [...cargoPackages, ...npmPackages];
 for (const pkg of packages) {
   if (!pkg.name || !pkg.version) throw new Error('Every SBOM package needs a name and version');
   // Refuse local paths and credential-bearing locators in release assets.
-  for (const locator of [pkg.resolved, pkg.repository, pkg.source]) {
-    if (!locator || locator === 'workspace') continue;
+  if (pkg.ecosystem === 'cargo' && !pkg.source) throw new Error('Unrecognized local crate');
+  const local = pkg.source === 'workspace' || pkg.backport;
+  for (const locator of [pkg.resolved, pkg.repository, local ? null : pkg.source]) {
+    if (!locator) continue;
     const value = locator.replace(/^registry\+/, '');
     const url = URL.canParse(value) && new URL(value);
     if (!url || !['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search) {

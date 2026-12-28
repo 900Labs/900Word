@@ -21,6 +21,14 @@ No third-party document fixtures from real users may be committed.
 | `objc2`, `objc2-foundation` | macOS application and window callbacks | MIT | Limited to the macOS target. |
 | `objc2-app-kit`, `objc2-web-kit` | macOS draft guard and print sheet lifecycle | Zlib OR Apache-2.0 OR MIT | Direct framework bindings on macOS. |
 | `block2` | macOS test callback for printable content | MIT | Development dependency. |
+| `webview2-com` | Windows WebView2 callbacks | MIT | Windows only. |
+| `windows` | Windows keyboard handling and UI automation tests | MIT OR Apache-2.0 | Windows only. |
+
+## Included Rust library sources
+
+- [glib 0.18.5](vendor/glib/COPYRIGHT) under the [MIT license](vendor/glib/LICENSE).
+- Tao 0.35.3 under [Apache-2.0](vendor/tao/LICENSE), with its [SPDX notice](vendor/tao/LICENSE.spdx).
+- See [the backport record](vendor/README.md) for the upstream archives, local modifications and inventory checks.
 
 ## Direct document dependencies updated in stabilization
 

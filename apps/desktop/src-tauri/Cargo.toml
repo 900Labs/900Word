@@ -76,6 +76,10 @@ windows = { version = "0.61.3", features = [
     "Win32_UI_Accessibility",
 ] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+glib = "0.18.5"
+rwh_06 = { package = "raw-window-handle", version = "0.6" }
+
 [dev-dependencies]
 tempfile.workspace = true
 zip.workspace = true
