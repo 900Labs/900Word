@@ -37,3 +37,7 @@ No third-party document fixtures from real users may be committed.
 | English bootstrap Hunspell dictionary | `crates/word-spell/dictionaries/en_US/` | GPL-3.0-or-later | Generated specifically for 900Word. Minimal word list for offline bootstrap behavior and tests; not a complete English dictionary. |
 
 User dictionaries loaded from `{APP_DATA_DIR}/dictionaries` are user-provided content. They are not redistributed by this project and must not be added to release artifacts unless their license is reviewed and recorded here.
+
+## Source inventory
+
+The [generator](scripts/generate-sbom.mjs) records versions and declared licenses from Cargo metadata and the npm lockfile in `900word.bootstrap-sbom.v1` format. It includes build and test dependencies. Review the declarations, redistributable contents and any required notices separately before shipping binaries. Platform libraries and user dictionaries fall outside this inventory. See the [v0.2.0 dependency review](docs/sprints/sprint-089-release-readiness.md#dependency-review) for unresolved warnings.

@@ -2,7 +2,13 @@
 
 All notable changes to 900Word are tracked here.
 
-## Unreleased
+## 0.2.0 — Source release candidate
+
+### Release preparation
+
+- Show the package version in About and correct the Spanish and Arabic labels. Verify the proposed version against the desktop app, workspace, lockfiles and release tag.
+- Test the committed source archive and include checksums for both source and dependency inventory. Require the Rust audit tools on the release path.
+- Document [known Linux dependency issues](docs/sprints/sprint-089-release-readiness.md#dependency-review) and [review precautions](docs/releases/v0.2.0.md#before-sharing).
 
 ### Security
 

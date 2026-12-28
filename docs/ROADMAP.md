@@ -765,3 +765,7 @@ Next, prioritize the parts of a document that can look correct while losing edit
 ## Sprint 088 — Recorded transfers and Writer Update Index
 
 [Recorded transfers](sprints/sprint-088-review-index.md) keep pasted paragraph breaks reviewable across native saves, distinguish text moves from copies, and expose plain-text preview in Edit and Home. Writer’s recalculated links can reopen as editable entries. Next candidates are richer standard ODF revision exchange, longer multilingual input sessions, and Writer’s page numbers and review rendering.
+
+## Sprint 089 — Source release readiness
+
+The [v0.2.0 candidate](sprints/sprint-089-release-readiness.md) aligns the visible version, tests the source archive and records the [release checks](RELEASE_EVIDENCE.md#sprint-089-source-candidate). Review the Linux dependency risks before tagging. Follow up on desktop framework updates, richer revision exchange and physical input testing. Binary distribution remains a separate decision.

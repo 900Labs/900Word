@@ -8,7 +8,7 @@ Run from repository root before opening a pull request:
 
 The [local verification script](../scripts/verify-local.sh) runs these checks in order.
 
-- `npm install` when dependencies are missing.
+- `npm ci` when dependencies are missing.
 - `npm run verify:version`
 - `npm run check`
 - `npm run lint`
@@ -18,19 +18,20 @@ The [local verification script](../scripts/verify-local.sh) runs these checks in
 - `npm run smoke:offline`
 - `npm run scan:packages`
 - `npm run sbom`
+- `node --test scripts/release.test.mjs`
 - `npm run smoke:performance`
 - `cargo fmt --all -- --check`
-- `cargo check --workspace`
-- `cargo test --workspace`
-- `cargo clippy --workspace -- -D warnings`
+- `cargo check --workspace --locked`
+- `cargo test --workspace --locked`
+- `cargo clippy --workspace --locked --all-targets -- -D warnings`
 - `./scripts/verify-public-release.sh`
 - `cargo audit` when `cargo-audit` is installed
 - `cargo deny check` when `cargo-deny` is installed
 - `npm audit --audit-level=high`
 
-The npm audit step requires access to an audit registry. [CI](../.github/workflows/ci.yml) installs and runs both Cargo tools.
+The npm audit step requires access to an audit registry. [CI](../.github/workflows/ci.yml) installs and runs both Cargo tools. It also builds the committed source archive, verifies its checksums and compares the extracted and checkout inventories. The [release candidate gate](../scripts/verify-release-candidate.sh) requires both tools and a clean Git checkout before and after the checks. See the [runbook](RELEASE.md) for the local rehearsal.
 
-`cargo test --workspace` includes bootstrap security smoke tests for disabled telemetry, no frontend startup network primitives, and no default shell capability. `npm run smoke:offline` repeats the source and capability scan as a release hardening gate. It is not a packet-level runtime monitor.
+`cargo test --workspace --locked` includes bootstrap security smoke tests for disabled telemetry, no frontend startup network primitives, and no default shell capability. `npm run smoke:offline` repeats the source and capability scan as a release hardening gate. It is not a packet-level runtime monitor.
 
 Sprint 008 hardening scripts:
 

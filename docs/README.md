@@ -15,6 +15,7 @@ Start with the root [README](../README.md) for product overview and source-build
 - [086 · Writer ODT fidelity and everyday editing](sprints/sprint-086-writer-usability.md)
 - [087 · Editing, contents, revision history and Writer review](sprints/sprint-087-editing-writer.md)
 - [088 · Recorded paste, drag-and-drop and Writer Update Index](sprints/sprint-088-review-index.md)
+- [089 · Source release readiness](sprints/sprint-089-release-readiness.md)
 
 ## Build, Release, And Validation
 
@@ -22,6 +23,7 @@ Start with the root [README](../README.md) for product overview and source-build
 - [Public Release Checklist](PUBLIC_RELEASE.md)
 - [Release Runbook](RELEASE.md)
 - [Release Evidence](RELEASE_EVIDENCE.md)
+- [v0.2.0 Release Notes](releases/v0.2.0.md)
 - [v0.1.0 Release Notes](releases/v0.1.0.md)
 - [Branch Protection](BRANCH_PROTECTION.md)
 - [Performance Budget](PERFORMANCE_BUDGET.md)
