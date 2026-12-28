@@ -89,6 +89,21 @@ def find(node, predicate):
     return None
 
 
+def is_editor(node, atspi):
+    role = node.get_role()
+    if role not in (atspi.Role.ENTRY, atspi.Role.EMBEDDED) or node.get_name() != "Document editor":
+        return False
+    if not node.get_state_set().contains(atspi.StateType.SHOWING) or "Text" not in node.get_interfaces():
+        return False
+    if role == atspi.Role.ENTRY:
+        return True
+    # Ubuntu 22.04 WebKitGTK 2.50.4 reports EMBEDDED for the editable div.
+    # Require both its author-supplied and computed textbox semantics.
+    attrs = node.get_attributes()
+    return (attrs.get("toolkit") == "WebKitGTK" and attrs.get("xml-roles") == "textbox"
+            and attrs.get("computed-role") == "textbox" and attrs.get("readonly") == "false")
+
+
 def check_in_session(binary):
     import gi
     gi.require_version("Atspi", "2.0")
@@ -112,7 +127,7 @@ def check_in_session(binary):
                         and node.get_state_set().contains(Atspi.StateType.SHOWING))
 
         def editor():
-            return matching(application, Atspi.Role.ENTRY, "Document editor")
+            return find(application, lambda node: is_editor(node, Atspi))
 
         def focused(node):
             return node and node.get_state_set().contains(Atspi.StateType.FOCUSED)
@@ -129,10 +144,11 @@ def check_in_session(binary):
         start = wait_for("the enabled Blank document button", blank_document, GLib)
         if not start.do_action(0):
             raise RuntimeError("AT-SPI could not activate Blank document")
-        editable = wait_for("the named editor entry after activating Blank document", editor, GLib)
+        editable = wait_for("the named text editor after activating Blank document", editor, GLib)
+        print(f"Document editor AT-SPI role: {editable.get_role_name()}", flush=True)
         states = editable.get_state_set()
         if not states.contains(Atspi.StateType.EDITABLE) or not states.contains(Atspi.StateType.MULTI_LINE):
-            raise RuntimeError("The editor entry is missing editable or multiline state")
+            raise RuntimeError("The editor is missing editable or multiline state")
         if not editable.grab_focus():
             raise RuntimeError("AT-SPI could not focus the editor")
         wait_for("editor focus", lambda: focused(editor()), GLib)
@@ -150,7 +166,7 @@ def check_in_session(binary):
             return text.get_text(selection.start_offset, selection.end_offset).rstrip("\n") == draft_text
 
         wait_for("typed text in the accessibility tree", contains_draft, GLib)
-        print("AT-SPI exposed Document editor as a focused editable multiline entry and read the typed text.", flush=True)
+        print("AT-SPI focused the editable multiline Document editor and read the typed text.", flush=True)
 
         def draft_dialog():
             return matching(application, Atspi.Role.DIALOG, "Unsaved changes")

@@ -41,6 +41,8 @@ The [first PR run](https://github.com/900Labs/900Word/actions/runs/52349941815) 
 - Windows passed both print cancellations and the workspace tests. The native editing probe tried to edit contents while the preceding action could still be updating file state. Wait for an interactive control and completed mutations before the next action. Keep the title, label, link and Undo assertions.
 - Ubuntu passed editing, printing, GTK file cancellation and selection. Its AT-SPI session timed out waiting for the editor after startup. Wait for the enabled **Blank document** button, activate it through AT-SPI and check [Ctrl+N, focus and selection](../ACCESSIBILITY.md#sprint-082-native-linux-checks) after typing.
 
+The [second Ubuntu run](https://github.com/900Labs/900Word/actions/runs/52351548054/job/161920215352) timed out after starting the new document. Local reproduction on the matching Ubuntu packages showed a role difference. The same application on Debian exposed an entry. Ubuntu exposed an embedded control with both declared and computed textbox roles. The probe now checks [the exact attributes and behavior](../ACCESSIBILITY.md#sprint-082-native-linux-checks) on that path. The [Windows rerun](https://github.com/900Labs/900Word/actions/runs/52351548054/job/161920215743) passed the full editing workflow, both print cancellations and 518 workspace tests. WebView2 still logged shutdown error 1412.
+
 ## Acceptance and handoff
 
 The [evidence ledger](../RELEASE_EVIDENCE.md#sprint-089-source-candidate) records the generated Writer cycles, revision behavior, usability and platform checks. Keep release PR results and final tagged hashes with the revision they describe. A candidate archive changes when the squash merge changes its commit ID.

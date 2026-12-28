@@ -80,7 +80,9 @@ This 28 December 2026 rehearsal used the application and tooling at `382c992d7c`
 
 The [first hosted run](sprints/sprint-089-release-readiness.md#hosted-verification-follow-up) led to changes in the Rust checks, Undo ID allocation and native probes. The figures above describe the initial rehearsal. Use [PR 76](https://github.com/900Labs/900Word/pull/76) for the latest candidate results and check its head SHA before using any counts.
 
-Hands-on Windows, physical older computers, real assistive technology sessions and signed packages remain unverified for this candidate. See the [compatibility matrix](COMPATIBILITY_TESTING.md) and [keyboard checklist](ACCESSIBILITY.md) for additional manual coverage.
+At `e2af728527` the clean macOS gate and extracted archive passed 536 Rust, 305 frontend and three release tests. The external cases passed separately. All 267 archive files matched the commit, including executable permissions. Both native Mac print previews showed the expected text and closed on Cancel. Debian arm64 passed 395 portable tests and the chooser and accessibility checks. GTK logged a widget assertion during chooser dismissal. Both document checks and the draft history assertions passed.
+
+Hands-on Windows, physical older computers, human screen-reader sessions and signed packages remain unverified for this candidate. See the [compatibility matrix](COMPATIBILITY_TESTING.md) and [keyboard checklist](ACCESSIBILITY.md) for additional manual coverage.
 
 ## Unreleased stabilization evidence — 28 December 2026
 
