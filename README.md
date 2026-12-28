@@ -29,6 +29,15 @@ Public claims for this release are intentionally conservative:
 
 900Word does not claim broad Microsoft Word, LibreOffice, Google Docs, or ONLYOFFICE compatibility for `v0.1.0`. External office-suite behavior must be backed by generated or sanitized placeholder compatibility evidence before it is described as supported.
 
+## Testing the current source
+
+[Writing and draft protection](docs/sprints/sprint-078-writing-workflow.md), [document integrity](docs/sprints/sprint-079-document-integrity.md) and [output qualification](docs/sprints/sprint-080-output-qualification.md) describe the unreleased changes after v0.1.0.
+
+- **Save** opens a chooser if the document has no native path or the original ODT is protected after a warning. Keep the original and choose a different name. Export writes a separate copy.
+- **Autosave** is a manual local snapshot. Save your work before using Dock Quit, logging out or shutting down on macOS. Those routes may bypass the in-app prompt.
+- **Review before sharing.** Pending deleted text can appear in the copy. PDF reports substitutions for characters it cannot encode. Check the exported pages before sending them.
+- Use the [native workflow test](docs/QUALITY_GATE.md#native-editing-workflow) to exercise editing, draft prompts and real file I/O with temporary files.
+
 ## Features
 
 Current foundation:

@@ -6,6 +6,10 @@ All notable changes to 900Word are tracked here.
 
 ### Security
 
+- Validate recovery directories and reject symlinked or non-regular ODT and DOCX inputs. Reject oversized native output before replacing existing files or pruning recovery copies.
+- Enforce bounded dimensions for supported direct and packaged images, including WebP. The shared JPEG reader handles legal marker padding.
+- Keep hidden and conditional ODT sections out of visible content and warn before saving a reduced copy. Protect the original ODT when an import reports warnings.
+- Updated the Rust and frontend dependency graphs, including ZIP, JSON, editor and build dependencies, while retaining Rust 1.88 support.
 - Hardened ODT and DOCX package parsing against decompression-bomb denial of service. Expanded-size limits are now enforced against the real decompressed byte count on every archive entry read (not only the attacker-declared uncompressed size), in both preflight and content-read passes, so a small malicious package can no longer exhaust memory through a high-ratio or header-mismatched entry.
 - Removed the redundant XML `DOCTYPE`/`entity` substring pre-scan in ODT and DOCX import that falsely rejected valid packages containing those words in comments or text. Real document-type declarations are still rejected via the XML parser event before content import.
 - Added ODT embedded-image pixel-dimension validation. Imported PNG, JPEG, and GIF payloads that declare oversized dimensions are now rejected before the bytes are accepted, complementing the existing magic-byte and byte-size checks.
@@ -22,6 +26,15 @@ All notable changes to 900Word are tracked here.
 
 ### Fixed
 
+- A blank document now opens when Rust omits default style properties. Formatting and review controls follow the current document.
+- New, Open, Recent, templates, recovery, window close and application Quit now check pending edits and offer Save, Discard or Cancel. A recovery-list warning no longer masks a successful save.
+- Apply multi-command editor actions as one undo step. Moved comments and notes retain their bodies through a paragraph split and ODT reopen.
+- Find and spelling corrections use the original ranges, including empty paragraphs and Unicode case expansion. Selection and document word estimates share the same counting policy.
+- Remove unsupported XML control characters from edited content. Preserve numeric references in supported ODT and DOCX text, plus the five predefined ODT XML entities.
+- Preserve visible ODT section text, distinct supported range comments, column declarations, captions and page regions. Report unsupported point annotations.
+- Keep supported DOCX content-control text, wrapped cells, headers, blank paragraphs and repeated image occurrences with distinct drawing identifiers.
+- Prevent pagination retries without progress and wrap text using font widths. Report unsupported WinAnsi characters for the selected PDF pages. Warn about pending deletions before export and print.
+- Load an isolated print view before requesting the system dialog. On macOS, close the previous preview before printing again.
 - Editor undo/redo, open, open-recent, and template-load actions no longer race with in-flight editor syncs, which previously could silently re-apply edits the user had undone.
 
 ## 0.1.0 - 2026-07-07

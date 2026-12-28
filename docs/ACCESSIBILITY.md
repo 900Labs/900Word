@@ -30,3 +30,9 @@ Sprint 027 expands the bottom-toolbar Stats button into a keyboard-focusable doc
 Sprint 028 adds Settings checkboxes for larger toolbar controls, reduced motion, and low-resource mode. The controls default off, use native checkbox inputs, and remain independent of high contrast. Larger toolbar mode increases desktop toolbar click targets while preserving wrapping behavior. Reduced motion removes app-controlled transitions and animations. Low-resource mode suppresses nonessential automatic sidebar content and reduces decorative visual effects while preserving recovery, warnings, and panels opened by the user.
 
 Accessibility smoke checks are part of the release hardening roadmap.
+
+## Stabilization checks
+
+The editor exposes a localized textbox name, multiline state and read-only state. File status uses a live region. A persistent notice explains source overwrite protection or unavailable recovery listings. Detailed import diagnostics can remain in English.
+
+When testing draft decisions, check that Cancel receives focus first, Tab and Shift-Tab cycle the choices, Escape cancels, and an interrupted Save As leaves both selected text and Undo available. Repeat with large controls, high contrast and an RTL locale. Check the same controls with native assistive technology before making a platform claim.

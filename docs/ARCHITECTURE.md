@@ -23,7 +23,7 @@ Rust workspace crates
 
 ## Source Of Truth
 
-`word-core` owns durable document truth. ProseMirror is an editing projection, and ODT is the persisted package format. DOCX is a conversion format only: importing `.docx` creates an unsaved dirty document, and exporting `.docx` does not change the current `.odt` save path.
+`word-core` owns durable document truth. ProseMirror is an editing projection, and ODT is the persisted package format. DOCX is a conversion format. Importing a `.docx` file or recovering a snapshot opens an unsaved document with no active path. Save opens the Save As chooser to establish an `.odt` path when necessary. Exporting a `.docx` file leaves the active path and dirty flag unchanged.
 
 The editor schema accepts only nodes and marks with matching `word-core` semantics. Sprint 009 adds editable ordered/unordered list nodes, paragraph direct-format attributes, and inline text-style attributes on top of the original paragraph, heading, text, and inline mark projection. Sprint 010 adds selection-derived toolbar state, list-aware Enter/paste behavior, and a durable update-style-from-selection command for selected paragraph style properties. Sprint 011 adds a live Heading 1/2/3 navigator derived from projected `word-core` blocks and exposes insert/edit/remove hyperlink UI for the existing safe link mark. Sprint 012 adds an editable table projection for table cells containing paragraphs, headings, or lists. Sprint 017 extends that projection with bounded insert-table sizes plus row/column add/delete and delete-table controls for editable rectangular tables. Sprint 013 adds section-level header/footer page regions and typed page fields in `word-core`, while the desktop editor keeps them in Settings as a simple text-backed surface rather than projecting them into the ProseMirror body editor. Sprint 014 adds a non-editable ProseMirror image atom that round-trips to `ImageBlock` and displays only embedded `AssetRef` bytes as offline data URLs. Broader ProseMirror nodes remain unavailable until `word-core` has matching durable semantics and import/export tests. Documents that contain unsupported nested table-cell content or other modeled-but-unprojected blocks open in a read-only editor projection with warnings until those blocks have complete projection support.
 
@@ -38,10 +38,13 @@ Editor sync flow:
 
 1. ProseMirror emits a constrained editor JSON document.
 2. The frontend converts supported editor nodes back into `word-core` blocks.
-3. The frontend submits `DocumentCommand` values through Tauri IPC.
-4. Tauri commands validate the request.
-5. `word-core` applies changes and remains the durable source of truth.
-6. `word-odf` writes the supported ODT subset when a save command runs.
+3. The frontend sends an ordered `apply_document_commands` batch for one projected transaction. Single native actions can still use `apply_document_command`.
+4. `word-core` validates the batch on a staged document, prunes references on the final state and records a single undo entry for a real change.
+5. The frontend adopts the returned document. Absent style properties mean defaults. Reactive state drives both editor permissions and toolbar summaries.
+6. Save, snapshot, replacement and sharing drain pending DOM and editor commands. The [draft workflow](../apps/desktop/src/lib/draftWorkflow.ts) serializes document transitions and offers Save, Discard or Cancel for dirty work.
+7. `word-odf` enforces the native package budget before the desktop writes saved files, templates or recovery snapshots. After Save, the result records the new target and reports a recovery-list problem independently.
+
+For printing, Rust generates the sanitized document. The [macOS preview](../apps/desktop/src-tauri/src/printing.rs) serves it once to a dedicated local WebView with no network fetch. Other hosts use a sandboxed frame after load and font readiness. See [ADR 006](adr/006-pdf-export-strategy.md).
 
 DOCX conversion flow:
 
@@ -80,7 +83,9 @@ Package preflight enforces raw package size, entry count, entry size, expanded s
 
 ## DOCX Boundary
 
-`word-docx` owns bounded WordprocessingML package conversion. It covers paragraphs, Heading 1-3 paragraph styles, bold/italic/underline runs, safe `http`, `https`, `mailto`, and safe internal-fragment hyperlinks, contiguous simple lists, simple tables, simple default/first-page headers and footers with page-number/page-count/date fields, safe embedded PNG/JPEG/GIF/WebP image media, and simple anchored comments. It does not import linked or remote media, threaded comment metadata, comment replies, resolved-state fidelity, tracked changes, notes, even-page regions, complex fields, styles beyond heading detection, embedded objects, macros, custom XML, or full layout semantics. Unsupported structures are ignored, flattened to visible text where practical, or reported as generic document warnings.
+`word-docx` owns bounded WordprocessingML package conversion. It covers paragraphs, Heading 1-3 paragraph styles, bold/italic/underline runs, safe `http`, `https`, `mailto`, and safe internal-fragment hyperlinks, contiguous simple lists, simple tables, simple default/first-page headers and footers with page-number/page-count/date fields, safe embedded PNG/JPEG/GIF/WebP image media, simple anchored comments, [text-only insertions and deletions](sprints/sprint-039-docx-tracked-changes.md), and [simple footnotes and endnotes](sprints/sprint-040-docx-notes.md).
+
+The [file format guide](FILE_FORMATS.md) details the supported formatting, page setup and table features. Linked or remote media, comment replies and resolved state, formatting-only revisions, rich note formatting, even-page regions, complex fields, embedded objects, macros, custom XML and full layout fidelity remain outside this subset. Unsupported structures are ignored, flattened to visible text where practical, or reported as generic document warnings.
 
 ## Fixtures
 

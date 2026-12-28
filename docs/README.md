@@ -2,6 +2,12 @@
 
 Start with the root [README](../README.md) for product overview and source-build instructions.
 
+## Current stabilization work
+
+- [078 · Writing and draft protection](sprints/sprint-078-writing-workflow.md)
+- [079 · Document integrity](sprints/sprint-079-document-integrity.md)
+- [080 · Output and source qualification](sprints/sprint-080-output-qualification.md)
+
 ## Build, Release, And Validation
 
 - [Quality Gate](QUALITY_GATE.md)

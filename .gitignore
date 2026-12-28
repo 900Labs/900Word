@@ -40,3 +40,6 @@ desktop.ini
 *.rpm
 *.tar.gz
 *.zip
+
+# Local project wiki
+/wiki/

@@ -715,3 +715,19 @@ Status: complete.
 - Finalize the `v0.1.0` source-release notes for GitHub release use while keeping binary installers, notarization, package provenance, automatic updates, broad office-suite compatibility claims, cloud sync, collaboration, plugin runtime, telemetry, accounts, and full encryption out of scope.
 - Correct the release evidence flow so tagged source files contain validation boundaries and templates, while concrete commit SHA, tag target, CI run, release workflow run, source archive checksum, and SBOM artifact evidence live in GitHub release notes or a later evidence update after those values exist.
 - Keep the sprint docs/process-only with no app code, workflow code, generated artifacts, private paths, local machine names, personal names, screenshots, or binary-package claims.
+
+## Sprint 077 — Security hardening
+
+Merged after v0.1.0. See the [hardening record](sprints/sprint-077-security-hardening-audit.md) for archive limits, export sanitization and editor synchronization.
+
+## Sprint 078 — Writing workflow
+
+[Implementation and local checks](sprints/sprint-078-writing-workflow.md) cover editor startup, draft protection, save limits, recovery status and dependencies. Native Dock Quit remains outside the verified guard.
+
+## Sprint 079 — Document integrity
+
+[Implementation and local checks](sprints/sprint-079-document-integrity.md) cover atomic editing, original text ranges, bounded format preservation and image import. Keep external conversion limits visible.
+
+## Sprint 080 — Output and source qualification
+
+[Output checks](sprints/sprint-080-output-qualification.md) cover constrained PDF layout, export warnings, printing and accessibility. Hosted checks, manual application and device coverage and publication are distinct milestones. See the [evidence ledger](RELEASE_EVIDENCE.md).

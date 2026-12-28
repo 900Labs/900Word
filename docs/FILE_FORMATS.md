@@ -13,6 +13,16 @@ OpenDocument Text (`.odt`) is the native saved format.
 - `.pdf`: export a valid lightweight paginated PDF byte stream to a user-entered `.pdf` path for simple sharing, with optional page-range export, simple vector table boxes, supported table-cell fill/alignment/border projection, proportional use of valid table column width hints, bounded JPEG image XObjects for safe in-document JPEG assets, visible figure placeholders for unsupported image payloads, bounded active URI annotations for safe external text links, and bounded active internal destinations for safe document-local bookmark/TOC links whose targets exist on exported pages. This is a lightweight snapshot exporter, not a full print-layout or office-suite pagination fidelity claim.
 - Print preparation: prepare sanitized browser/WebView print HTML from the current document state. Browser/WebView print layout and pagination are implementation-dependent and are not a deterministic layout fidelity claim.
 
+## Save and sharing behavior after v0.1.0
+
+- If an ODT import reports warnings, Save asks for a different file. Save As refuses the original during that session even after a copy has been saved. Recovered and template copies carry no original path. Choose a new filename to preserve the source.
+- Visible ODT section content is flattened with a warning. Hidden, conditional and unknown-visibility sections are omitted with a warning. Supported range comments retain distinct bodies. Point-only and unsupported annotations can be omitted. Keep the original for review.
+- ODT tables now include standard column declarations. The writer binds page regions and includes captions for external readers. A third-party Save As may change widths or turn captions and footnotes into ordinary text.
+- Supported DOCX content controls and smart tags import their text. Wrappers, form behavior and control metadata are not recreated. Empty paragraphs and separate placements of a shared image retain their structure.
+- Native and converted text imports preserve numeric XML references in the tested paragraph contexts. Unsupported control characters are removed at the editing boundary.
+- Export and Print ask about pending deletions. Accept deletions before sharing if the recipient should not see that text. PDF uses WinAnsi and reports substitutions for unrepresentable characters. Text shaping and font embedding remain outside the lightweight writer.
+- On macOS, close the separate print preview before printing again. A request to print gives no assurance that a physical page was printed.
+
 ## Current ODT Limits
 
 - ODT is the native saved package format, but full layout fidelity is not claimed.

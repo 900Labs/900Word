@@ -60,3 +60,17 @@ See [Compatibility Testing](COMPATIBILITY_TESTING.md) for the fixture requiremen
 ## Binary Evidence Boundary
 
 Binary package evidence is intentionally deferred for `v0.1.0`. Do not add package-test run IDs, installer checksums, package screenshots, notarization records, signing identities, package provenance claims, or runtime network-monitoring evidence to this source-release ledger unless a later scoped release sprint changes the release model.
+
+## Unreleased stabilization evidence — 28 December 2026
+
+This entry supplements the v0.1.0 record. It describes local validation of Sprints 078–080. There is no new release tag, installer or hosted run tied to these results.
+
+| Check | Evidence | Limit |
+| --- | --- | --- |
+| [Local gate](QUALITY_GATE.md) | 412 Rust tests, 211 frontend tests, build, size budget, source scans, Clippy, SBOM, Cargo audit, Cargo Deny and npm audit passed on macOS arm64 | Nine allowed informational Cargo warnings. No application exploitability claim. |
+| [Native workflow](../apps/desktop/src-tauri/examples/native_workflow/main.rs) | System WebView, real document commands, ODT save and reopen, canceled Close and Quit, failed saves, PDF disclosure and substitutions passed | Synthetic chooser paths. Direct Dock Quit and forced termination can bypass application prompts. |
+| Compatibility sample | Generated ODT, DOCX and HTML converted with LibreOfficeDev 26.8.0.0.alpha0 build `2c87e51e`. Poppler 26.09.0 extracted Item, Status and Notes columns and pending deleted text from each, as well as native PDF | Headless diagnostics only. A third-party save-back changed some ODT presentation and note semantics. |
+| Output | A constrained table returned a layout error. All 20 wide text groups survived extraction. The macOS preview request reached native printing | No print job sent. Sheet contents, cancellation, repeat use and other platforms need observation. |
+| Performance and access | The bundle stayed within budget. The browser probes covered RTL, large controls, focus and high contrast | No low-resource hardware qualification or native screen-reader pass. |
+
+The full [visual suite matrix](COMPATIBILITY_TESTING.md) remains **not-run**. Keep compatibility claims bounded. Before a release, record the exact revision, hosted check results, open limits and artifact evidence in the release record. Never include machine-specific paths or private documents.

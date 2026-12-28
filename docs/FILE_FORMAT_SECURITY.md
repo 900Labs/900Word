@@ -25,8 +25,10 @@ All external files are untrusted.
 - Maximum ZIP package size, entry count, per-entry size, total expanded size, path depth, XML depth, and image entry size. Per-entry and total expanded-size limits are enforced against the real decompressed byte count on every entry read, so a header that misrepresents its uncompressed size cannot bypass them.
 - Rejection of absolute paths, backslash paths, parent-directory traversal, symlink entries, encrypted entries, executable/script-like entries, invalid or missing first-entry stored ODT mimetype values, and missing `content.xml`.
 - Rejection of XML `DOCTYPE` declarations through the XML parser before content import.
-- Rejection of embedded image payloads outside the PNG, JPEG, GIF, and WebP magic-byte allowlist, plus bounded pixel dimensions for PNG, JPEG, and GIF images.
-- Warning-based import for unsupported ODT elements.
+- Rejection of embedded image payloads outside the PNG, JPEG, GIF, and WebP magic-byte allowlist, plus bounded pixel dimensions for PNG, JPEG, GIF and WebP images.
+- Explicit empty directory entries are accepted after path, mode and payload checks. Files retain the strict path rules.
+- ODT imports with warnings protect the original target in the live session. Omitted hidden or conditional sections report a separate warning.
+- Writers validate entry and total expanded sizes, XML depth and the caller’s package size before the target can be replaced.
 - Warning-based stripping of unsafe text links, unsafe internal link fragments, unsafe bookmark names, and unsafe or remote image references.
 
 ## Implemented DOCX Preflight
@@ -61,11 +63,11 @@ HTML import must strip scripts, event handlers, unsafe CSS URLs, `javascript:`, 
 
 ## Export Policy
 
-Sprint 007 exporters write only to user-entered paths with validated `.txt`, `.html`, or `.pdf` extensions and no traversal components. Sprint 031 adds the same path validation and format/byte-count-only result policy for `.docx` conversion export. Export command results expose only the format and byte length to the frontend.
+Sprint 007 exporters write only to user-entered paths with validated `.txt`, `.html`, or `.pdf` extensions and no traversal components. Sprint 031 adds the same path validation and format/byte-count-only result policy for `.docx` conversion export. PDF results also include the substitution count and up to 16 code points for the selected pages.
 
 HTML export is generated from `word-core`, escapes document text, strips unsafe link schemes, allows only `http`, `https`, `mailto`, and safe local `#fragment` text links, does not emit scripts, event handlers, iframe/object/embed content, remote images, local file references, or raw imported HTML, and includes a restrictive offline CSP meta tag. Sprint 014 allows only embedded `data:image/png`, `data:image/jpeg`, `data:image/gif`, and `data:image/webp` URLs generated from in-document asset bytes. Sprint 015 adds escaped image captions and bounded alignment/scale styles generated from document metadata. Sprint 016 emits only sanitized bookmark IDs as HTML `id` attributes. Print HTML uses the same sanitizer and adds page setup CSS for WebView print.
 
-PDF export is a minimal generated document for smoke testing and simple sharing. It contains no local paths, hostnames, usernames, embedded files, remote references, scripts, or macros. Non-ASCII text is degraded in the bootstrap PDF adapter until a font/layout strategy is accepted.
+PDF export is a minimal generated document for smoke testing and simple sharing. It contains no local paths, hostnames, usernames, embedded files, remote references, scripts, or macros. Characters outside WinAnsi become question marks and trigger a warning after export.
 
 DOCX export is a minimal generated package built from `word-core`. It contains no source local paths, hostnames, usernames, macros, scripts, ActiveX, custom XML, linked images, or remote images. External hyperlinks are emitted as ordinary DOCX hyperlink relationships only when their targets pass the local safe-link allowlist; 900Word does not open or prefetch them. Simple page-region exports generate only local header/footer XML parts and document relationships. Image exports embed only valid bounded allowlisted in-document asset bytes as generated `word/media/` parts with generated relationship targets. Comment exports generate only `word/comments.xml`, a local document relationship, numeric DOCX comment IDs, and simple range/reference markers for valid anchored `word-core` comments.
 
