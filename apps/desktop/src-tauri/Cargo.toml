@@ -28,6 +28,10 @@ word-export = { path = "../../../crates/word-export" }
 word-odf = { path = "../../../crates/word-odf" }
 word-spell = { path = "../../../crates/word-spell" }
 
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.38.2"
+windows = { version = "0.61.3", features = ["Win32_UI_Input_KeyboardAndMouse"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.4"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [

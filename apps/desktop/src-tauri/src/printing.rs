@@ -5,9 +5,14 @@ use super::{prepare_print_html, AppState};
 pub(super) use preview::close;
 use tauri::{Builder, State, WebviewWindow, Wry};
 
+#[cfg(windows)]
+mod windows_shortcut;
+
 pub(super) fn configure(builder: Builder<Wry>) -> Builder<Wry> {
     #[cfg(target_os = "macos")]
     let builder = preview::configure(builder);
+    #[cfg(windows)]
+    let builder = builder.plugin(windows_shortcut::plugin());
     builder
 }
 

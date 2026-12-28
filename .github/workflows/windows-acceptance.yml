@@ -40,28 +40,6 @@ jobs:
           (Get-UICulture).Name
           [Environment]::UserInteractive
           rustc --version
-      - name: Verify the WebView2 runtime on the hosted runner
-        run: |
-          $client = 'Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
-          function Get-RuntimeVersion {
-            foreach ($root in 'HKLM:\SOFTWARE\WOW6432Node', 'HKCU:\Software') {
-              $version = Get-ItemPropertyValue "$root\$client" -Name pv -ErrorAction SilentlyContinue
-              if ($version -and [version]$version -gt [version]'0.0.0.0') { return $version }
-            }
-          }
-          if (!(Get-RuntimeVersion)) {
-            Write-Host 'Installing Microsoft WebView2 on this disposable runner'
-            $installer = Join-Path $env:RUNNER_TEMP 'MicrosoftEdgeWebview2Setup.exe'
-            Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $installer
-            $signature = Get-AuthenticodeSignature $installer
-            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(^|, )CN=Microsoft Corporation(,|$)') {
-              throw 'Invalid WebView2 bootstrapper signature'
-            }
-            $setup = Start-Process $installer -ArgumentList '/silent','/install' -PassThru -Wait
-            if ($setup.ExitCode -ne 0) { throw "WebView2 setup exited with $($setup.ExitCode)" }
-          }
-          if (!(Get-RuntimeVersion)) { throw 'No installed WebView2 runtime' }
-          Write-Host "WebView2 $(Get-RuntimeVersion)"
       - name: Build the native acceptance examples
         id: build
         run: cargo build --locked -p nine-hundred-word --features tauri/custom-protocol --example native_workflow --example native_print
@@ -79,6 +57,6 @@ jobs:
         env:
           WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: --force-renderer-accessibility
         run: cargo run --locked -p nine-hundred-word --features tauri/custom-protocol --example native_print -- --auto-cancel
-      - name: Check Windows document replacement and blocked saves
+      - name: Test Windows save protection and print shortcut routing
         if: "!cancelled() && steps.build.outcome == 'success'"
-        run: cargo test --locked -p nine-hundred-word --lib --features tauri/custom-protocol windows_save_
+        run: cargo test --locked -p nine-hundred-word --lib --features tauri/custom-protocol -- windows_save_ intercepts_only_bare_ctrl_p_keydown
