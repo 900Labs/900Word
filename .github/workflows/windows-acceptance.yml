@@ -1,0 +1,45 @@
+name: Windows acceptance
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/sprint-082-windows-acceptance]
+    paths: ['apps/**', 'crates/**', 'Cargo.*', 'package*.json', '.github/workflows/windows-acceptance.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  webview2:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v6
+        with:
+          path: target/debug
+          key: windows-native-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: windows-native-
+      - run: npm ci
+      - run: npm run build
+      - name: Record the test environment
+        run: |
+          (Get-CimInstance Win32_OperatingSystem).Caption
+          [Environment]::OSVersion.Version
+          Get-UICulture
+          rustc --version
+      - name: Build the native acceptance examples
+        run: cargo build --locked -p nine-hundred-word --features tauri/custom-protocol --example native_workflow --example native_print
+      - name: Edit, save, reopen and protect a generated draft
+        timeout-minutes: 3
+        run: .\target\debug\examples\native_workflow.exe
