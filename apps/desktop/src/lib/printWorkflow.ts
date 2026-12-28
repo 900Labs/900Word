@@ -1,33 +1,58 @@
-/** Wait for the new srcdoc, including its embedded images and fonts. Keep the
- * frame alive after print() returns because some hosts open a nonblocking sheet. */
-export async function printIsolatedHtml(frame: HTMLIFrameElement, html: string): Promise<void> {
-  const target = await new Promise<Window>((resolve, reject) => {
+export async function printIsolatedHtml(host: HTMLElement, html: string, title: string): Promise<void> {
+  const previous = host.firstElementChild;
+  const frame = host.ownerDocument.createElement('iframe');
+  frame.className = 'print-frame';
+  frame.title = title;
+  frame.tabIndex = -1;
+  frame.setAttribute('sandbox', 'allow-same-origin allow-modals');
+
+  try {
+    const target = await loadPrintDocument(host, frame, html);
+    target.addEventListener('afterprint', () => frame.remove(), { once: true });
+    target.print();
+    // Keep this document alive for nonblocking sheets. A new accepted request also
+    // retires the previous frame on hosts that do not send afterprint on cancellation.
+    previous?.remove();
+  } catch {
+    frame.remove();
+    throw new Error('print unavailable');
+  }
+}
+
+function loadPrintDocument(host: HTMLElement, frame: HTMLIFrameElement, html: string): Promise<Window> {
+  return new Promise((resolve, reject) => {
     const timeout = setTimeout(fail, 15000);
     function cleanup() {
       clearTimeout(timeout);
-      frame.removeEventListener('load', ready);
+      frame.removeEventListener('load', loaded);
       frame.removeEventListener('error', fail);
     }
     function fail() {
       cleanup();
       reject(new Error('print unavailable'));
     }
-    function ready() {
-      const current = frame.contentWindow;
+    function loaded() {
       const doc = frame.contentDocument;
-      if (!current || !doc) return fail();
-      if (doc.URL === 'about:blank') return;
-      doc.fonts.ready.then(() => {
-        if (doc !== frame.contentDocument) return fail();
+      if (doc?.URL === 'about:blank') return;
+      if (doc?.URL !== 'about:srcdoc') return fail();
+      if (doc.readyState !== 'complete') return;
+      // The load event accounts for embedded resources. Layout can still be waiting on fonts.
+      void doc.fonts.ready.then(() => {
+        const target = frame.contentWindow;
+        if (!target || !frame.isConnected || doc !== frame.contentDocument) return fail();
         cleanup();
-        resolve(current);
+        resolve(target);
       }, fail);
     }
-    frame.addEventListener('load', ready);
+    frame.addEventListener('load', loaded);
     frame.addEventListener('error', fail);
-    frame.srcdoc = html;
+    try {
+      frame.srcdoc = html;
+      host.append(frame);
+    } catch {
+      fail();
+    }
   });
-  await target.print();
 }
 
 export interface PdfSubstitution {

@@ -91,9 +91,11 @@
   import { localeDirection, translate, uiLocales, type UiStringKey } from './lib/i18n';
   import {
     identifyGlobalShortcut,
+    isCompositionKeydown,
     shortcutLabel,
     shortcutLabels,
     shortcutPlatformFromNavigator,
+    tabIndexForKey,
     type GlobalShortcutCommand
   } from './lib/keyboardShortcuts';
   import { defaultSmartTypingSettings, type SmartTypingSettings } from './lib/smartTyping';
@@ -225,6 +227,7 @@
   type MainMenuId = 'file' | 'edit' | 'insert' | 'format' | 'table' | 'review' | 'view' | 'tools' | 'help';
   type RibbonTabId = 'home' | 'insert' | 'layout' | 'review' | 'view';
   const viewOrder: ViewId[] = ['start', 'editor', 'settings', 'about'];
+  const ribbonOrder: RibbonTabId[] = ['home', 'insert', 'layout', 'review', 'view'];
   const odtFileFilters = [{ name: 'OpenDocument Text', extensions: ['odt'] }];
   const documentFileFilters = [
     { name: 'Documents', extensions: ['odt', 'docx'] },
@@ -561,7 +564,7 @@
   let editorHasStarted = $state(false);
   let editorIsEmpty = $state(true);
   let editorHost: HTMLDivElement;
-  let printFrame: HTMLIFrameElement;
+  let printHost: HTMLDivElement;
   let sharingDialog: HTMLDialogElement;
   let pdfWarning = $state('');
   let findInput = $state<HTMLInputElement | undefined>();
@@ -589,6 +592,7 @@
         'aria-label': editorLabel,
         'aria-multiline': 'true',
         'aria-readonly': String(!editable),
+        tabindex: '0',
         spellcheck: 'true',
         autocapitalize: 'sentences'
       }
@@ -1238,7 +1242,7 @@
         }
         if (format === 'print') {
           const html = await invoke<string | null>('print_document');
-          if (html !== null) await printIsolatedHtml(printFrame, html);
+          if (html !== null) await printIsolatedHtml(printHost, html, tr('printFrame'));
           status = tr('printPrepared');
           return;
         }
@@ -2382,7 +2386,7 @@
   }
 
   function handleFindInputKeydown(event: KeyboardEvent) {
-    if (event.key !== 'Enter') {
+    if (event.key !== 'Enter' || isCompositionKeydown(event)) {
       return;
     }
     event.preventDefault();
@@ -2813,6 +2817,9 @@
   }
 
   function handleGlobalKeydown(event: KeyboardEvent) {
+    if (isCompositionKeydown(event)) {
+      return;
+    }
     if (documentActionBusy || document.querySelector('dialog[open]')) {
       if (identifyGlobalShortcut(event)) {
         event.preventDefault();
@@ -2828,7 +2835,9 @@
 
     if (event.key === 'Escape' && activeMenu) {
       event.preventDefault();
+      const menuButton = mainMenuRoot?.querySelector<HTMLButtonElement>('.menu-button[aria-expanded="true"]');
       closeFileMenu();
+      menuButton?.focus();
       return;
     }
 
@@ -2911,23 +2920,25 @@
   }
 
   function handleViewTabKeydown(event: KeyboardEvent, viewId: ViewId) {
-    const current = viewOrder.indexOf(viewId);
-    let next = current;
-    if (event.key === 'ArrowRight') {
-      next = (current + 1) % viewOrder.length;
-    } else if (event.key === 'ArrowLeft') {
-      next = (current - 1 + viewOrder.length) % viewOrder.length;
-    } else if (event.key === 'Home') {
-      next = 0;
-    } else if (event.key === 'End') {
-      next = viewOrder.length - 1;
-    } else {
+    const next = tabIndexForKey(event.key, viewOrder.indexOf(viewId), viewOrder.length, uiDirection);
+    if (next === undefined) {
       return;
     }
 
     event.preventDefault();
     selectView(viewOrder[next]);
     queueMicrotask(() => document.getElementById(`${activeView}-tab`)?.focus());
+  }
+
+  function handleRibbonTabKeydown(event: KeyboardEvent, tabId: RibbonTabId) {
+    const next = tabIndexForKey(event.key, ribbonOrder.indexOf(tabId), ribbonOrder.length, uiDirection);
+    if (next === undefined) {
+      return;
+    }
+
+    event.preventDefault();
+    activeRibbonTab = ribbonOrder[next];
+    queueMicrotask(() => document.getElementById(`ribbon-${activeRibbonTab}-tab`)?.focus());
   }
 
   function defaultPageSetup(): PageSetup {
@@ -3796,6 +3807,7 @@
         id="start-tab"
         onkeydown={(event) => handleViewTabKeydown(event, 'start')}
         role="tab"
+        tabindex={activeView === 'start' ? 0 : -1}
         type="button"
         onclick={() => selectView('start')}
       >
@@ -3807,6 +3819,7 @@
         id="editor-tab"
         onkeydown={(event) => handleViewTabKeydown(event, 'editor')}
         role="tab"
+        tabindex={activeView === 'editor' ? 0 : -1}
         type="button"
         onclick={() => selectView('editor')}
       >
@@ -3818,6 +3831,7 @@
         id="settings-tab"
         onkeydown={(event) => handleViewTabKeydown(event, 'settings')}
         role="tab"
+        tabindex={activeView === 'settings' ? 0 : -1}
         type="button"
         onclick={() => selectView('settings')}
       >
@@ -3829,6 +3843,7 @@
         id="about-tab"
         onkeydown={(event) => handleViewTabKeydown(event, 'about')}
         role="tab"
+        tabindex={activeView === 'about' ? 0 : -1}
         type="button"
         onclick={() => selectView('about')}
       >
@@ -3839,49 +3854,23 @@
 
   <section class="command-bar ribbon-bar" aria-label={tr('editingToolbar')}>
     <div class="ribbon-tabs" role="tablist" aria-label={tr('ribbonTabs')}>
-      <button
-        aria-selected={activeRibbonTab === 'home'}
-        role="tab"
-        type="button"
-        onclick={() => (activeRibbonTab = 'home')}
-      >
-        {tr('home')}
-      </button>
-      <button
-        aria-selected={activeRibbonTab === 'insert'}
-        role="tab"
-        type="button"
-        onclick={() => (activeRibbonTab = 'insert')}
-      >
-        {tr('insert')}
-      </button>
-      <button
-        aria-selected={activeRibbonTab === 'layout'}
-        role="tab"
-        type="button"
-        onclick={() => (activeRibbonTab = 'layout')}
-      >
-        {tr('layout')}
-      </button>
-      <button
-        aria-selected={activeRibbonTab === 'review'}
-        role="tab"
-        type="button"
-        onclick={() => (activeRibbonTab = 'review')}
-      >
-        {tr('review')}
-      </button>
-      <button
-        aria-selected={activeRibbonTab === 'view'}
-        role="tab"
-        type="button"
-        onclick={() => (activeRibbonTab = 'view')}
-      >
-        {tr('view')}
-      </button>
+      {#each ribbonOrder as tabId (tabId)}
+        <button
+          aria-controls="ribbon-tabpanel"
+          aria-selected={activeRibbonTab === tabId}
+          id={`ribbon-${tabId}-tab`}
+          onkeydown={(event) => handleRibbonTabKeydown(event, tabId)}
+          role="tab"
+          tabindex={activeRibbonTab === tabId ? 0 : -1}
+          type="button"
+          onclick={() => (activeRibbonTab = tabId)}
+        >
+          {tr(tabId)}
+        </button>
+      {/each}
     </div>
 
-    <div class="ribbon-groups">
+    <div class="ribbon-groups" id="ribbon-tabpanel" role="tabpanel" aria-labelledby={`ribbon-${activeRibbonTab}-tab`}>
     <div class:hidden-ribbon={activeRibbonTab !== 'home'} class="tool-group" role="group" aria-label={tr('history')}>
       <button disabled={!editorEditable} title={shortcutTitle(tr('undo'), 'undo')} type="button" onclick={undoDocument}>{tr('undo')}</button>
       <button disabled={!editorEditable} title={shortcutTitle(tr('redo'), 'redo')} type="button" onclick={redoDocument}>{tr('redo')}</button>
@@ -6885,9 +6874,9 @@
     </div>
   </footer>
 
-  <iframe bind:this={printFrame} class="print-frame" title={tr('printFrame')} tabindex="-1"
-    sandbox="allow-same-origin allow-modals"></iframe>
 </main>
+
+<div bind:this={printHost} aria-hidden="true"></div>
 
 <dialog lang={settings.ui_locale} dir={uiDirection}
   bind:this={draftDialog}

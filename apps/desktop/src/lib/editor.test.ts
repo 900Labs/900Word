@@ -15,6 +15,7 @@ import {
   insertTableTransaction,
   mapSpellIssuesToEditorRanges,
   pastePlainTextAsBlocksTransaction,
+  recordComposedTextTransaction,
   recordSelectedDeletionTransaction,
   recordTextInsertionTransaction,
   removeEditorCommentTransaction,
@@ -43,6 +44,57 @@ import {
 } from './editor';
 import { supportedSchema } from './editorSchema';
 import { editorDocToWordCoreBlocks } from './documentProjection';
+
+describe('recordComposedTextTransaction', () => {
+  function initialState(text: string, from: number, to = from) {
+    const doc = supportedSchema.node('doc', null, [supportedSchema.node('paragraph', null, [supportedSchema.text(text)])]);
+    return EditorState.create({ doc, selection: TextSelection.create(doc, from, to) });
+  }
+
+  it('records only the committed word when provisional candidates changed', () => {
+    const before = initialState('Known ', 7);
+    const firstCandidate = before.apply(before.tr.insertText('に', 7));
+    const composed = firstCandidate.tr.insertText('日本語', 7, 8).doc;
+    const commit = recordComposedTextTransaction(before, composed);
+
+    expect(commit?.doc.textContent).toBe('Known 日本語');
+    const inserted = commit?.doc.firstChild?.lastChild;
+    expect(inserted?.text).toBe('日本語');
+    expect(inserted?.marks.map((mark) => mark.attrs.kind)).toEqual(['insertion']);
+    expect(commit?.selection.head).toBe(10);
+  });
+
+  it('records the actual pre-composition text as a deletion when replacing it', () => {
+    const before = initialState('Known old text', 7, 10);
+    const composed = before.tr.insertText('新', 7, 10).doc;
+    const commit = recordComposedTextTransaction(before, composed);
+
+    expect(commit?.doc.textContent).toBe('Known old新 text');
+    expect(commit?.doc.firstChild?.child(1).marks.map((mark) => mark.attrs.kind)).toEqual(['deletion']);
+    expect(commit?.doc.firstChild?.child(2).marks.map((mark) => mark.attrs.kind)).toEqual(['insertion']);
+  });
+
+  it('matches edits to surrounding text and skips canceled compositions', () => {
+    const before = initialState('cafe', 5);
+    const composed = before.tr.insertText('é', 4, 5).doc;
+    const commit = recordComposedTextTransaction(before, composed);
+
+    expect(commit?.doc.textContent).toBe('cafeé');
+    expect(commit?.doc.firstChild?.child(1).text).toBe('e');
+    expect(commit?.doc.firstChild?.child(1).marks.map((mark) => mark.attrs.kind)).toEqual(['deletion']);
+    expect(recordComposedTextTransaction(before, before.doc)).toBeUndefined();
+  });
+
+  it('keeps complete Unicode characters when the surrounding-text diff shares a surrogate', () => {
+    const before = initialState('A😀B', 4);
+    const composed = before.tr.insertText('😁', 2, 4).doc;
+    const commit = recordComposedTextTransaction(before, composed);
+
+    expect(commit?.doc.textContent).toBe('A😀😁B');
+    expect(commit?.doc.firstChild?.child(1).text).toBe('😀');
+    expect(commit?.doc.firstChild?.child(2).text).toBe('😁');
+  });
+});
 
 describe('findEditorDocMatches', () => {
   it('replaces only the matched original characters after a lowercase expansion', () => {

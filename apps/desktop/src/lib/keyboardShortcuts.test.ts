@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
   identifyGlobalShortcut,
+  isCompositionKeydown,
   isFormFieldTarget,
   normalizeShortcutLabel,
   shortcutLabel,
   shortcutLabels,
-  shortcutPlatformFromNavigator
+  shortcutPlatformFromNavigator,
+  tabIndexForKey
 } from './keyboardShortcuts';
 
 describe('keyboard shortcut labels', () => {
@@ -37,6 +39,13 @@ describe('keyboard shortcut labels', () => {
 });
 
 describe('identifyGlobalShortcut', () => {
+  it('leaves shortcut-like keys to the input method through composition and commit', () => {
+    expect(identifyGlobalShortcut({ key: 'n', metaKey: true, isComposing: true })).toBeNull();
+    expect(identifyGlobalShortcut({ key: 'p', ctrlKey: true, isComposing: false, keyCode: 229 })).toBeNull();
+    expect(isCompositionKeydown({ isComposing: true })).toBe(true);
+    expect(isCompositionKeydown({ keyCode: 229 })).toBe(true);
+    expect(isCompositionKeydown({ isComposing: false, keyCode: 13 })).toBe(false);
+  });
   it('matches existing formatting and file commands with Cmd or Ctrl', () => {
     expect(identifyGlobalShortcut({ key: 'b', metaKey: true })).toBe('bold');
     expect(identifyGlobalShortcut({ key: 'B', ctrlKey: true })).toBe('bold');
@@ -95,5 +104,21 @@ describe('identifyGlobalShortcut', () => {
     expect(
       identifyGlobalShortcut({ key: '1', code: 'Digit1', altKey: true, target: { tagName: 'SELECT' } })
     ).toBeNull();
+  });
+});
+
+describe('tabIndexForKey', () => {
+  it('uses the visual arrow direction and wraps at either end', () => {
+    expect(tabIndexForKey('ArrowLeft', 0, 5, 'ltr')).toBe(4);
+    expect(tabIndexForKey('ArrowRight', 4, 5, 'ltr')).toBe(0);
+    expect(tabIndexForKey('ArrowLeft', 4, 5, 'rtl')).toBe(0);
+    expect(tabIndexForKey('ArrowRight', 0, 5, 'rtl')).toBe(4);
+  });
+
+  it('moves to an endpoint or lets other keys proceed normally', () => {
+    expect(tabIndexForKey('Home', 2, 5, 'rtl')).toBe(0);
+    expect(tabIndexForKey('End', 2, 5, 'ltr')).toBe(4);
+    expect(tabIndexForKey('Tab', 2, 5, 'ltr')).toBeUndefined();
+    expect(tabIndexForKey('Enter', 2, 5, 'rtl')).toBeUndefined();
   });
 });

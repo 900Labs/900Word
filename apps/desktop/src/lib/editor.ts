@@ -18,6 +18,7 @@ import { countWords } from './documentStats';
 import { findTextRanges, type FindRange } from './findReplace';
 import { supportedSchema } from './editorSchema';
 import { disallowedModelTextMatches, sanitizeBookmarkId, sanitizeEditorHref, sanitizeModelText } from './editorSecurity';
+import { isCompositionKeydown } from './keyboardShortcuts';
 import { smartTypingEnabled, smartTypingReplacement, type SmartTypingSettings } from './smartTyping';
 
 export type SupportedMarkName =
@@ -157,6 +158,7 @@ const TABLE_COLUMN_WIDTH_TOTAL_PER_MILLE = 1000;
 const MIN_TABLE_COLUMN_WIDTH_PER_MILLE = 50;
 
 const spellDecorationStore = new WeakMap<EditorView, SpellDecorationHolder>();
+const pendingTrackedComposition = new WeakMap<EditorView, () => void>();
 const REFRESH_SELECTION_FORMATTING_META = '900word-refresh-selection-formatting';
 const LOCAL_TRACKED_CHANGE_AUTHOR = 'Local User';
 
@@ -171,6 +173,13 @@ export function createEditor(
   });
 
   const spellDecorations: SpellDecorationHolder = { value: DecorationSet.empty };
+  function reportDocumentChange(editorView: EditorView) {
+    onChange({
+      text: editorDocPlainText(editorView.state.doc),
+      blocks: editorDocToWordCoreBlocks(editorView.state.doc.toJSON() as EditorDoc, document.styles)
+    });
+  }
+
   const view = new EditorView(host, {
     state,
     attributes: {
@@ -182,6 +191,9 @@ export function createEditor(
       return spellDecorations.value;
     },
     handleTextInput(editorView, from, to, text) {
+      if (pendingTrackedComposition.has(editorView)) {
+        return false;
+      }
       const safeText = sanitizeModelText(text);
       if (text !== safeText && safeText.length === 0) {
         return true;
@@ -219,6 +231,9 @@ export function createEditor(
       return true;
     },
     handleKeyDown(editorView, event) {
+      if (isCompositionKeydown(event)) {
+        return false;
+      }
       if (
         options.trackChanges?.recording &&
         (event.key === 'Backspace' || event.key === 'Delete') &&
@@ -261,6 +276,40 @@ export function createEditor(
       return true;
     },
     handleDOMEvents: {
+      compositionstart(editorView) {
+        if (!options.trackChanges?.recording || editorView.composing) {
+          return false;
+        }
+        flushPendingEditorChanges(editorView);
+        const before = editorView.state;
+        // Keep provisional candidates in the editor until the input method commits.
+        pendingTrackedComposition.set(editorView, () => {
+          const current = editorView.state;
+          if (before.doc.eq(current.doc)) {
+            return;
+          }
+          const tracked = recordComposedTextTransaction(before, current.doc, options.trackChanges?.author);
+          if (!tracked) {
+            reportDocumentChange(editorView);
+            return;
+          }
+          const transaction = current.tr.replaceWith(0, current.doc.content.size, tracked.doc.content);
+          transaction.setSelection(TextSelection.create(transaction.doc, tracked.selection.head));
+          editorView.dispatch(transaction);
+        });
+        return false;
+      },
+      compositionend(editorView) {
+        if (pendingTrackedComposition.has(editorView)) {
+          // Let ProseMirror handle the native event before draining its final DOM change.
+          queueMicrotask(() => {
+            if (!editorView.isDestroyed && !editorView.composing) {
+              flushPendingEditorChanges(editorView);
+            }
+          });
+        }
+        return false;
+      },
       focus() {
         options.onInteraction?.();
         return false;
@@ -292,13 +341,10 @@ export function createEditor(
       if (transaction.selectionSet || transaction.getMeta(REFRESH_SELECTION_FORMATTING_META) === true) {
         options.onSelectionChange?.(snapshotEditorSelection(view));
       }
-      if (!documentChanged) {
+      if (!documentChanged || pendingTrackedComposition.has(view)) {
         return;
       }
-      onChange({
-        text: editorDocPlainText(view.state.doc),
-        blocks: editorDocToWordCoreBlocks(view.state.doc.toJSON() as EditorDoc, document.styles)
-      });
+      reportDocumentChange(view);
     }
   });
 
@@ -310,6 +356,10 @@ export function createEditor(
 export function flushPendingEditorChanges(view: EditorView | undefined): void {
   if (!view?.editable || view.isDestroyed) {
     return;
+  }
+  const finishComposition = pendingTrackedComposition.get(view);
+  if (finishComposition && view.composing) {
+    throw new Error('Finish composing text before continuing.');
   }
 
   // ProseMirror can queue a DOM change on blur before it dispatches the editor transaction.
@@ -323,6 +373,10 @@ export function flushPendingEditorChanges(view: EditorView | undefined): void {
   }
   domObserver.forceFlush();
   domObserver.flush();
+  if (finishComposition) {
+    pendingTrackedComposition.delete(view);
+    finishComposition();
+  }
 }
 
 export function sanitizeEditorTextTransaction(transaction: Transaction): void {
@@ -687,6 +741,50 @@ export function recordTextInsertionTransaction(
   const textNode = supportedSchema.text(text, insertionMarks(transaction, insertionMark));
   transaction = transaction.insert(insertionPosition, textNode);
   return transaction.setSelection(TextSelection.create(transaction.doc, insertionPosition + text.length));
+}
+
+export function recordComposedTextTransaction(
+  before: EditorState,
+  composedDocument: ProseMirrorNode,
+  author = LOCAL_TRACKED_CHANGE_AUTHOR
+): Transaction | undefined {
+  const start = before.doc.content.findDiffStart(composedDocument.content);
+  const end = before.doc.content.findDiffEnd(composedDocument.content);
+  if (start === null || !end) {
+    return undefined;
+  }
+
+  // Prefer the starting selection to disambiguate repeated characters. Some input methods
+  // also edit surrounding text, so fall back to the document diff when the selection differs.
+  const delta = composedDocument.content.size - before.doc.content.size;
+  const diffFrom = Math.min(start, end.a, end.b);
+  const extendStart = splitsSurrogatePair(before.doc, diffFrom) || splitsSurrogatePair(composedDocument, diffFrom);
+  const extendEnd = splitsSurrogatePair(before.doc, end.a) || splitsSurrogatePair(composedDocument, end.b);
+  const candidates = [
+    { from: before.selection.from, to: before.selection.to, composedEnd: before.selection.to + delta },
+    { from: diffFrom - Number(extendStart), to: end.a + Number(extendEnd), composedEnd: end.b + Number(extendEnd) }
+  ];
+  for (const { from, to, composedEnd } of candidates) {
+    if (!isValidDocumentRange(composedDocument, from, composedEnd) ||
+        splitsSurrogatePair(before.doc, from) || splitsSurrogatePair(before.doc, to)) {
+      continue;
+    }
+    const text = composedDocument.textBetween(from, composedEnd, '', () => '');
+    if (text !== sanitizeModelText(text) ||
+        (composedEnd > from && !textRangeMatches(composedDocument, from, composedEnd, text)) ||
+        !before.tr.insertText(text, from, to).doc.eq(composedDocument)) {
+      continue;
+    }
+    const selection = { from, to, empty: from === to };
+    return text ? recordTextInsertionTransaction(before, text, selection, author) :
+      recordSelectedDeletionTransaction(before, selection, author);
+  }
+  return undefined;
+}
+
+function splitsSurrogatePair(doc: ProseMirrorNode, pos: number): boolean {
+  return pos > 0 && pos < doc.content.size &&
+    /^[\uD800-\uDBFF][\uDC00-\uDFFF]$/.test(doc.textBetween(pos - 1, pos + 1, '', () => ''));
 }
 
 export function recordSelectedDeletionTransaction(

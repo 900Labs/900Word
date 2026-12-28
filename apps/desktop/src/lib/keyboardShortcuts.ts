@@ -31,6 +31,8 @@ export interface KeyboardShortcutEventLike {
   ctrlKey?: boolean;
   altKey?: boolean;
   shiftKey?: boolean;
+  isComposing?: boolean;
+  keyCode?: number;
   target?: unknown;
 }
 
@@ -129,6 +131,9 @@ export function shortcutPlatformFromNavigator(
 }
 
 export function identifyGlobalShortcut(event: KeyboardShortcutEventLike): GlobalShortcutCommand | null {
+  if (isCompositionKeydown(event)) {
+    return null;
+  }
   const command = identifyShortcutCommand(event);
   if (!command) {
     return null;
@@ -137,6 +142,21 @@ export function identifyGlobalShortcut(event: KeyboardShortcutEventLike): Global
     return null;
   }
   return command;
+}
+
+export function isCompositionKeydown(event: Pick<KeyboardShortcutEventLike, 'isComposing' | 'keyCode'>): boolean {
+  // Some IMEs report the commit key as 229 after composition has already ended.
+  return event.isComposing === true || event.keyCode === 229;
+}
+
+export function tabIndexForKey(key: string, currentIndex: number, count: number, direction: 'ltr' | 'rtl') {
+  switch (key) {
+    case 'Home': return 0;
+    case 'End': return count - 1;
+    case 'ArrowLeft': return (currentIndex + (direction === 'rtl' ? 1 : -1) + count) % count;
+    case 'ArrowRight': return (currentIndex + (direction === 'rtl' ? -1 : 1) + count) % count;
+    default: return undefined;
+  }
 }
 
 export function isFormFieldTarget(target: unknown): boolean {
