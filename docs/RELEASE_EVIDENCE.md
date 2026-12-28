@@ -68,9 +68,31 @@ This entry supplements the v0.1.0 record. It describes local validation of Sprin
 | Check | Evidence | Limit |
 | --- | --- | --- |
 | [Local gate](QUALITY_GATE.md) | 412 Rust tests, 211 frontend tests, build, size budget, source scans, Clippy, SBOM, Cargo audit, Cargo Deny and npm audit passed on macOS arm64 | Nine allowed informational Cargo warnings. No application exploitability claim. |
-| [Native workflow](../apps/desktop/src-tauri/examples/native_workflow/main.rs) | System WebView, real document commands, ODT save and reopen, canceled Close and Quit, failed saves, PDF disclosure and substitutions passed | Synthetic chooser paths. Direct Dock Quit and forced termination can bypass application prompts. |
+| [Native workflow](../apps/desktop/src-tauri/examples/native_workflow/main.rs) | System WebView, real document commands, ODT save and reopen, canceled Close and Quit, failed saves, PDF disclosure and substitutions passed | Synthetic chooser paths. The original 080 run left AppKit termination open for Sprint 081. |
 | Compatibility sample | Generated ODT, DOCX and HTML converted with LibreOfficeDev 26.8.0.0.alpha0 build `2c87e51e`. Poppler 26.09.0 extracted Item, Status and Notes columns and pending deleted text from each, as well as native PDF | Headless diagnostics only. A third-party save-back changed some ODT presentation and note semantics. |
-| Output | A constrained table returned a layout error. All 20 wide text groups survived extraction. The macOS preview request reached native printing | No print job sent. Sheet contents, cancellation, repeat use and other platforms need observation. |
+| Output | A constrained table returned a layout error. All 20 wide text groups survived extraction. The macOS preview request reached native printing | No print job sent. See Sprint 081 for the subsequent cancellation checks. |
 | Performance and access | The bundle stayed within budget. The browser probes covered RTL, large controls, focus and high contrast | No low-resource hardware qualification or native screen-reader pass. |
 
 The full [visual suite matrix](COMPATIBILITY_TESTING.md) remains **not-run**. Keep compatibility claims bounded. Before a release, record the exact revision, hosted check results, open limits and artifact evidence in the release record. Never include machine-specific paths or private documents.
+
+## Sprint 081 local acceptance — 28 December 2026
+
+The [native acceptance record](sprints/sprint-081-native-acceptance.md) covers application and test revision `de78a2d4949d89e85320ff1bf2d79dc61fb8a34f`. The testing used generated documents. No hosted run, release tag or binary package is represented here.
+
+| Environment | Observed | Remaining evidence |
+| --- | --- | --- |
+| macOS 27.3 arm64 | 413 Rust tests including the late print request regression. Native editing, both AppKit Quit paths, real Open and Save As cancellation and two visible print sheets passed. | Physical Dock click, OS session termination, positive native file selection and actual printer output. |
+| Debian 12 arm64, WebKitGTK 2.50.6, GTK 3.24.38 | 412 Rust tests, native writing and two real Print dialog cancellations under D-Bus and Xvfb passed. The driver verified fresh frame text and an unchanged draft. | Desktop session with assistive technology and physical hardware. The isolated test omitted the system bus and real printers. |
+| Windows x64 MSVC target | Rust 1.92 `cargo check --locked --workspace --all-targets --target x86_64-pc-windows-msvc --features tauri/custom-protocol` passed after including the existing artwork in an ICO resource. | Native WebView2, file dialogs, printing and input on a Windows host. |
+| Frontend | 221 Vitest tests, Svelte checks, TypeScript lint and builds passed on Node 20.19.0, 22.12.0 and 24.20.0. The 601,431-byte distribution passed the size budget. Chromium and WebKit keyboard and composition diagnostics passed. | Native screen-reader announcements and physical input methods. Vite still warns about the 538,720-byte JavaScript chunk. |
+| Office applications | Word 16.118.1 read the generated DOCX structure. LibreOfficeDev rendered, saved and reopened generated documents with [documented losses](COMPATIBILITY_TESTING.md#sprint-081-local-diagnostic). | Full interactive suite matrix, including Google Docs and ONLYOFFICE. |
+
+### Constrained Linux diagnostic
+
+One debug run of `native_workflow` used `WORD_MEASURE_IDLE=1` in a Debian container limited to one CPU, 1 GiB of memory and no swap. The ready interval ran from 1,307 to 3,310 ms. Median cgroup memory across 27 idle samples was 481.4 MiB. Peak memory was 537.0 MiB and the kernel recorded no out-of-memory events. These figures cover the entire container, including the virtual display and WebKit processes.
+
+| Page load | Input to dirty state | Save | Reopen | PDF warning |
+| ---: | ---: | ---: | ---: | ---: |
+| 610 ms | 98 ms | 218 ms | 17 ms | 17 ms |
+
+Timings include polling and temporary chooser responses. The sample is a small generated draft. A physical-device performance budget still requires representative documents, repeated runs and a specified device per [ADR 012](adr/012-platform-performance-budget.md).

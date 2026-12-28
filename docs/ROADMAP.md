@@ -722,7 +722,7 @@ Merged after v0.1.0. See the [hardening record](sprints/sprint-077-security-hard
 
 ## Sprint 078 — Writing workflow
 
-[Implementation and local checks](sprints/sprint-078-writing-workflow.md) cover editor startup, draft protection, save limits, recovery status and dependencies. Native Dock Quit remains outside the verified guard.
+[Implementation and local checks](sprints/sprint-078-writing-workflow.md) cover editor startup, draft protection, save limits, recovery status and dependencies. Sprint 081 extends this guard to normal AppKit termination.
 
 ## Sprint 079 — Document integrity
 
@@ -731,3 +731,7 @@ Merged after v0.1.0. See the [hardening record](sprints/sprint-077-security-hard
 ## Sprint 080 — Output and source qualification
 
 [Output checks](sprints/sprint-080-output-qualification.md) cover constrained PDF layout, export warnings, printing and accessibility. Hosted checks, manual application and device coverage and publication are distinct milestones. See the [evidence ledger](RELEASE_EVIDENCE.md).
+
+## Sprint 081 — Native quit, printing and cross-platform acceptance
+
+[Implementation and local checks](sprints/sprint-081-native-acceptance.md) extend the draft guard to AppKit termination, release print previews on cancellation, and test fresh output from the menu and shortcut. The native editing workflow now has macOS, Linux and Windows CI jobs. The [evidence ledger](RELEASE_EVIDENCE.md) distinguishes actual dialog runs, target checks and remaining device work.

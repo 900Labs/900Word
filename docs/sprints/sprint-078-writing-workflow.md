@@ -25,4 +25,4 @@ The workspace uses ZIP 9.7.3 to retain Rust 1.88 support, Jiff for timestamps an
 
 ## Follow-ups
 
-The macOS application menu and Cmd-Q route through the same guarded exit request. Dock Quit and system termination may bypass the guard in the current runtime. Save first or use the manual Autosave action. Test those paths and native file dialogs separately on each target platform. No automatic background copy of private documents was introduced.
+The macOS application menu and Cmd-Q route through the same guarded exit request. At this milestone, Dock Quit could bypass the guard. [Sprint 081](sprint-081-native-acceptance.md) added the ordinary AppKit termination callback and tested both final decisions. Save first or use the manual Autosave action. Test those paths and native file dialogs separately on each target platform. No automatic background copy of private documents was introduced.

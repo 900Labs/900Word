@@ -44,7 +44,9 @@ Editor sync flow:
 6. Save, snapshot, replacement and sharing drain pending DOM and editor commands. The [draft workflow](../apps/desktop/src/lib/draftWorkflow.ts) serializes document transitions and offers Save, Discard or Cancel for dirty work.
 7. `word-odf` enforces the native package budget before the desktop writes saved files, templates or recovery snapshots. After Save, the result records the new target and reports a recovery-list problem independently.
 
-For printing, Rust generates the sanitized document. The [macOS preview](../apps/desktop/src-tauri/src/printing.rs) serves it once to a dedicated local WebView with no network fetch. Other hosts use a sandboxed frame after load and font readiness. See [ADR 006](adr/006-pdf-export-strategy.md).
+On macOS, the [termination plugin](../apps/desktop/src-tauri/src/macos_termination.rs) adds the optional `applicationShouldTerminate:` method to the locked Tao application delegate. It refuses to overwrite an existing implementation or install on a different class. The initial AppKit request is canceled while the editor drains input and decides whether to approve an ordinary Tauri exit. The OS may need a second logout or restart request. Check this integration before updating Tao or Tauri.
+
+For printing, Rust generates a sanitized document. The [macOS preview](../apps/desktop/src-tauri/src/printing.rs) serves it once to a dedicated local WebView. An AppKit completion callback disposes of that specific window after cancellation or completion. Other hosts use a [fresh sandboxed frame](../apps/desktop/src/lib/printWorkflow.ts) after load and font readiness. See [ADR 006](adr/006-pdf-export-strategy.md).
 
 DOCX conversion flow:
 

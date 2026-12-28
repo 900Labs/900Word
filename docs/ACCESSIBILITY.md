@@ -36,3 +36,10 @@ Accessibility smoke checks are part of the release hardening roadmap.
 The editor exposes a localized textbox name, multiline state and read-only state. File status uses a live region. A persistent notice explains source overwrite protection or unavailable recovery listings. Detailed import diagnostics can remain in English.
 
 When testing draft decisions, check that Cancel receives focus first, Tab and Shift-Tab cycle the choices, Escape cancels, and an interrupted Save As leaves both selected text and Undo available. Repeat with large controls, high contrast and an RTL locale. Check the same controls with native assistive technology before making a platform claim.
+
+## Sprint 081 input and keyboard checks
+
+- While input method composition is active, shortcut handling leaves editing keys, Find Enter and composing modifier keys to the input method. This includes the legacy key code 229. With Track Changes on, finish the active candidate before saving, exiting or changing documents.
+- For a tracked text input, compose `に` and commit `日本語`. Verify that only the committed insertion appears in review, the provisional text never becomes a tracked deletion and one Undo restores the original. Repeat with an existing selection and with a canceled composition.
+- In the workspace and ribbon tab lists, Left and Right move by visual direction, including RTL. Home and End select the first and last logical tabs. Tab visits the active tab in each list. Escape from the open File menu restores focus to its trigger.
+- The read-only editor accepts keyboard focus with a visible outline. Verify its name, read-only state and status announcements with a screen reader. The browser accessibility tree and synthetic composition events provide partial coverage. Record physical keyboards, input methods, assistive technology and host versions separately.

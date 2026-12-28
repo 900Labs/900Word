@@ -23,4 +23,4 @@ Run [the source checks](../QUALITY_GATE.md) and [external fixture process](../CO
 
 ## Follow-ups before wider claims
 
-Observe print preview, cancellation and repeated print actions on supported desktop hosts. Verify native screen readers, input methods, actual file dialogs and macOS Dock Quit. Run the visual office-suite matrix and capture launch, idle memory, input latency, save and export on declared low-resource hardware. Record any limitations in release notes. The local run cannot establish those results.
+See [Sprint 081](sprint-081-native-acceptance.md) for subsequent native results and remaining platform checks. The original follow-up was to observe preview, cancellation and repeat printing on supported desktop hosts. Verify native screen readers, input methods, actual file dialogs and macOS Dock Quit. Run the visual office-suite matrix and capture launch, idle memory, input latency, save and export on declared low-resource hardware. Record any limitations in release notes. The local run cannot establish those results.

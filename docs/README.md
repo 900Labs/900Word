@@ -7,6 +7,7 @@ Start with the root [README](../README.md) for product overview and source-build
 - [078 · Writing and draft protection](sprints/sprint-078-writing-workflow.md)
 - [079 · Document integrity](sprints/sprint-079-document-integrity.md)
 - [080 · Output and source qualification](sprints/sprint-080-output-qualification.md)
+- [081 · Native quit, printing and cross-platform acceptance](sprints/sprint-081-native-acceptance.md)
 
 ## Build, Release, And Validation
 

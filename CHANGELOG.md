@@ -34,7 +34,10 @@ All notable changes to 900Word are tracked here.
 - Preserve visible ODT section text, distinct supported range comments, column declarations, captions and page regions. Report unsupported point annotations.
 - Keep supported DOCX content-control text, wrapped cells, headers, blank paragraphs and repeated image occurrences with distinct drawing identifiers.
 - Prevent pagination retries without progress and wrap text using font widths. Report unsupported WinAnsi characters for the selected PDF pages. Warn about pending deletions before export and print.
-- Load an isolated print view before requesting the system dialog. On macOS, close the previous preview before printing again.
+- Protect unsaved edits on ordinary macOS AppKit quit requests, including the path used by Dock Quit. A failed or canceled save keeps the draft open.
+- Release the macOS print preview after dismissal and isolate repeated Linux and Windows print requests in fresh frames.
+- Keep provisional input candidates out of tracked text edits. Preserve input method keystrokes, restore focus after menu dismissal and support keyboard navigation of ribbon tabs in both text directions.
+- Supply the Windows resource compiler with an ICO containing the existing application artwork.
 - Editor undo/redo, open, open-recent, and template-load actions no longer race with in-flight editor syncs, which previously could silently re-apply edits the user had undone.
 
 ## 0.1.0 - 2026-07-07

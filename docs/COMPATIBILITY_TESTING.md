@@ -88,3 +88,17 @@ Operating system: <generic OS/version>
 - Binary releases should include at least one local office-suite pass for `.odt`, `.docx`, and `.pdf`.
 - Do not claim Microsoft Word, Google Docs, LibreOffice, or ONLYOFFICE compatibility unless the matching matrix row is `pass` or `degraded-documented` for the release candidate.
 - Any `fail` result must either block the release or be documented as a known limitation before release notes are published.
+
+## Sprint 081 local diagnostic
+
+On macOS 27.3 arm64, the generated compatibility sample from `99b25d5c8b` was opened locally with the following results. This diagnostic covers one sample and a visible-image control. It leaves the full interactive matrix above open.
+
+| Reader | What was verified | Limits observed |
+| --- | --- | --- |
+| Microsoft Word 16.118.1 for Mac | Read-only DOCX open with repair mode off. The object model found the heading, caption and column labels, one 3 × 3 table, one footnote, two revisions and the exact generated comment text. | No save-back, visual layout or PDF acceptance. |
+| LibreOfficeDev 26.8.0.0.alpha0 `2c87e51e` | Headless ODT, DOCX and HTML open, save as a separate copy, reopen and render. Visual comparison of pages rendered with Poppler 26.09.0 confirmed headings, nine cells in order, caption, note text and pending deleted text. | ODT and DOCX were each one page. HTML took two pages and produced a companion image on save. No interactive repair dialog check. |
+| macOS AppKit `textutil` | Plain text extraction recovered all nine cells and the caption in all three formats. | Extraction omitted ODT and DOCX page regions and note bodies, plus the DOCX deleted run. |
+
+When 900Word reopened the LibreOffice copies, ODT retained the anchored comment and live footer fields but lost list nesting, table widths and fills, some image presentation, and structured contents, note and revision data. DOCX retained nested lists, table widths and fills, the comment, note, revisions and image alt text. Its caption association, image alignment, structured contents and live footer fields were lost.
+
+HTML is export-only in 900Word. The default HTML conversion produced ODF Text Web, which the native reader rejected. Choosing the Writer HTML import filter produced standard ODT that opened with warnings. Keep the original when testing conversions and check the visible copy for pending deletions.

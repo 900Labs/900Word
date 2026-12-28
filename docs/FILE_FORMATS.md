@@ -21,7 +21,7 @@ OpenDocument Text (`.odt`) is the native saved format.
 - Supported DOCX content controls and smart tags import their text. Wrappers, form behavior and control metadata are not recreated. Empty paragraphs and separate placements of a shared image retain their structure.
 - Native and converted text imports preserve numeric XML references in the tested paragraph contexts. Unsupported control characters are removed at the editing boundary.
 - Export and Print ask about pending deletions. Accept deletions before sharing if the recipient should not see that text. PDF uses WinAnsi and reports substitutions for unrepresentable characters. Text shaping and font embedding remain outside the lightweight writer.
-- On macOS, close the separate print preview before printing again. A request to print gives no assurance that a physical page was printed.
+- The separate macOS preview closes after cancellation or completion. Linux and Windows load a fresh isolated print page per request. “Print requested” only confirms the request. Check the system dialog before continuing.
 
 ## Current ODT Limits
 
