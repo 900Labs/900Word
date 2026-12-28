@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { Fragment, Slice } from 'prosemirror-model';
 import { EditorState, NodeSelection, TextSelection, type Transaction } from 'prosemirror-state';
 import { Decoration } from 'prosemirror-view';
 import {
@@ -22,9 +23,12 @@ import {
   moveToAdjacentTableCellTransaction,
   orderedListMarkerPlugin,
   pastePlainTextAsBlocksTransaction,
+  recordAdjacentDeletionTransaction,
   recordComposedTextTransaction,
+  recordPastedTextTransaction,
   recordSelectedDeletionTransaction,
   recordTextInsertionTransaction,
+  removeInheritedRevisionFromInput,
   removeEditorCommentTransaction,
   removePageBreakTransaction,
   removeEditorNoteReferenceTransaction,
@@ -47,6 +51,7 @@ import {
   selectedEditorText,
   smartTypingInputTransaction,
   splitEditorTextblockTransaction,
+  stripPastedTrackedChanges,
   toggleEditorMark,
   toggleEditorListTransaction,
   toggleEditorMarkTransaction
@@ -176,6 +181,178 @@ describe('editor keyboard editing', () => {
     const before = continueListOnEnterTransaction(stateAt(doc, start));
     expect(before?.doc.child(0).child(0).child(0).attrs.bookmarkId).toBeNull();
     expect(before?.doc.child(0).child(1).child(0).eq(item.child(0))).toBe(true);
+  });
+});
+
+describe('tracked typing and deletion', () => {
+  const body = (...content: Array<ReturnType<typeof supportedSchema.text>>) =>
+    supportedSchema.node('doc', null, supportedSchema.node('paragraph', null, content));
+  const revision = supportedSchema.mark('trackedChange', {
+    id: 'chg-existing', kind: 'insertion', author: 'Imported author', createdAt: '2025-01-01T00:00:00.000Z'
+  });
+  const note = supportedSchema.node('note_reference', { kind: 'footnote', id: 'note-kept', label: '1' });
+  const stateAt = (doc: ReturnType<typeof supportedSchema.node>, from: number, to = from) =>
+    EditorState.create({ doc, selection: TextSelection.create(doc, from, to) });
+
+  it('records and advances across a whole grapheme in either direction', () => {
+    const emoji = '👩🏽‍💻';
+    const doc = body(supportedSchema.text('Aé' + emoji + 'B'));
+    const from = 3;
+    const to = from + emoji.length;
+    for (const [position, direction, next] of [[to, -1, from], [from, 1, to], [from + 2, 1, to]] as const) {
+      const state = stateAt(doc, position);
+      const deletion = recordAdjacentDeletionTransaction(state, direction)!;
+      expect(deletion.doc.textContent).toBe(doc.textContent);
+      expect(deletion.doc.firstChild?.child(1).text).toBe(emoji);
+      expect(deletion.doc.firstChild?.child(1).marks[0].attrs.kind).toBe('deletion');
+      expect(deletion.selection.from).toBe(next);
+      const repeated = recordAdjacentDeletionTransaction(state.apply(deletion), direction)!;
+      expect(repeated.doc.textContent).toBe(doc.textContent);
+      expect(repeated.selection.from).toBe(next + direction);
+    }
+  });
+
+  it('keeps combining characters together across comment and formatting spans', () => {
+    const comment = supportedSchema.mark('comment', { id: 'cmt-mark' });
+    const bold = supportedSchema.mark('bold');
+    const doc = body(supportedSchema.text('e', [comment]), supportedSchema.text('\u0301', [bold]));
+    const deleted = recordAdjacentDeletionTransaction(stateAt(doc, 3), -1)!;
+    const [base, accent] = deleted.doc.firstChild!.content.content;
+    expect(base.marks).toContain(comment);
+    expect(accent.marks).toContain(bold);
+    const changes = [base, accent].map((node) => node.marks.find((mark) => mark.type.name === 'trackedChange'));
+    expect(changes[0]?.attrs.kind).toBe('deletion');
+    expect(changes[1]).toEqual(changes[0]);
+    expect(recordSelectedDeletionTransaction(stateAt(doc, 1, 2))!.doc.eq(doc)).toBe(true);
+    expect(recordTextInsertionTransaction(stateAt(doc, 2), 'x')).toBeUndefined();
+  });
+
+  it('preserves older revisions, note atoms, and unaffected text when deleting or replacing', () => {
+    const comment = supportedSchema.mark('comment', { id: 'cmt-still-here' });
+    const doc = supportedSchema.node('doc', null, supportedSchema.node('paragraph', null, [
+      supportedSchema.text('a', [comment]), note, supportedSchema.text('rev', [revision]), supportedSchema.text('b')
+    ]));
+    const adjacentNote = recordAdjacentDeletionTransaction(stateAt(doc, 3), -1)!;
+    expect(adjacentNote.docChanged).toBe(false);
+    expect(adjacentNote.selection.from).toBe(2);
+    const adjacentRevision = recordAdjacentDeletionTransaction(stateAt(doc, 3), 1)!;
+    expect(adjacentRevision.docChanged).toBe(false);
+    expect(adjacentRevision.selection.from).toBe(4);
+
+    const selected = stateAt(doc, 1, 7);
+    const deleted = recordSelectedDeletionTransaction(selected)!;
+    const replacement = recordTextInsertionTransaction(selected, 'new')!;
+    for (const edit of [deleted, replacement]) {
+      const [left, remainingNote, existing, right] = edit.doc.firstChild!.content.content;
+      const deletion = left.marks.find((mark) => mark.type.name === 'trackedChange');
+      expect(deletion?.attrs.kind).toBe('deletion');
+      expect(left.marks).toContain(comment);
+      expect(remainingNote.eq(note)).toBe(true);
+      expect(existing.marks).toEqual([revision]);
+      expect(right.marks).toEqual([deletion]);
+    }
+    expect(replacement.doc.textContent).toBe('a1revbnew');
+  });
+
+  it('only extends an adjacent insertion when the caller provides its live typing mark', () => {
+    const state = stateAt(body(), 1);
+    const first = state.apply(recordTextInsertionTransaction(state, 'w')!);
+    const currentMark = first.doc.firstChild!.firstChild!.marks[0];
+    const continued = first.apply(recordTextInsertionTransaction(first, 'ord', undefined, 'Local User', currentMark)!);
+    expect(continued.doc.firstChild?.childCount).toBe(1);
+    expect(continued.doc.firstChild?.firstChild?.text).toBe('word');
+    expect(continued.doc.firstChild?.firstChild?.marks).toEqual([currentMark]);
+
+    const next = continued.apply(recordTextInsertionTransaction(continued, 'more')!);
+    expect(next.doc.firstChild?.childCount).toBe(2);
+    expect(next.doc.firstChild?.lastChild?.marks[0].attrs.id).not.toBe(currentMark.attrs.id);
+  });
+
+  it('records a single text paragraph pasted over a selection with its inline formatting intact', () => {
+    const doc = body(supportedSchema.text('Old text'));
+    const state = stateAt(doc, 1, 4);
+    const bold = supportedSchema.mark('bold');
+    const paragraph = supportedSchema.node('paragraph', null, [
+      supportedSchema.text('New ', [bold]), supportedSchema.text('words')
+    ]);
+    const paste = recordPastedTextTransaction(state, new Slice(Fragment.from(paragraph), 1, 1))!;
+    const [old, formatted, plain, rest] = paste.doc.firstChild!.content.content;
+    expect([old.text, formatted.text, plain.text, rest.text]).toEqual(['Old', 'New ', 'words', ' text']);
+    expect(old.marks[0].attrs.kind).toBe('deletion');
+    const insertion = plain.marks[0];
+    expect(insertion.attrs.kind).toBe('insertion');
+    expect(formatted.marks).toEqual([bold, insertion]);
+    expect(rest.marks).toEqual([]);
+    expect(recordPastedTextTransaction(state, new Slice(Fragment.fromArray([paragraph, paragraph]), 1, 1))).toBeUndefined();
+    expect(recordPastedTextTransaction(state, new Slice(Fragment.from(note), 0, 0))).toBeUndefined();
+  });
+
+  it('gives a pasted copy of revised text a new insertion identity', () => {
+    const deletion = supportedSchema.mark('trackedChange', { ...revision.attrs, id: 'chg-old-delete', kind: 'deletion' });
+    const bold = supportedSchema.mark('bold');
+    const source = body(supportedSchema.text('Old', [bold, revision]), supportedSchema.text(' edit', [deletion]));
+    const state = stateAt(source, source.content.size - 1);
+    const copy = new Slice(source.content, 1, 1);
+    const paste = recordPastedTextTransaction(state, stripPastedTrackedChanges(copy))!;
+    const [existingInsertion, existingDeletion, pastedBold, pastedPlain] = paste.doc.firstChild!.content.content;
+    expect(existingInsertion.marks).toEqual([bold, revision]);
+    expect(existingDeletion.marks).toEqual([deletion]);
+    const newRevision = pastedPlain.marks[0];
+    expect(newRevision.attrs.kind).toBe('insertion');
+    expect([revision.attrs.id, deletion.attrs.id]).not.toContain(newRevision.attrs.id);
+    expect(pastedBold.marks).toEqual([bold, newRevision]);
+    expect(paste.doc.textContent).toBe('Old editOld edit');
+  });
+
+  it('removes revision marks from nested clipboard content while keeping links, comments, and notes', () => {
+    const comment = supportedSchema.mark('comment', { id: 'cmt-imported' });
+    const link = supportedSchema.mark('link', { href: 'https://example.test/guide' });
+    const deletion = supportedSchema.mark('trackedChange', { ...revision.attrs, id: 'chg-old-delete', kind: 'deletion' });
+    const marked = supportedSchema.text('Revised link', [link, comment, revision, deletion]);
+    const paragraph = supportedSchema.node('paragraph', null, [marked, note]);
+    const item = supportedSchema.node('list_item', null, paragraph);
+    const list = supportedSchema.node('bullet_list', null, item);
+    const copy = new Slice(Fragment.from(list), 2, 1);
+    const cleaned = stripPastedTrackedChanges(copy);
+    expect(cleaned.openStart).toBe(2);
+    expect(cleaned.openEnd).toBe(1);
+    const cleanParagraph = cleaned.content.firstChild!.firstChild!.firstChild!;
+    expect(cleanParagraph.firstChild?.text).toBe(marked.text);
+    expect(cleanParagraph.firstChild?.marks).toEqual([link, comment]);
+    expect(cleanParagraph.lastChild).toBe(note);
+    expect(paragraph.firstChild?.marks).toEqual([link, comment, revision, deletion]);
+    expect(stripPastedTrackedChanges(cleaned)).toBe(cleaned);
+  });
+
+  it('removes an inherited deletion from new unrecorded text without changing its neighbors', () => {
+    const bold = supportedSchema.mark('bold');
+    const comment = supportedSchema.mark('comment', { id: 'cmt-imported' });
+    const deletion = supportedSchema.mark('trackedChange', { ...revision.attrs, kind: 'deletion' });
+    const doc = body(supportedSchema.text('old', [bold, comment, deletion]));
+    const state = stateAt(doc, 2);
+    const input = removeInheritedRevisionFromInput(state.tr.insertText('x', 2, 2), 2, 'x');
+    const [before, inserted, after] = input.doc.firstChild!.content.content;
+    expect([before.text, inserted.text, after.text]).toEqual(['o', 'x', 'ld']);
+    expect(inserted.marks).toEqual([bold, comment]);
+    expect(before.marks).toEqual([bold, comment, deletion]);
+    expect(after.marks).toEqual([bold, comment, deletion]);
+    expect(input.selection.from).toBe(3);
+
+    const newline = insertEditorLineBreakTransaction(state)!;
+    expect(newline.doc.firstChild?.child(1).text).toBe('\n');
+    expect(newline.doc.firstChild?.child(1).marks).toEqual([bold, comment]);
+  });
+
+  it('keeps Smart Typing from replacing earlier pending text', () => {
+    const settings = { typo_replacements: true, list_triggers: true };
+    for (const before of ['teh', '-']) {
+      const doc = body(supportedSchema.text(before, [revision]));
+      const cursor = 1 + before.length;
+      const state = stateAt(doc, cursor);
+      expect(smartTypingInputTransaction(state, cursor, cursor, ' ', {
+        capitalize_sentences: false, smart_quotes: false, smart_dashes: false, ...settings
+      })).toBeUndefined();
+    }
   });
 });
 

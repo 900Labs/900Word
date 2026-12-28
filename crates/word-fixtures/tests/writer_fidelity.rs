@@ -1,5 +1,7 @@
 use std::io::{Cursor, Read};
-use word_core::{AssetRef, Block, Document, Inline, InlineNoteReference, NoteKind, Table};
+use word_core::{
+    AssetRef, Block, Document, Inline, InlineNoteReference, NoteKind, Table, TrackedChangeKind,
+};
 use word_docx::{read_docx_bytes, write_docx_bytes};
 use word_fixtures::{compatibility_sample, writer_fidelity_sample};
 use word_odf::{read_odt_bytes, read_odt_bytes_with_limits, write_odt_bytes, PackageLimits};
@@ -52,36 +54,34 @@ fn generated_writer_odt_preserves_placed_content() {
         "Writer footnote and endnote citations"
     );
     check_reexport(&expected, &imported);
-    check_writer_diagnostics(&imported);
+    check_writer_diagnostics(&imported, &[]);
 }
 
 #[test]
-#[ignore = "requires WRITER_GENERATED_ODT_COPY pointing to the broad sample saved by Writer as ODT"]
-fn generated_writer_odt_preserves_text_and_spacing() {
+#[ignore = "requires WRITER_GENERATED_ODT_COPY pointing to the fresh generated broad sample saved by Writer as ODT"]
+fn generated_writer_odt_preserves_contents_review_text_and_spacing() {
     let limits = PackageLimits::default();
     let bytes = support::generated_copy("WRITER_GENERATED_ODT_COPY", limits.max_package_size);
     let imported = read_odt_bytes_with_limits(&bytes, limits).expect("import Writer Save As ODT");
-    check_writer_diagnostics(&imported);
     let native = write_odt_bytes(&imported).expect("save the broad report as native ODT");
     let reopened = read_odt_bytes(&native).expect("reopen the broad report");
     assert!(reopened.warnings.is_empty(), "{:?}", reopened.warnings);
     let expected = compatibility_sample();
     for actual in [&imported, &reopened] {
         let body = &actual.sections[0].blocks;
-        // Writer drops the generated contents metadata. Preserve the visible
-        // lines and links without guessing whether this is still a live index.
-        let Block::Paragraph(contents) = &body[1] else {
-            panic!("expected visible contents");
+        let Block::TableOfContents(contents) = &body[1] else {
+            panic!("expected live contents");
         };
-        assert_eq!(text(&contents.inlines).lines().count(), 4);
         assert_eq!(
-            contents
-                .inlines
-                .iter()
-                .filter_map(|run| run.link.as_deref())
-                .collect::<Vec<_>>(),
-            ["#compat-title", "#compat-content", "#compat-review"]
+            &body[1], &expected.sections[0].blocks[1],
+            "live contents title, labels, levels and links"
         );
+        for entry in &contents.entries {
+            assert!(body
+                .iter()
+                .any(|block| matches!(block, Block::Heading(heading)
+                if heading.bookmark_id.as_deref() == Some(entry.target_bookmark_id.as_str()))));
+        }
         for index in [2, 4, 5] {
             let (Block::Paragraph(source), Block::Paragraph(saved)) =
                 (&expected.sections[0].blocks[index], &body[index])
@@ -102,20 +102,49 @@ fn generated_writer_odt_preserves_text_and_spacing() {
         assert_eq!(table.column_widths, [250, 250, 500]);
         assert_eq!(actual.notes.len(), 1);
         assert_eq!(note_references(actual).len(), 1);
+        let (Some(Block::Paragraph(source)), Some(Block::Paragraph(saved))) =
+            (expected.sections[0].blocks.last(), body.last())
+        else {
+            panic!("expected review paragraph at the end of the broad sample");
+        };
+        assert_eq!(text(&saved.inlines), text(&source.inlines));
+        assert_eq!(
+            revision_runs(&saved.inlines),
+            revision_runs(&source.inlines)
+        );
     }
+    check_writer_diagnostics(
+        &imported,
+        &[(
+            "odt_unsupported_element",
+            "Unsupported ODT element 'section-properties' was ignored during import",
+        )],
+    );
 }
 
-fn check_writer_diagnostics(imported: &Document) {
+fn revision_runs(inlines: &[Inline]) -> Vec<(&str, TrackedChangeKind)> {
+    inlines
+        .iter()
+        .filter_map(|inline| {
+            inline
+                .tracked_change
+                .as_ref()
+                .map(|change| (inline.text.as_str(), change.kind))
+        })
+        .collect()
+}
+
+fn check_writer_diagnostics(imported: &Document, additional: &[(&str, &str)]) {
     let mut warnings: Vec<_> = imported
         .warnings
         .iter()
         .map(|warning| (warning.code.as_str(), warning.message.as_str()))
         .collect();
     warnings.sort_unstable();
-    assert_eq!(
-        warnings, WRITER_DECLARATION_WARNINGS,
-        "Writer ODT import diagnostics"
-    );
+    let mut expected = Vec::from(WRITER_DECLARATION_WARNINGS);
+    expected.extend_from_slice(additional);
+    expected.sort_unstable();
+    assert_eq!(warnings, expected, "Writer ODT import diagnostics");
 }
 
 fn check_reexport(expected: &Document, imported: &Document) {

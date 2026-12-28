@@ -2,6 +2,14 @@ import { describe, expect, it } from 'vitest';
 import { localeDirection, translate } from './i18n';
 
 describe('i18n', () => {
+  it('localizes contents and session history controls in both non-English locales', () => {
+    expect(translate('es-ES', 'editContents')).toBe('Editar índice');
+    expect(translate('es-ES', 'restoreRevision')).toBe('Restaurar');
+    expect(translate('ar', 'revisionHistory')).toBe('سجل المراجعات');
+    expect(translate('ar', 'entryLabel', { n: 2 })).toBe('البند 2');
+    expect(translate('en-US', 'superscript')).toBe('Superscript');
+  });
+
   it('falls back to English for unknown locales', () => {
     expect(translate('unknown', 'save')).toBe('Save');
   });

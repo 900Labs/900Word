@@ -1,6 +1,37 @@
 export type UiLocaleTag = 'en-US' | 'es-ES' | 'ar';
 
 export type UiStringKey =
+  | 'reviewPasteLimit'
+  | 'reviewDeleteLimit'
+  | 'editContents'
+  | 'refreshContents'
+  | 'contentsTitle'
+  | 'removeContents'
+  | 'contentsRemoved'
+  | 'contentsEdited'
+  | 'contentsHint'
+  | 'refreshHint'
+  | 'contentsEmpty'
+  | 'contentsLimit'
+  | 'contentsTarget'
+  | 'entryLabel'
+  | 'entryLevel'
+  | 'entryIndent'
+  | 'entryUp'
+  | 'entryDown'
+  | 'removeEntry'
+  | 'missingTarget'
+  | 'contentsError'
+  | 'revisionHistory'
+  | 'historyHint'
+  | 'historyEmpty'
+  | 'restoreRevision'
+  | 'historyRestored'
+  | 'historyStats'
+  | 'historyExcerpt'
+  | 'historyBlank'
+  | 'historySteps'
+  | 'previousEdit'
   | 'headingLevel'
   | 'normalParagraph'
   | 'pageBreak'
@@ -229,7 +260,6 @@ export type UiStringKey =
   | 'insertImage'
   | 'insertFootnote'
   | 'insertEndnote'
-  | 'insertOrUpdateTableOfContents'
   | 'insertTable'
   | 'insertTableShort'
   | 'installedDictionaries'
@@ -471,7 +501,6 @@ export type UiStringKey =
   | 'tableDeleted'
   | 'tableInserted'
   | 'tableOfContents'
-  | 'tableOfContentsUpdated'
   | 'tableRows'
   | 'tableUpdated'
   | 'tables'
@@ -522,6 +551,37 @@ export interface UiLocaleInfo {
 }
 
 const english: UiStrings = {
+  reviewPasteLimit: 'To replace a selection while recording, paste one paragraph of text at a time.',
+  reviewDeleteLimit: 'While recording, select the words to remove and press Backspace or Delete.',
+  editContents: 'Edit contents',
+  refreshContents: 'Refresh contents',
+  contentsTitle: 'Title',
+  removeContents: 'Remove contents',
+  contentsRemoved: 'Table of contents removed',
+  contentsEdited: 'Table of contents updated',
+  contentsHint: 'Edit labels here without changing the headings in your document.',
+  refreshHint: 'Apply to replace custom labels and order with Headings 1–3. Your title stays.',
+  contentsEmpty: 'Apply Heading 1, 2 or 3 to text in the document, then refresh the contents.',
+  contentsLimit: 'A table of contents can include up to 512 headings.',
+  contentsTarget: 'Add a heading…',
+  entryLabel: 'Entry {n}',
+  entryLevel: 'Level for entry {n}',
+  entryIndent: 'Level {n}',
+  entryUp: 'Move entry {n} up',
+  entryDown: 'Move entry {n} down',
+  removeEntry: 'Remove entry {n}',
+  missingTarget: 'Heading missing or repeated. Remove this entry or refresh the contents.',
+  contentsError: 'Use 1–120 characters for the title and 1–240 for each label.',
+  revisionHistory: 'Revision history',
+  historyHint: 'Up to 100 earlier edits in this session. Restore changes the draft and can be undone. Save to keep the result.',
+  historyEmpty: 'No earlier edits in this session yet.',
+  restoreRevision: 'Restore',
+  historyRestored: 'Earlier draft restored',
+  historyStats: '{words} words · {blocks} blocks',
+  historyExcerpt: 'Draft excerpt',
+  historyBlank: 'No text to preview',
+  historySteps: '{n} edits ago',
+  previousEdit: 'Previous edit',
   headingLevel: 'Heading {level}',
   normalParagraph: 'Normal paragraph',
   pageBreak: 'Page break',
@@ -751,7 +811,6 @@ const english: UiStrings = {
   insertFootnote: 'Footnote',
   insertEndnote: 'Endnote',
   insertImage: 'Insert image',
-  insertOrUpdateTableOfContents: 'Insert/update contents',
   insertTable: 'Insert table',
   insertTableShort: 'Insert',
   installedDictionaries: 'Installed dictionaries',
@@ -964,10 +1023,10 @@ const english: UiStrings = {
   spacingAfter: 'Spacing after',
   spacingBefore: 'Spacing before',
   strikethrough: 'Strike',
-  subscript: 'Sub',
-  superscript: 'Sup',
+  subscript: 'Subscript',
+  superscript: 'Superscript',
   telemetry: 'Telemetry',
-  trackChangesPrivacyWarning: 'Tracked changes can reveal edit history and deleted text in saved files.',
+  trackChangesPrivacyWarning: 'Other apps may show deleted text. Accept or reject changes and check the contents before sharing.',
   trackChangesRecordingOff: 'Track changes recording off',
   trackChangesRecordingOn: 'Track changes recording on',
   trackChangesStatus: 'Track changes status',
@@ -993,7 +1052,6 @@ const english: UiStrings = {
   tableDeleted: 'Table deleted',
   tableInserted: 'Table inserted',
   tableOfContents: 'Table of contents',
-  tableOfContentsUpdated: 'Contents updated from Heading 1-3',
   tableRows: 'Table rows',
   tableUpdated: 'Table updated',
   tables: 'Tables',
@@ -1037,6 +1095,41 @@ const english: UiStrings = {
 };
 
 const spanish: Partial<UiStrings> = {
+  reviewPasteLimit: 'Para reemplazar una selección al grabar cambios, pega un párrafo de texto a la vez.',
+  reviewDeleteLimit: 'Al grabar cambios, selecciona las palabras y pulsa Retroceso o Suprimir.',
+  editContents: 'Editar índice',
+  refreshContents: 'Actualizar índice',
+  contentsTitle: 'Título',
+  removeContents: 'Quitar índice',
+  contentsRemoved: 'Índice eliminado',
+  contentsEdited: 'Índice actualizado',
+  contentsHint: 'Edita las etiquetas sin cambiar los títulos del documento.',
+  refreshHint: 'Aplica para reemplazar las etiquetas y el orden con los títulos 1–3. Se conserva el título del índice.',
+  contentsEmpty: 'Usa Título 1, 2 o 3 en el documento y actualiza el índice.',
+  contentsLimit: 'El índice admite hasta 512 títulos.',
+  contentsTarget: 'Añadir título…',
+  entryLabel: 'Entrada {n}',
+  entryLevel: 'Nivel de la entrada {n}',
+  entryIndent: 'Nivel {n}',
+  entryUp: 'Subir entrada {n}',
+  entryDown: 'Bajar entrada {n}',
+  removeEntry: 'Quitar entrada {n}',
+  missingTarget: 'Título ausente o repetido. Quita la entrada o actualiza el índice.',
+  contentsError: 'Usa entre 1 y 120 caracteres en el título y entre 1 y 240 en cada etiqueta.',
+  revisionHistory: 'Historial de versiones',
+  historyHint: 'Hasta 100 ediciones anteriores en esta sesión. Puedes deshacer la restauración del borrador. Guarda para conservar el resultado.',
+  historyEmpty: 'Todavía no hay ediciones anteriores en esta sesión.',
+  restoreRevision: 'Restaurar',
+  historyRestored: 'Borrador anterior restaurado',
+  historyStats: '{words} palabras · {blocks} bloques',
+  historyExcerpt: 'Fragmento del borrador',
+  historyBlank: 'Sin texto para mostrar',
+  historySteps: 'Hace {n} ediciones',
+  previousEdit: 'Edición anterior',
+  trackChangesPrivacyWarning: 'Otras aplicaciones pueden mostrar texto eliminado. Acepta o rechaza los cambios y revisa el índice antes de compartir.',
+  subscript: 'Subíndice',
+  superscript: 'Superíndice',
+  tableOfContents: 'Índice',
   headingLevel: 'Título {level}',
   normalParagraph: 'Párrafo normal',
   pageBreak: 'Salto de página',
@@ -1333,6 +1426,41 @@ const dictionaries: Record<UiLocaleTag, Partial<UiStrings>> = {
   'en-US': english,
   'es-ES': spanish,
   ar: {
+    reviewPasteLimit: 'لاستبدال التحديد أثناء تسجيل التغييرات، الصق فقرة نصية واحدة في كل مرة.',
+    reviewDeleteLimit: 'أثناء التسجيل، حدّد الكلمات المراد حذفها ثم اضغط على مفتاح الحذف.',
+    editContents: 'تحرير الفهرس',
+    refreshContents: 'تحديث الفهرس',
+    contentsTitle: 'العنوان',
+    removeContents: 'إزالة الفهرس',
+    contentsRemoved: 'أُزيل الفهرس',
+    contentsEdited: 'حُدّث الفهرس',
+    contentsHint: 'عدّل التسميات هنا دون تغيير عناوين المستند.',
+    refreshHint: 'يستبدل التطبيق التسميات والترتيب بالعناوين من ١ إلى ٣ مع إبقاء عنوان الفهرس.',
+    contentsEmpty: 'طبّق نمط عنوان ١ أو ٢ أو ٣ على النص ثم حدّث الفهرس.',
+    contentsLimit: 'يمكن أن يضم الفهرس حتى ٥١٢ عنوانًا.',
+    contentsTarget: 'إضافة عنوان…',
+    entryLabel: 'البند {n}',
+    entryLevel: 'مستوى البند {n}',
+    entryIndent: 'المستوى {n}',
+    entryUp: 'نقل البند {n} للأعلى',
+    entryDown: 'نقل البند {n} للأسفل',
+    removeEntry: 'إزالة البند {n}',
+    missingTarget: 'العنوان مفقود أو مكرر. أزل هذا البند أو حدّث الفهرس.',
+    contentsError: 'استخدم ١–١٢٠ حرفًا للعنوان و١–٢٤٠ لكل تسمية.',
+    revisionHistory: 'سجل المراجعات',
+    historyHint: 'حتى ١٠٠ تعديل سابق في هذه الجلسة. يمكن التراجع عن استعادة المسودة. احفظ للاحتفاظ بالنتيجة.',
+    historyEmpty: 'لا توجد تعديلات سابقة في هذه الجلسة بعد.',
+    restoreRevision: 'استعادة',
+    historyRestored: 'استُعيدت المسودة السابقة',
+    historyStats: '{words} كلمة · {blocks} كتلة',
+    historyExcerpt: 'مقتطف من المسودة',
+    historyBlank: 'لا يوجد نص للمعاينة',
+    historySteps: 'قبل {n} تعديلات',
+    previousEdit: 'التعديل السابق',
+    trackChangesPrivacyWarning: 'قد تعرض التطبيقات الأخرى النص المحذوف. اقبل التغييرات أو ارفضها وتحقق من الفهرس قبل المشاركة.',
+    subscript: 'نص منخفض',
+    superscript: 'نص مرتفع',
+    tableOfContents: 'الفهرس',
     headingLevel: 'العنوان {level}',
     normalParagraph: 'فقرة عادية',
     pageBreak: 'فاصل صفحات',

@@ -32,6 +32,8 @@ const RECOVERY_STORAGE_ERROR: &str = "recovery storage is unavailable";
 const RECOVERY_SNAPSHOTS_PER_DOCUMENT: usize = 3;
 const MAX_RECOVERY_SNAPSHOTS: usize = 20;
 const MAX_RECOVERY_TOKEN_LEN: usize = 96;
+const HISTORY_TOKEN_PREFIX: &str = "history-";
+const HISTORY_ENTRY_UNAVAILABLE: &str = "document history entry is unavailable";
 const USER_DICTIONARY_DIR_NAME: &str = "dictionaries";
 const USER_TEMPLATE_DIR_NAME: &str = "templates";
 const USER_TEMPLATE_ID_PREFIX: &str = "user-template-v1-";
@@ -151,6 +153,32 @@ impl DocumentSession {
         self.dirty |= changed;
         Ok(self.document.clone())
     }
+
+    fn list_history(&self) -> Vec<DocumentHistorySummary> {
+        self.undo
+            .history_entries()
+            .map(|entry| DocumentHistorySummary {
+                token: format!("{HISTORY_TOKEN_PREFIX}{:016x}", entry.id),
+                modified_at: entry.modified_at.to_string(),
+                word_count: entry.stats.word_count,
+                block_count: entry.stats.block_count,
+                preview: entry.preview.to_string(),
+            })
+            .collect()
+    }
+
+    fn restore_history(&mut self, token: &str) -> Result<Document, String> {
+        let id = token
+            .strip_prefix(HISTORY_TOKEN_PREFIX)
+            .filter(|value| value.len() == 16)
+            .and_then(|value| u64::from_str_radix(value, 16).ok())
+            .ok_or_else(|| HISTORY_ENTRY_UNAVAILABLE.to_string())?;
+        if !self.undo.restore_history(&mut self.document, id) {
+            return Err(HISTORY_ENTRY_UNAVAILABLE.to_string());
+        }
+        self.dirty = true;
+        Ok(self.document.clone())
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -206,6 +234,15 @@ pub struct RecentDocumentSummary {
     pub token: String,
     pub label: String,
     pub is_current: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DocumentHistorySummary {
+    pub token: String,
+    pub modified_at: String,
+    pub word_count: usize,
+    pub block_count: usize,
+    pub preview: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -347,6 +384,8 @@ pub fn desktop_builder() -> tauri::Builder<tauri::Wry> {
             recover_document,
             discard_recovery,
             get_document_state,
+            list_document_history,
+            restore_document_history,
             apply_document_command,
             apply_document_commands,
             import_image,
@@ -590,6 +629,18 @@ fn get_document_state(state: State<'_, AppState>) -> Result<Document, String> {
 }
 
 #[tauri::command]
+async fn list_document_history(
+    state: State<'_, AppState>,
+) -> Result<Vec<DocumentHistorySummary>, String> {
+    Ok(lock_session(&state)?.list_history())
+}
+
+#[tauri::command]
+fn restore_document_history(token: String, state: State<'_, AppState>) -> Result<Document, String> {
+    lock_session(&state)?.restore_history(&token)
+}
+
+#[tauri::command]
 fn apply_document_command(
     command: DocumentCommand,
     state: State<'_, AppState>,
@@ -620,27 +671,31 @@ fn import_image(
 #[tauri::command]
 fn undo(state: State<'_, AppState>) -> Result<Document, String> {
     let mut session = lock_session(&state)?;
-    let mut document = session.document.clone();
-    session
-        .undo
-        .undo(&mut document)
+    let DocumentSession {
+        undo,
+        document,
+        dirty,
+        ..
+    } = &mut *session;
+    undo.undo(document)
         .map_err(|err: DocumentError| err.to_string())?;
-    session.document = document;
-    session.dirty = true;
-    Ok(session.document.clone())
+    *dirty = true;
+    Ok(document.clone())
 }
 
 #[tauri::command]
 fn redo(state: State<'_, AppState>) -> Result<Document, String> {
     let mut session = lock_session(&state)?;
-    let mut document = session.document.clone();
-    session
-        .undo
-        .redo(&mut document)
+    let DocumentSession {
+        undo,
+        document,
+        dirty,
+        ..
+    } = &mut *session;
+    undo.redo(document)
         .map_err(|err: DocumentError| err.to_string())?;
-    session.document = document;
-    session.dirty = true;
-    Ok(session.document.clone())
+    *dirty = true;
+    Ok(document.clone())
 }
 
 #[tauri::command]
@@ -3533,6 +3588,130 @@ mod tests {
         assert_eq!(summaries[0].token, "recent-1");
         assert!(!summaries[0].label.contains("private-client-name"));
         assert!(!summaries[0].token.contains("private-client-name"));
+    }
+
+    #[test]
+    fn document_history_lists_bounded_text_near_the_changed_block() {
+        let mut session = DocumentSession {
+            current_path: Some(PathBuf::from("private-draft.odt")),
+            protected_odt_path: Some(PathBuf::from("private-import.odt")),
+            ..Default::default()
+        };
+        assert!(session.list_history().is_empty());
+        session.document.meta.modified_at = "2024-06-03T19:00:00Z".parse().unwrap();
+        let prefix = "商".repeat(90);
+        let suffix = "extra content ".repeat(20);
+        let historical = format!("{prefix} Before\nchange {suffix}");
+        let intermediate = format!("{prefix} Second\tchange {suffix}");
+        let current = format!("{prefix} Current change {suffix}");
+        session.document.sections[0].blocks = vec![
+            paragraph_block("Unchanged first paragraph"),
+            paragraph_block(&historical),
+        ];
+        let stats = session.document.stats();
+        for text in [&intermediate, &current] {
+            session
+                .apply_commands(vec![DocumentCommand::ReplaceBlock {
+                    section_index: 0,
+                    block_index: 1,
+                    block: paragraph_block(text),
+                }])
+                .unwrap();
+        }
+
+        let rows = session.list_history();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].preview.contains("Second change"));
+        assert!(rows[1].preview.contains("Before change"));
+        assert_eq!(rows[1].modified_at, "2024-06-03T19:00:00Z");
+        assert_eq!(rows[1].word_count, stats.word_count);
+        assert_eq!(rows[1].block_count, 2);
+        assert_ne!(rows[0].token, rows[1].token);
+        for row in &rows {
+            assert!(row.preview.chars().count() <= 128);
+            assert!(!row.preview.contains("Unchanged first paragraph"));
+            assert!(!row.preview.chars().any(char::is_control));
+        }
+        let serialized = serde_json::to_string(&rows).unwrap();
+        assert!(!serialized.contains("private-draft.odt"));
+        assert!(!serialized.contains("private-import.odt"));
+    }
+
+    #[test]
+    fn restoring_document_history_retains_paths_and_marks_the_draft_dirty() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved_path = dir.path().join("draft.odt");
+        let protected_path = dir.path().join("protected-original.odt");
+        let recovery = dir.path().join("recovery");
+        let mut session = DocumentSession {
+            protected_odt_path: Some(protected_path.clone()),
+            ..Default::default()
+        };
+        session.document.sections[0].blocks = vec![paragraph_block("Earlier text")];
+        session
+            .apply_commands(vec![DocumentCommand::ReplaceBlock {
+                section_index: 0,
+                block_index: 0,
+                block: paragraph_block("Saved text"),
+            }])
+            .unwrap();
+        let earlier = session.list_history().remove(0);
+        session.save_odt(saved_path.clone(), &recovery).unwrap();
+        let saved_bytes = fs::read(&saved_path).unwrap();
+        let saved_draft = session.document.clone();
+        assert!(!session.dirty);
+
+        let restored = session.restore_history(&earlier.token).unwrap();
+        assert_eq!(
+            restored.sections[0].blocks,
+            vec![paragraph_block("Earlier text")]
+        );
+        assert_eq!(restored.id, saved_draft.id);
+        assert!(session.dirty);
+        assert_eq!(session.current_path.as_ref(), Some(&saved_path));
+        assert_eq!(session.protected_odt_path.as_ref(), Some(&protected_path));
+        assert_eq!(
+            session.save_odt(protected_path, &recovery).unwrap_err(),
+            PROTECTED_ODT_ERROR
+        );
+        assert_eq!(fs::read(&saved_path).unwrap(), saved_bytes);
+
+        session.undo.undo(&mut session.document).unwrap();
+        assert_eq!(session.document, saved_draft);
+        session.undo.redo(&mut session.document).unwrap();
+        assert_eq!(session.document, restored);
+    }
+
+    #[test]
+    fn history_tokens_from_replaced_documents_do_not_attach_to_new_edits() {
+        let mut session = DocumentSession::default();
+        let edit_title = |session: &mut DocumentSession| {
+            session
+                .apply_commands(vec![DocumentCommand::UpdateTitle {
+                    title: "Edited title".into(),
+                }])
+                .unwrap();
+            session.list_history().remove(0).token
+        };
+        let old_token = edit_title(&mut session);
+        session.replace(Document::new_untitled(), false);
+        assert!(session.list_history().is_empty());
+        assert_eq!(
+            session.restore_history(&old_token).unwrap_err(),
+            HISTORY_ENTRY_UNAVAILABLE
+        );
+        assert!(!session.dirty);
+        let current_token = edit_title(&mut session);
+        let draft = session.document.clone();
+        assert_ne!(old_token, current_token);
+        for token in [old_token.as_str(), "../bad.odt"] {
+            assert_eq!(
+                session.restore_history(token).unwrap_err(),
+                HISTORY_ENTRY_UNAVAILABLE
+            );
+        }
+        assert_eq!(session.document, draft);
+        assert_eq!(session.list_history().remove(0).token, current_token);
     }
 
     #[test]

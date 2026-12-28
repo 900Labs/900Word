@@ -1,4 +1,4 @@
-import { DOMParser, Fragment, type Mark, type MarkType, type Node as ProseMirrorNode, type ParseOptions, type ResolvedPos } from 'prosemirror-model';
+import { DOMParser, Fragment, Slice, type Mark, type MarkType, type Node as ProseMirrorNode, type ParseOptions, type ResolvedPos } from 'prosemirror-model';
 import { EditorState, NodeSelection, Plugin, Selection, TextSelection, type Transaction } from 'prosemirror-state';
 import { Decoration, DecorationSet, EditorView } from 'prosemirror-view';
 import 'prosemirror-view/style/prosemirror.css';
@@ -141,6 +141,7 @@ interface CreateEditorOptions {
     author?: string;
   };
   smartTyping?: () => SmartTypingSettings;
+  onReviewLimit?: (kind: 'paste' | 'delete') => void;
   onSelectionChange?: (selection: EditorSelectionSnapshot) => void;
 }
 
@@ -159,6 +160,10 @@ const spellDecorationStore = new WeakMap<EditorView, SpellDecorationHolder>();
 const pendingTrackedComposition = new WeakMap<EditorView, () => void>();
 const REFRESH_SELECTION_FORMATTING_META = '900word-refresh-selection-formatting';
 const LOCAL_TRACKED_CHANGE_AUTHOR = 'Local User';
+const TRACKED_TYPING_PAUSE_MS = 1000;
+const graphemeSegmenter = typeof Intl.Segmenter === 'function'
+  ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+  : undefined;
 
 interface OrderedListMarker {
   from: number;
@@ -264,6 +269,7 @@ export function createEditor(
   });
 
   const spellDecorations: SpellDecorationHolder = { value: DecorationSet.empty };
+  let typingRevision: { mark: Mark; end: number; time: number } | undefined;
   function reportDocumentChange(editorView: EditorView) {
     onChange({
       text: editorDocPlainText(editorView.state.doc),
@@ -282,7 +288,7 @@ export function createEditor(
     decorations() {
       return spellDecorations.value;
     },
-    handleTextInput(editorView, from, to, text) {
+    handleTextInput(editorView, from, to, text, defaultTransaction) {
       if (pendingTrackedComposition.has(editorView)) {
         return false;
       }
@@ -291,6 +297,9 @@ export function createEditor(
         return true;
       }
       if (!options.trackChanges?.recording) {
+        if (editorView.composing) {
+          return false;
+        }
         const smartTypingTransaction = smartTypingInputTransaction(
           editorView.state,
           from,
@@ -302,29 +311,45 @@ export function createEditor(
           editorView.dispatch(smartTypingTransaction.scrollIntoView());
           return true;
         }
-      }
-      if (!options.trackChanges?.recording) {
-        if (safeText === text) {
+        if (safeText === text && !textInputInheritsRevision(editorView.state, from, to)) {
           return false;
         }
-        editorView.dispatch(editorView.state.tr.insertText(safeText, from, to).scrollIntoView());
+        const transaction = safeText === text
+          ? defaultTransaction()
+          : editorView.state.tr.insertText(safeText, from, to);
+        if (transaction.getMeta('composition')) {
+          return false;
+        }
+        editorView.dispatch(removeInheritedRevisionFromInput(transaction, from, safeText).scrollIntoView());
         return true;
       }
+      const recentRevision = from === to && typingRevision?.end === from &&
+        Date.now() - typingRevision.time < TRACKED_TYPING_PAUSE_MS ? typingRevision.mark : undefined;
       const transaction = recordTextInsertionTransaction(
         editorView.state,
         safeText,
         { from, to, empty: from === to },
-        options.trackChanges.author
+        options.trackChanges.author,
+        recentRevision
       );
       if (!transaction) {
-        return false;
+        editorView.updateState(editorView.state);
+        return true;
       }
       editorView.dispatch(transaction.scrollIntoView());
+      const end = editorView.state.selection.$from;
+      const mark = end.nodeBefore?.marks.find((candidate) =>
+        candidate.type.name === 'trackedChange' && candidate.attrs.kind === 'insertion'
+      );
+      typingRevision = mark ? { mark, end: end.pos, time: Date.now() } : undefined;
       return true;
     },
     handleKeyDown(editorView, event) {
       if (isCompositionKeydown(event) || editorView.composing || pendingTrackedComposition.has(editorView)) {
         return false;
+      }
+      if (event.key.startsWith('Arrow') || ['Home', 'End', 'PageUp', 'PageDown'].includes(event.key)) {
+        typingRevision = undefined;
       }
       const { state } = editorView;
       const unmodified = !event.metaKey && !event.ctrlKey && !event.altKey;
@@ -335,6 +360,13 @@ export function createEditor(
         transaction = plainDeletion ? removePageBreakTransaction(state, direction) : undefined;
         if (!transaction && options.trackChanges?.recording && !state.selection.empty) {
           transaction = recordSelectedDeletionTransaction(state, undefined, options.trackChanges.author);
+        }
+        if (!transaction && options.trackChanges?.recording && state.selection.empty) {
+          if (!plainDeletion) {
+            options.onReviewLimit?.('delete');
+            return true;
+          }
+          transaction = recordAdjacentDeletionTransaction(state, direction, options.trackChanges.author);
         }
         if (!transaction && plainDeletion) {
           transaction = joinAdjacentEditorTextblocksTransaction(state, direction);
@@ -353,7 +385,29 @@ export function createEditor(
       return true;
     },
     transformPastedText: sanitizeModelText,
-    handlePaste(editorView, event, slice) {
+    handlePaste(editorView, event, pasted) {
+      typingRevision = undefined;
+      const slice = stripPastedTrackedChanges(pasted);
+      if (options.trackChanges?.recording) {
+        if (pendingTrackedComposition.has(editorView)) {
+          return true;
+        }
+        const transaction = recordPastedTextTransaction(editorView.state, slice, options.trackChanges.author);
+        if (transaction) {
+          editorView.dispatch(transaction.scrollIntoView().setMeta('paste', true).setMeta('uiEvent', 'paste'));
+          return true;
+        }
+        if (!editorView.state.selection.empty) {
+          // A structural paste cannot replace the selection without losing unreviewed content.
+          options.onReviewLimit?.('paste');
+          return true;
+        }
+      }
+      if (slice !== pasted) {
+        const transaction = editorView.state.tr.replaceSelection(slice);
+        editorView.dispatch(transaction.scrollIntoView().setMeta('paste', true).setMeta('uiEvent', 'paste'));
+        return true;
+      }
       if (slice.content.content.some((node) => node.type === supportedSchema.nodes.page_break)) {
         return false;
       }
@@ -371,16 +425,51 @@ export function createEditor(
       return true;
     },
     handleDOMEvents: {
-      compositionstart(editorView) {
-        if (!options.trackChanges?.recording || editorView.composing) {
+      blur() {
+        typingRevision = undefined;
+        return false;
+      },
+      cut(editorView, event) {
+        const { state } = editorView;
+        if (!options.trackChanges?.recording || state.selection.empty) {
           return false;
         }
+        event.preventDefault();
+        if (event.clipboardData && !editorView.composing && !pendingTrackedComposition.has(editorView)) {
+          const { dom, text } = editorView.serializeForClipboard(state.selection.content());
+          event.clipboardData.clearData();
+          event.clipboardData.setData('text/html', dom.innerHTML);
+          event.clipboardData.setData('text/plain', text);
+          const transaction = recordSelectedDeletionTransaction(state, undefined, options.trackChanges.author);
+          if (transaction) {
+            editorView.dispatch(transaction.scrollIntoView().setMeta('uiEvent', 'cut'));
+          }
+        }
+        return true;
+      },
+      compositionstart(editorView) {
+        const recording = options.trackChanges?.recording;
+        const { from, to } = editorView.state.selection;
+        if (editorView.composing || (!recording && !textInputInheritsRevision(editorView.state, from, to))) {
+          return false;
+        }
+        typingRevision = undefined;
         flushPendingEditorChanges(editorView);
         const before = editorView.state;
         // Keep provisional candidates in the editor until the input method commits.
         pendingTrackedComposition.set(editorView, () => {
           const current = editorView.state;
           if (before.doc.eq(current.doc)) {
+            return;
+          }
+          if (!recording) {
+            const edit = composedTextEdit(before, current.doc);
+            const transaction = edit && removeInheritedRevisionFromInput(current.tr, edit.from, edit.text);
+            if (transaction?.docChanged) {
+              editorView.dispatch(transaction);
+            } else {
+              reportDocumentChange(editorView);
+            }
             return;
           }
           const tracked = recordComposedTextTransaction(before, current.doc, options.trackChanges?.author);
@@ -406,10 +495,14 @@ export function createEditor(
         return false;
       },
       pointerdown(editorView, event) {
+        typingRevision = undefined;
         return options.editable ? handleImageResizePointerDown(editorView, event) : false;
       }
     },
     dispatchTransaction(transaction) {
+      if (transaction.docChanged || (transaction.selectionSet && !transaction.selection.eq(view.state.selection))) {
+        typingRevision = undefined;
+      }
       const previousDocument = view.state.doc;
       if (transaction.docChanged) {
         sanitizeEditorTextTransaction(transaction);
@@ -801,28 +894,91 @@ export function recordTextInsertionTransaction(
   state: EditorState,
   text: string,
   fallbackSelection?: EditorSelectionSnapshot,
-  author = LOCAL_TRACKED_CHANGE_AUTHOR
+  author = LOCAL_TRACKED_CHANGE_AUTHOR,
+  recentInsertion?: Mark
 ): Transaction | undefined {
   if (text.length === 0) {
     return undefined;
   }
-  const insertionMark = trackedChangeMark('insertion', author);
+  const transaction = transactionWithFallbackSelection(state, fallbackSelection);
+  const { selection } = transaction;
+  if (!(selection instanceof TextSelection) || !bookmarkableTextblock(selection.$to.parent) ||
+      !isGraphemeBoundary(selection.$to)) {
+    return undefined;
+  }
+  const { empty } = selection;
+  const useRecentInsertion = empty && recentInsertion?.type.name === 'trackedChange' &&
+    recentInsertion.attrs.kind === 'insertion' && recentInsertion.attrs.author === normalizeLocalTrackedChangeAuthor(author) &&
+    selection.$to.nodeBefore?.marks.some((mark) => mark.eq(recentInsertion));
+  const insertionMark = useRecentInsertion ? recentInsertion : trackedChangeMark('insertion', author);
   if (!insertionMark) {
     return undefined;
   }
-  let transaction = transactionWithFallbackSelection(state, fallbackSelection);
-  const { empty, from, to } = transaction.selection;
-  const insertionPosition = empty ? from : to;
-  if (!empty) {
-    const deletionMark = trackedChangeMark('deletion', author);
-    if (!deletionMark) {
-      return undefined;
-    }
-    transaction = transaction.addMark(from, to, deletionMark);
-  }
   const textNode = supportedSchema.text(text, insertionMarks(transaction, insertionMark));
-  transaction = transaction.insert(insertionPosition, textNode);
-  return transaction.setSelection(TextSelection.create(transaction.doc, insertionPosition + text.length));
+  return insertTrackedContent(transaction, Fragment.from(textNode), author);
+}
+
+export function recordPastedTextTransaction(
+  state: EditorState,
+  slice: Slice,
+  author = LOCAL_TRACKED_CHANGE_AUTHOR
+): Transaction | undefined {
+  const { selection } = state;
+  if (!(selection instanceof TextSelection) || !bookmarkableTextblock(selection.$to.parent) ||
+      !isGraphemeBoundary(selection.$to)) {
+    return undefined;
+  }
+  const wrapper = slice.content.firstChild;
+  const inline = slice.content.childCount === 1 && slice.openStart === 1 && slice.openEnd === 1 &&
+    wrapper?.hasMarkup(supportedSchema.nodes.paragraph) ? wrapper.content : slice.content;
+  const insertion = trackedChangeMark('insertion', author);
+  if (!insertion || inline.size === 0 ||
+      inline.content.some((node) => !node.isText || node.marks.some((mark) => mark.type === insertion.type))) {
+    return undefined;
+  }
+  const content = Fragment.fromArray(inline.content.map((node) => node.mark(insertion.addToSet(node.marks))));
+  return insertTrackedContent(state.tr, content, author);
+}
+
+export function stripPastedTrackedChanges(slice: Slice): Slice {
+  const content = stripTrackedChangesFromFragment(slice.content);
+  return content === slice.content ? slice : new Slice(content, slice.openStart, slice.openEnd);
+}
+
+function stripTrackedChangesFromFragment(fragment: Fragment): Fragment {
+  const trackedChange = supportedSchema.marks.trackedChange;
+  let changed = false;
+  const nodes = fragment.content.map((node) => {
+    const clean = node.copy(stripTrackedChangesFromFragment(node.content)).mark(trackedChange.removeFromSet(node.marks));
+    changed ||= clean !== node;
+    return clean;
+  });
+  return changed ? Fragment.fromArray(nodes) : fragment;
+}
+
+function insertTrackedContent(transaction: Transaction, content: Fragment, author: string): Transaction {
+  const { from, to, empty } = transaction.selection;
+  if (!empty) {
+    markTrackedDeletion(transaction, from, to, author);
+  }
+  transaction.insert(to, content);
+  return transaction.setSelection(TextSelection.create(transaction.doc, to + content.size));
+}
+
+function textInputInheritsRevision(state: EditorState, from: number, to: number): boolean {
+  if (!isValidDocumentRange(state.doc, from, to)) {
+    return false;
+  }
+  const start = state.doc.resolve(from);
+  const marks = state.storedMarks ?? (from === to ? start.marks() : start.marksAcross(state.doc.resolve(to)));
+  return Boolean(marks && supportedSchema.marks.trackedChange.isInSet(marks));
+}
+
+export function removeInheritedRevisionFromInput(transaction: Transaction, from: number, text: string): Transaction {
+  if (textRangeMatches(transaction.doc, from, from + text.length, text)) {
+    transaction.removeMark(from, from + text.length, supportedSchema.marks.trackedChange);
+  }
+  return transaction;
 }
 
 export function recordComposedTextTransaction(
@@ -830,6 +986,19 @@ export function recordComposedTextTransaction(
   composedDocument: ProseMirrorNode,
   author = LOCAL_TRACKED_CHANGE_AUTHOR
 ): Transaction | undefined {
+  const edit = composedTextEdit(before, composedDocument);
+  if (!edit) {
+    return undefined;
+  }
+  const selection = { from: edit.from, to: edit.to, empty: edit.from === edit.to };
+  return edit.text ? recordTextInsertionTransaction(before, edit.text, selection, author) :
+    recordSelectedDeletionTransaction(before, selection, author);
+}
+
+function composedTextEdit(
+  before: EditorState,
+  composedDocument: ProseMirrorNode
+): { from: number; to: number; text: string } | undefined {
   const start = before.doc.content.findDiffStart(composedDocument.content);
   const end = before.doc.content.findDiffEnd(composedDocument.content);
   if (start === null || !end) {
@@ -857,9 +1026,7 @@ export function recordComposedTextTransaction(
         !before.tr.insertText(text, from, to).doc.eq(composedDocument)) {
       continue;
     }
-    const selection = { from, to, empty: from === to };
-    return text ? recordTextInsertionTransaction(before, text, selection, author) :
-      recordSelectedDeletionTransaction(before, selection, author);
+    return { from, to, text };
   }
   return undefined;
 }
@@ -874,17 +1041,119 @@ export function recordSelectedDeletionTransaction(
   fallbackSelection?: EditorSelectionSnapshot,
   author = LOCAL_TRACKED_CHANGE_AUTHOR
 ): Transaction | undefined {
+  const transaction = transactionWithFallbackSelection(state, fallbackSelection);
+  if (transaction.selection.empty) {
+    return undefined;
+  }
+  const { from, to } = transaction.selection;
+  markTrackedDeletion(transaction, from, to, author);
+  return transaction.setSelection(Selection.near(transaction.doc.resolve(from), -1));
+}
+
+export function recordAdjacentDeletionTransaction(
+  state: EditorState,
+  direction: -1 | 1,
+  author = LOCAL_TRACKED_CHANGE_AUTHOR
+): Transaction | undefined {
+  const cursor = state.selection instanceof TextSelection ? state.selection.$cursor : null;
+  if (!cursor || !bookmarkableTextblock(cursor.parent)) {
+    return undefined;
+  }
+  const offset = cursor.parentOffset + (direction < 0 ? -1 : 0);
+  if (offset < 0 || offset >= cursor.parent.content.size) {
+    return undefined;
+  }
+  const transaction = state.tr;
+  const adjacent = cursor.parent.childAfter(offset);
+  if (adjacent.node?.isAtom && !adjacent.node.isText) {
+    const position = cursor.start() + adjacent.offset + (direction < 0 ? 0 : adjacent.node.nodeSize);
+    return transaction.setSelection(TextSelection.create(transaction.doc, position));
+  }
+  const grapheme = graphemeAtOffset(cursor.parent, offset);
+  if (!grapheme) {
+    return transaction;
+  }
+  const from = cursor.start() + grapheme.index;
+  const to = from + grapheme.segment.length;
+  markTrackedDeletion(transaction, from, to, author);
+  return transaction.setSelection(TextSelection.create(transaction.doc, direction < 0 ? from : to));
+}
+
+function graphemesInTextblock(block: ProseMirrorNode): Intl.Segments | undefined {
+  return graphemeSegmenter?.segment(block.textBetween(0, block.content.size, '', '\uFFFC'));
+}
+
+function graphemeAtOffset(block: ProseMirrorNode, offset: number): Intl.SegmentData | undefined {
+  // WebKit can return the preceding cluster from Segments.containing at a surrogate boundary.
+  for (const grapheme of graphemesInTextblock(block) ?? []) {
+    if (offset < grapheme.index + grapheme.segment.length) {
+      return grapheme;
+    }
+  }
+  return undefined;
+}
+
+function isGraphemeBoundary(position: ResolvedPos): boolean {
+  if (position.parentOffset === 0 || position.parentOffset === position.parent.content.size) {
+    return true;
+  }
+  const grapheme = graphemeAtOffset(position.parent, position.parentOffset);
+  return grapheme ? grapheme.index === position.parentOffset : !splitsSurrogatePair(position.doc, position.pos);
+}
+
+function markTrackedDeletion(transaction: Transaction, from: number, to: number, author: string): void {
   const deletionMark = trackedChangeMark('deletion', author);
   if (!deletionMark) {
-    return undefined;
+    return;
   }
-  const transaction = transactionWithFallbackSelection(state, fallbackSelection);
-  const { empty, from, to } = transaction.selection;
-  if (empty || transaction.doc.textBetween(from, to, '\n', ' ').length === 0) {
-    return undefined;
-  }
-  const nextTransaction = transaction.addMark(from, to, deletionMark);
-  return nextTransaction.docChanged ? nextTransaction : transaction;
+  transaction.doc.nodesBetween(from, to, (block, pos) => {
+    if (!bookmarkableTextblock(block)) {
+      return true;
+    }
+    const segments = graphemesInTextblock(block);
+    if (!segments) {
+      return false;
+    }
+    const start = pos + 1;
+    const runs: Array<{ from: number; to: number }> = [];
+    block.forEach((node, offset) => {
+      if (!node.isText || node.marks.some((mark) => mark.type.name === 'trackedChange')) {
+        return;
+      }
+      const left = Math.max(from - start, offset);
+      const right = Math.min(to - start, offset + node.nodeSize);
+      if (left >= right) {
+        return;
+      }
+      const previous = runs.at(-1);
+      if (previous?.to === left) {
+        previous.to = right;
+      } else {
+        runs.push({ from: left, to: right });
+      }
+    });
+    const graphemes = segments[Symbol.iterator]();
+    let next = graphemes.next();
+    for (const run of runs) {
+      // Only mark complete graphemes without an existing revision.
+      while (!next.done && next.value.index < run.from) {
+        next = graphemes.next();
+      }
+      if (next.done) {
+        break;
+      }
+      const left = next.value.index;
+      let right = left;
+      while (!next.done && next.value.index + next.value.segment.length <= run.to) {
+        right = next.value.index + next.value.segment.length;
+        next = graphemes.next();
+      }
+      if (left < right) {
+        transaction.addMark(start + left, start + right, deletionMark);
+      }
+    }
+    return false;
+  });
 }
 
 function trackedChangeMark(kind: 'insertion' | 'deletion', author: string): Mark | undefined {
@@ -2076,7 +2345,7 @@ export function insertEditorLineBreakTransaction(
   if (tracking?.recording) {
     return selection.empty ? recordTextInsertionTransaction(state, '\n', undefined, tracking.author) : undefined;
   }
-  return transaction.insertText('\n', selection.from, selection.to);
+  return removeInheritedRevisionFromInput(transaction.insertText('\n', selection.from, selection.to), selection.from, '\n');
 }
 
 export function joinAdjacentEditorTextblocksTransaction(
@@ -2231,16 +2500,17 @@ export function smartTypingInputTransaction(
     return undefined;
   }
 
+  const replaceFrom = from - replacement.replaceBefore;
+  if (replaceFrom < 0 || !isValidDocumentRange(state.doc, replaceFrom, to) ||
+      state.doc.rangeHasMark(replaceFrom, to, supportedSchema.marks.trackedChange)) {
+    return undefined;
+  }
   if (replacement.listTrigger) {
     return listTriggerTransaction(state, $from, replacement.listTrigger);
   }
 
-  const replaceFrom = from - replacement.replaceBefore;
-  if (replaceFrom < 0 || !isValidDocumentRange(state.doc, replaceFrom, to)) {
-    return undefined;
-  }
-
   const transaction = state.tr.insertText(replacement.insertText, replaceFrom, to);
+  removeInheritedRevisionFromInput(transaction, replaceFrom, replacement.insertText);
   return transaction.setSelection(TextSelection.create(transaction.doc, replaceFrom + replacement.insertText.length));
 }
 

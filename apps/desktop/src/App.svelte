@@ -1,5 +1,9 @@
 <script lang="ts">
   import ToolbarIcon from './lib/ToolbarIcon.svelte';
+  import ContentsDialog from './lib/ContentsDialog.svelte';
+  import HistoryDialog, { type HistoryEntry } from './lib/HistoryDialog.svelte';
+  import { contentsHeadings } from './lib/contentsEditing';
+  import { mappedSelection } from './lib/editSelection';
   import NoteDialog from './lib/NoteDialog.svelte';
   import { fitPopup } from './lib/fitPopup';
   import { invoke } from '@tauri-apps/api/core';
@@ -83,6 +87,7 @@
     type Block,
     type DatePageField,
     type DocumentStyle,
+    isTableOfContentsBlock,
     type DocumentCommand,
     type DocumentState,
     type EditorProjectedChange,
@@ -330,6 +335,8 @@
   const maxCommentBodyChars = 2000;
   const maxNoteBodyChars = 4000;
 
+  let contentsDialog: ContentsDialog;
+  let historyDialog: HistoryDialog;
   let noteDialog: NoteDialog;
   let propertiesOpen = $state(false);
   let warningsOpen = $state(false);
@@ -487,6 +494,7 @@
   let canSaveUserTemplate = $derived(userTemplateName.trim().length > 0);
   const shortcutPlatform = shortcutPlatformFromNavigator();
   let documentState = $state.raw<DocumentState | undefined>(undefined);
+  let hasContents = $derived(Boolean(documentState && tableOfContentsBlockIndex(documentState) >= 0));
   let editorEditable = $derived(documentState ? canEditProjectedDocument(documentState) : false);
   let commentThreads = $derived(sortedCommentThreads(documentState));
   let noteSummaries = $derived(noteSummariesInDocument(documentState));
@@ -850,6 +858,7 @@
     ignoredSpellInstances = new Set();
     lastEditorSelection = undefined;
     status = nextStatus;
+    const previous = newDraft ? undefined : view?.state.selection;
     view?.destroy();
     view = createEditor(editorHost, document, handleEditorChange, {
       editable: editorEditable,
@@ -858,11 +867,19 @@
         author: localTrackedChangeAuthor
       },
       smartTyping: () => settings.smart_typing ?? defaultSmartTypingSettings(),
+      onReviewLimit: (kind) => {
+        status = tr(kind === 'paste' ? 'reviewPasteLimit' : 'reviewDeleteLimit');
+      },
       onSelectionChange: (selection) => {
         lastEditorSelection = selection;
         refreshSelectionFormatting(selection);
       }
     });
+    if (previous && editorEditable) {
+      const selection = mappedSelection(previous, view.state.doc);
+      view.dispatch(view.state.tr.setSelection(selection).scrollIntoView());
+      lastEditorSelection = snapshotEditorSelection(view);
+    }
     refreshSelectionFormatting();
     refreshFindState();
     await refreshDocumentStats();
@@ -1892,32 +1909,72 @@
       : tr('paragraphUnchanged');
   }
 
-  const insertOrUpdateTableOfContents = guardDocumentMutation(async () => {
-    if (!documentState) {
-      return;
+  const manageContents = guardDocumentMutation(async (refresh: boolean) => {
+    if (!documentState || !editorEditable) return;
+    focusEditorAfterAction = true;
+    await waitForEditorSync();
+    const blocks = documentState.sections[0].blocks;
+    const index = tableOfContentsBlockIndex(documentState);
+    const location = { section_index: 0, block_index: index };
+    let command: DocumentCommand;
+    let message: UiStringKey = 'contentsEdited';
+    if (index < 0) {
+      command = {
+        type: 'insert_or_update_table_of_contents',
+        section_index: 0, block_index: editorTopLevelInsertionIndex(view, lastEditorSelection) ?? 0
+      };
+      if (!contentsHeadings(blocks).length) message = 'contentsEmpty';
+    } else {
+      const block = blocks[index];
+      if (!isTableOfContentsBlock(block)) return;
+      const decision = await contentsDialog.request(block, contentsHeadings(blocks), refresh);
+      if (!decision) return;
+      if (decision.kind === 'remove') {
+        command = { type: 'remove_table_of_contents', ...location };
+        message = 'contentsRemoved';
+      } else {
+        command = { type: 'update_table_of_contents', ...location, title: decision.title, entries: decision.entries };
+      }
     }
-    if (!editorEditable) {
-      status = tr('editorReadOnly');
-      return;
-    }
-    try {
-      await waitForEditorSync();
-      const existingIndex = tableOfContentsBlockIndex(documentState);
-      const insertionIndex =
-        existingIndex >= 0 ? existingIndex : editorTopLevelInsertionIndex(view, lastEditorSelection) ?? 0;
-      const document = await invoke<DocumentState>('apply_document_command', {
-        command: {
-          type: 'insert_or_update_table_of_contents',
-          section_index: 0,
-          block_index: insertionIndex
-        }
-      });
-      await loadDocumentIntoEditor(document, tr('tableOfContentsUpdated'));
-      await refreshFileState();
-    } catch (error) {
-      setStatusFromError(error);
-    }
+    const document = await invoke<DocumentState>('apply_document_command', { command });
+    await loadDocumentIntoEditor(document, tr(message));
+    await refreshFileState();
   });
+
+  function insertOrUpdateTableOfContents() {
+    return manageContents(false);
+  }
+
+  const showHistory = guardDocumentMutation(async () => {
+    if (!documentState || !editorEditable) return;
+    focusEditorAfterAction = true;
+    await waitForEditorSync();
+    const token = await historyDialog.request(await invoke<HistoryEntry[]>('list_document_history'));
+    if (!token) return;
+    const document = await invoke<DocumentState>('restore_document_history', { token });
+    activeTrackedChangeId = null;
+    await loadDocumentIntoEditor(document, tr('historyRestored'));
+    await refreshFileState();
+  });
+
+  function contentsNavigation(host: HTMLElement) {
+    function activate(event: MouseEvent | KeyboardEvent) {
+      if (event instanceof KeyboardEvent && event.key !== 'Enter') return;
+      const anchor = event.target instanceof Element && event.target.closest('.toc-block a');
+      if (!anchor) return;
+      event.preventDefault();
+      const id = anchor.getAttribute('href')?.slice(1);
+      const target = linkTargets.find(item => item.id === id);
+      if (target) jumpToLinkTarget(target);
+      else status = tr('missingTarget');
+    }
+    host.addEventListener('click', activate, true);
+    host.addEventListener('keydown', activate, true);
+    return { destroy() {
+      host.removeEventListener('click', activate, true);
+      host.removeEventListener('keydown', activate, true);
+    } };
+  }
 
   function tableOfContentsBlockIndex(document: DocumentState): number {
     return document.sections[0]?.blocks.findIndex((block) => block.type === 'TableOfContents') ?? -1;
@@ -2193,6 +2250,7 @@
       return;
     }
     try {
+      focusEditorAfterAction = true;
       await waitForEditorSync();
       const document = await invoke<DocumentState>('apply_document_command', {
         command: {
@@ -2230,6 +2288,7 @@
       return;
     }
     try {
+      focusEditorAfterAction = true;
       await waitForEditorSync();
       const document = await invoke<DocumentState>('apply_document_command', { command });
       if (
@@ -2349,6 +2408,7 @@
       return;
     }
     try {
+      focusEditorAfterAction = true;
       await waitForEditorSync();
       const document = await invoke<DocumentState>('undo');
       await loadDocumentIntoEditor(document, tr('undoApplied'));
@@ -2364,6 +2424,7 @@
       return;
     }
     try {
+      focusEditorAfterAction = true;
       await waitForEditorSync();
       const document = await invoke<DocumentState>('redo');
       await loadDocumentIntoEditor(document, tr('redoApplied'));
@@ -3500,8 +3561,14 @@
               onclick={() => runFileMenuAction(insertOrUpdateTableOfContents)}
             >
               <span class="menu-glyph glyph-toc" aria-hidden="true"></span>
-              <span class="menu-command-main"><span class="menu-command-label">{tr('insertOrUpdateTableOfContents')}</span></span>
+              <span class="menu-command-main"><span class="menu-command-label">{tr(hasContents ? 'editContents' : 'tableOfContents')}</span></span>
             </button>
+            {#if hasContents}
+              <button class="menu-command" disabled={!editorEditable} type="button" onclick={() => runFileMenuAction(() => manageContents(true))}>
+                <span class="menu-glyph glyph-toc" aria-hidden="true"></span>
+                <span class="menu-command-main"><span class="menu-command-label">{tr('refreshContents')}</span></span>
+              </button>
+            {/if}
             <div class="menu-separator" role="separator"></div>
             <button
               class="menu-command"
@@ -3763,6 +3830,10 @@
               <span class="menu-glyph glyph-track" aria-hidden="true"></span>
               <span class="menu-command-main"><span class="menu-command-label">{tr('recordChanges')}</span></span>
               <span class="menu-shortcut">{trackChangesRecording ? tr('recording') : tr('off')}</span>
+            </button>
+            <button class="menu-command" disabled={!editorEditable} type="button" onclick={() => runFileMenuAction(showHistory)}>
+              <ToolbarIcon name="history" />
+              <span class="menu-command-main"><span class="menu-command-label">{tr('revisionHistory')}</span></span>
             </button>
             <button class="menu-command" disabled={!editorEditable && trackedChangeCount === 0} type="button" onclick={() => runFileMenuAction(() => { reviewPanelOpen = !reviewPanelOpen; })}>
               <span class="menu-glyph glyph-review" aria-hidden="true"></span>
@@ -4275,6 +4346,15 @@
       <button type="button" disabled={!editorEditable} onclick={insertImageWithDialog}>
         <ToolbarIcon name="image" />{tr('insertImage')}
       </button>
+      <button type="button" data-contents={hasContents ? 'edit' : 'insert'} disabled={!editorEditable}
+        onpointerdown={() => captureToolbarSelection(true)} onclick={insertOrUpdateTableOfContents}>
+        <ToolbarIcon name="contents" />{tr(hasContents ? 'editContents' : 'tableOfContents')}
+      </button>
+      {#if hasContents}
+        <button type="button" data-contents="refresh" disabled={!editorEditable} onclick={() => manageContents(true)}>
+          {tr('refreshContents')}
+        </button>
+      {/if}
       <button type="button" data-insert="page-break" disabled={!editorEditable || !canInsertPageBreak(view, lastEditorSelection)}
         title={shortcutTitle(tr('pageBreak'), 'pageBreak')} onpointerdown={() => captureToolbarSelection(true)}
         onclick={() => runToolbarCommand(addPageBreak)}>
@@ -4381,6 +4461,9 @@
         />
         {tr('recordChanges')}
       </label>
+      <button type="button" data-history="open" disabled={!editorEditable} onclick={showHistory}>
+        <ToolbarIcon name="history" />{tr('revisionHistory')}
+      </button>
       <button
         aria-expanded={reviewPanelOpen}
         class:active-format={reviewPanelOpen}
@@ -5214,11 +5297,11 @@
             <div class="layout-action-row">
               <button disabled={!editorEditable} type="button" onclick={applyPageSetup}>{tr('applyPage')}</button>
               <button
-                disabled={!editorEditable || navigatorHeadings.length === 0}
+                disabled={!editorEditable}
                 type="button"
                 onclick={insertOrUpdateTableOfContents}
               >
-                {tr('insertOrUpdateTableOfContents')}
+                {tr(hasContents ? 'editContents' : 'tableOfContents')}
               </button>
             </div>
 
@@ -6025,6 +6108,7 @@
           {/if}
           <div
             bind:this={editorHost}
+            use:contentsNavigation
             class:empty-document={editorEditable && !editorHasStarted && editorIsEmpty}
             class="editor-host"
             style:--page-break-label={JSON.stringify(tr('pageBreak'))}
@@ -6992,6 +7076,10 @@
 
 </main>
 
+<ContentsDialog bind:this={contentsDialog} locale={settings.ui_locale}
+  large={settings.large_toolbar} contrast={settings.high_contrast} />
+<HistoryDialog bind:this={historyDialog} locale={settings.ui_locale}
+  large={settings.large_toolbar} contrast={settings.high_contrast} />
 <NoteDialog bind:this={noteDialog} locale={settings.ui_locale} limit={maxNoteBodyChars}
   large={settings.large_toolbar} contrast={settings.high_contrast} />
 

@@ -1,5 +1,7 @@
 <script lang="ts">
   const paths = {
+    history: 'M3 4v6h6M3 10a9 9 0 1 1 2 8M12 7v5l4 2',
+    contents: 'M3 4h18M3 10h10m5 0h3M7 15h6m5 0h3M3 20h10m5 0h3',
     new: 'M6 3h8l4 4v5M6 3v18h6M14 3v5h4M17 14v7M13.5 17.5h7',
     open: 'M3 19V5h7l2 3h8v3M3 19l3-8h16l-3 8z',
     save: 'M4 3h13l4 4v14H3V3z M8 3v6h8V3M7 21v-8h10v8',

@@ -1,6 +1,10 @@
 use jiff::{civil::Date, tz::Offset, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    OnceLock,
+};
 use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
@@ -247,10 +251,17 @@ impl Document {
                 if block_index > section.blocks.len() {
                     return Err(DocumentError::BlockOutOfBounds { block_index });
                 }
-                let existing_index = section
-                    .blocks
-                    .iter()
-                    .position(|block| matches!(block, Block::TableOfContents(_)));
+                let existing_index = if matches!(
+                    section.blocks.get(block_index),
+                    Some(Block::TableOfContents(_))
+                ) {
+                    Some(block_index)
+                } else {
+                    section
+                        .blocks
+                        .iter()
+                        .position(|block| matches!(block, Block::TableOfContents(_)))
+                };
                 let existing_title =
                     existing_index.and_then(|index| match &section.blocks[index] {
                         Block::TableOfContents(table_of_contents) => {
@@ -269,6 +280,34 @@ impl Document {
                         .blocks
                         .insert(block_index, Block::TableOfContents(toc));
                 }
+                self.touch();
+                Ok(())
+            }
+            DocumentCommand::UpdateTableOfContents {
+                section_index,
+                block_index,
+                title,
+                entries,
+            } => {
+                let used_bookmark_ids = collect_safe_bookmark_id_counts(&self.sections);
+                let section = self
+                    .sections
+                    .get_mut(section_index)
+                    .ok_or(DocumentError::SectionOutOfBounds { section_index })?;
+                edit_table_of_contents(section, block_index, title, entries, &used_bookmark_ids)?;
+                self.touch();
+                Ok(())
+            }
+            DocumentCommand::RemoveTableOfContents {
+                section_index,
+                block_index,
+            } => {
+                let section = self
+                    .sections
+                    .get_mut(section_index)
+                    .ok_or(DocumentError::SectionOutOfBounds { section_index })?;
+                require_table_of_contents(section, block_index)?;
+                section.blocks.remove(block_index);
                 self.touch();
                 Ok(())
             }
@@ -1070,6 +1109,14 @@ pub struct TableOfContentsEntry {
     pub target_bookmark_id: String,
 }
 
+/// An edited contents row addressed to a top-level heading in the same section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableOfContentsEntryEdit {
+    pub level: u8,
+    pub text: String,
+    pub target_block_index: usize,
+}
+
 fn default_table_of_contents_title() -> String {
     "Contents".to_string()
 }
@@ -1551,6 +1598,16 @@ pub enum DocumentCommand {
         section_index: usize,
         block_index: usize,
     },
+    UpdateTableOfContents {
+        section_index: usize,
+        block_index: usize,
+        title: String,
+        entries: Vec<TableOfContentsEntryEdit>,
+    },
+    RemoveTableOfContents {
+        section_index: usize,
+        block_index: usize,
+    },
     UpdatePageSetup {
         section_index: usize,
         page: PageSetup,
@@ -1619,11 +1676,29 @@ pub enum DocumentCommand {
 
 const MAX_UNDO_ENTRIES: usize = 100;
 const MAX_BLOCK_DEPTH: usize = 256;
+const MAX_HISTORY_PREVIEW_CHARS: usize = 128;
+const MAX_HISTORY_COMPARE_CHARS: usize = 512;
+static NEXT_UNDO_ENTRY_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Default)]
 pub struct UndoStack {
-    past: Vec<Document>,
+    past: Vec<UndoEntry>,
     future: Vec<Document>,
+}
+
+#[derive(Debug, Clone)]
+struct UndoEntry {
+    id: u64,
+    document: Document,
+    preview: String,
+    stats: OnceLock<DocumentStats>,
+}
+
+pub struct DocumentHistoryEntry<'a> {
+    pub id: u64,
+    pub modified_at: Timestamp,
+    pub stats: DocumentStats,
+    pub preview: &'a str,
 }
 
 impl UndoStack {
@@ -1641,11 +1716,31 @@ impl UndoStack {
         document: &mut Document,
         commands: Vec<DocumentCommand>,
     ) -> Result<bool, DocumentError> {
+        let changed_block = commands
+            .iter()
+            .filter_map(|command| match command {
+                DocumentCommand::InsertBlock {
+                    section_index,
+                    block_index,
+                    ..
+                }
+                | DocumentCommand::ReplaceBlock {
+                    section_index,
+                    block_index,
+                    ..
+                }
+                | DocumentCommand::DeleteBlock {
+                    section_index,
+                    block_index,
+                } => Some((*section_index, *block_index)),
+                _ => None,
+            })
+            .min();
         let Some(candidate) = document.stage_commands(commands)? else {
             return Ok(false);
         };
         let before = std::mem::replace(document, candidate);
-        self.record_mutation(before);
+        self.record_mutation(before, document, changed_block);
         Ok(true)
     }
 
@@ -1659,37 +1754,166 @@ impl UndoStack {
     {
         let before = document.clone();
         mutation(document)?;
-        self.record_mutation(before);
+        self.record_mutation(before, document, None);
         Ok(())
     }
 
-    fn record_mutation(&mut self, before: Document) {
-        self.past.push(before);
+    fn record_mutation(
+        &mut self,
+        before: Document,
+        after: &Document,
+        changed_block: Option<(usize, usize)>,
+    ) {
+        self.push_past(before, after, changed_block);
+        self.future.clear();
+    }
+
+    fn push_past(
+        &mut self,
+        before: Document,
+        after: &Document,
+        changed_block: Option<(usize, usize)>,
+    ) {
+        let id = NEXT_UNDO_ENTRY_ID
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .expect("undo entry ID space exhausted");
+        let preview = history_preview(&before, after, changed_block);
+        self.past.push(UndoEntry {
+            id,
+            document: before,
+            preview,
+            stats: OnceLock::new(),
+        });
         if self.past.len() > MAX_UNDO_ENTRIES {
             self.past.remove(0);
         }
-        self.future.clear();
     }
 
     pub fn undo(&mut self, document: &mut Document) -> Result<(), DocumentError> {
         let previous = self.past.pop().ok_or(DocumentError::NothingToUndo)?;
-        self.future.push(document.clone());
+        let before = std::mem::replace(document, previous.document);
+        self.future.push(before);
         if self.future.len() > MAX_UNDO_ENTRIES {
             self.future.remove(0);
         }
-        *document = previous;
         Ok(())
     }
 
     pub fn redo(&mut self, document: &mut Document) -> Result<(), DocumentError> {
         let next = self.future.pop().ok_or(DocumentError::NothingToRedo)?;
-        self.past.push(document.clone());
-        if self.past.len() > MAX_UNDO_ENTRIES {
-            self.past.remove(0);
-        }
-        *document = next;
+        let before = std::mem::replace(document, next);
+        self.push_past(before, document, None);
         Ok(())
     }
+
+    /// Browses retained undo snapshots newest first without cloning their content.
+    pub fn history_entries(&self) -> impl Iterator<Item = DocumentHistoryEntry<'_>> {
+        self.past.iter().rev().map(|entry| DocumentHistoryEntry {
+            id: entry.id,
+            modified_at: entry.document.meta.modified_at,
+            stats: *entry.stats.get_or_init(|| entry.document.stats()),
+            preview: &entry.preview,
+        })
+    }
+
+    /// Restores a retained snapshot as one edit. An unavailable ID leaves both stacks intact.
+    pub fn restore_history(&mut self, document: &mut Document, id: u64) -> bool {
+        let Some(entry) = self.past.iter().find(|entry| entry.id == id) else {
+            return false;
+        };
+        let mut restored = entry.document.clone();
+        restored.touch();
+        let before = std::mem::replace(document, restored);
+        self.record_mutation(before, document, None);
+        true
+    }
+}
+
+fn history_preview(
+    before: &Document,
+    after: &Document,
+    changed_block: Option<(usize, usize)>,
+) -> String {
+    if let Some((section_index, block_index)) = changed_block {
+        if let Some(block) = before
+            .sections
+            .get(section_index)
+            .and_then(|section| section.blocks.get(block_index))
+        {
+            let next_block = after
+                .sections
+                .get(section_index)
+                .and_then(|section| section.blocks.get(block_index));
+            let excerpt = history_block_excerpt(block, next_block);
+            if !excerpt.is_empty() {
+                return excerpt;
+            }
+        }
+    }
+
+    before
+        .sections
+        .iter()
+        .take(4)
+        .flat_map(|section| section.blocks.iter().take(12))
+        .map(|block| history_block_excerpt(block, None))
+        .find(|excerpt| !excerpt.is_empty())
+        .unwrap_or_default()
+}
+
+fn history_block_excerpt(block: &Block, next_block: Option<&Block>) -> String {
+    let start = next_block
+        .map(|next| history_excerpt_start(history_block_chars(block), history_block_chars(next)))
+        .unwrap_or_default();
+    let mut chars = history_block_chars(block).skip(start);
+    let excerpt: String = chars
+        .by_ref()
+        .take(MAX_HISTORY_PREVIEW_CHARS - 2)
+        .filter(|ch| !ch.is_control() || ch.is_whitespace())
+        .collect();
+    let text = excerpt.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        return text;
+    }
+    let start_marker = if start > 0 { "…" } else { "" };
+    let end_marker = if chars.next().is_some() { "…" } else { "" };
+    format!("{start_marker}{text}{end_marker}")
+}
+
+fn history_excerpt_start(
+    mut before: impl Iterator<Item = char>,
+    mut after: impl Iterator<Item = char>,
+) -> usize {
+    for offset in 0..MAX_HISTORY_COMPARE_CHARS {
+        match (before.next(), after.next()) {
+            (Some(left), Some(right)) if left == right => {}
+            (None, None) => break,
+            _ => return offset.saturating_sub(32),
+        }
+    }
+    0
+}
+
+fn history_block_chars(block: &Block) -> impl Iterator<Item = char> + '_ {
+    let (inlines, label): (&[Inline], _) = match block {
+        Block::Paragraph(paragraph) => (&paragraph.inlines, None),
+        Block::Heading(heading) => (&heading.inlines, None),
+        Block::TableOfContents(toc) => (&[], Some(toc.title.as_str())),
+        Block::Image(image) => (
+            &[],
+            image
+                .presentation
+                .caption
+                .as_deref()
+                .or(image.alt_text.as_deref()),
+        ),
+        _ => (&[], None),
+    };
+    inlines
+        .iter()
+        .take(64)
+        .flat_map(|inline| inline.text.chars())
+        .chain(label.into_iter().flat_map(str::chars))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1713,6 +1937,8 @@ pub enum DocumentError {
     SectionOutOfBounds { section_index: usize },
     #[error("block index {block_index} is out of bounds")]
     BlockOutOfBounds { block_index: usize },
+    #[error("invalid table of contents: {reason}")]
+    InvalidTableOfContents { reason: &'static str },
     #[error("nothing to undo")]
     NothingToUndo,
     #[error("nothing to redo")]
@@ -1866,66 +2092,190 @@ fn build_table_of_contents(
         .keys()
         .cloned()
         .collect::<BTreeSet<_>>();
-    let mut assigned_ids = BTreeSet::new();
     let mut entries = Vec::new();
 
     for block in &mut section.blocks {
         let Block::Heading(heading) = block else {
             continue;
         };
-        let level = heading.level;
-        if !(1..=3).contains(&level) {
+        let Some(text) = table_of_contents_heading_text(heading) else {
             continue;
-        }
-        let text = heading_plain_text(heading);
-        if text.is_empty() {
-            continue;
-        }
-
-        let current = heading
-            .bookmark_id
-            .as_deref()
-            .and_then(sanitize_bookmark_id);
-        let target_bookmark_id = match current {
-            Some(id)
-                if safe_bookmark_counts.get(&id).copied() == Some(1)
-                    && assigned_ids.insert(id.clone()) =>
-            {
-                if heading.bookmark_id.as_deref() != Some(id.as_str()) {
-                    heading.bookmark_id = Some(id.clone());
-                }
-                id
-            }
-            _ => {
-                let id = unique_toc_bookmark_id(&text, &mut reserved_ids);
-                heading.bookmark_id = Some(id.clone());
-                assigned_ids.insert(id.clone());
-                id
-            }
         };
-
+        let target_bookmark_id =
+            table_of_contents_bookmark(heading, &text, safe_bookmark_counts, &mut reserved_ids);
+        heading.bookmark_id = Some(target_bookmark_id.clone());
         entries.push(TableOfContentsEntry {
-            level,
+            level: heading.level,
             text,
             target_bookmark_id,
         });
+        if entries.len() == MAX_TABLE_OF_CONTENTS_ENTRIES {
+            break;
+        }
     }
 
     TableOfContents::new(entries)
 }
 
-fn heading_plain_text(heading: &Heading) -> String {
+fn edit_table_of_contents(
+    section: &mut Section,
+    block_index: usize,
+    title: String,
+    edits: Vec<TableOfContentsEntryEdit>,
+    safe_bookmark_counts: &BTreeMap<String, usize>,
+) -> Result<(), DocumentError> {
+    require_table_of_contents(section, block_index)?;
+    let title = validate_table_of_contents_text(
+        &title,
+        MAX_TABLE_OF_CONTENTS_TITLE_CHARS,
+        "title must contain 1 to 120 printable characters",
+    )?;
+    if edits.len() > MAX_TABLE_OF_CONTENTS_ENTRIES {
+        return Err(DocumentError::InvalidTableOfContents {
+            reason: "too many entries",
+        });
+    }
+
+    let mut reserved_ids = safe_bookmark_counts.keys().cloned().collect();
+    let mut targets = BTreeSet::new();
+    let mut entries = Vec::with_capacity(edits.len());
+    // Validate all rows and reserve their bookmarks before changing any blocks.
+    for edit in edits {
+        if !(1..=3).contains(&edit.level) {
+            return Err(DocumentError::InvalidTableOfContents {
+                reason: "entry level must be 1, 2 or 3",
+            });
+        }
+        let text = validate_table_of_contents_text(
+            &edit.text,
+            MAX_TABLE_OF_CONTENTS_ENTRY_TEXT_CHARS,
+            "entry text must contain 1 to 240 printable characters",
+        )?;
+        let target =
+            section
+                .blocks
+                .get(edit.target_block_index)
+                .ok_or(DocumentError::BlockOutOfBounds {
+                    block_index: edit.target_block_index,
+                })?;
+        let Block::Heading(heading) = target else {
+            return Err(DocumentError::InvalidTableOfContents {
+                reason: "entry target must be a heading",
+            });
+        };
+        let heading_text = table_of_contents_heading_text(heading).ok_or(
+            DocumentError::InvalidTableOfContents {
+                reason: "entry target must be a visible level 1, 2 or 3 heading",
+            },
+        )?;
+        if !targets.insert(edit.target_block_index) {
+            return Err(DocumentError::InvalidTableOfContents {
+                reason: "multiple entries target the same heading",
+            });
+        }
+        let target_bookmark_id = table_of_contents_bookmark(
+            heading,
+            &heading_text,
+            safe_bookmark_counts,
+            &mut reserved_ids,
+        );
+        entries.push((
+            edit.target_block_index,
+            TableOfContentsEntry {
+                level: edit.level,
+                text,
+                target_bookmark_id,
+            },
+        ));
+    }
+    let entries = entries
+        .into_iter()
+        .map(|(index, entry)| {
+            if let Block::Heading(heading) = &mut section.blocks[index] {
+                heading.bookmark_id = Some(entry.target_bookmark_id.clone());
+            }
+            entry
+        })
+        .collect();
+    section.blocks[block_index] = Block::TableOfContents(TableOfContents { title, entries });
+    Ok(())
+}
+
+fn require_table_of_contents(section: &Section, block_index: usize) -> Result<(), DocumentError> {
+    match section.blocks.get(block_index) {
+        Some(Block::TableOfContents(_)) => Ok(()),
+        Some(_) => Err(DocumentError::InvalidTableOfContents {
+            reason: "block is not a table of contents",
+        }),
+        None => Err(DocumentError::BlockOutOfBounds { block_index }),
+    }
+}
+
+fn table_of_contents_bookmark(
+    heading: &Heading,
+    text: &str,
+    safe_bookmark_counts: &BTreeMap<String, usize>,
+    reserved_ids: &mut BTreeSet<String>,
+) -> String {
+    heading
+        .bookmark_id
+        .as_deref()
+        .and_then(sanitize_bookmark_id)
+        .filter(|id| safe_bookmark_counts.get(id) == Some(&1))
+        .unwrap_or_else(|| unique_toc_bookmark_id(text, reserved_ids))
+}
+
+fn table_of_contents_heading_text(heading: &Heading) -> Option<String> {
+    if !(1..=3).contains(&heading.level) {
+        return None;
+    }
     let mut text = String::new();
     for inline in &heading.inlines {
-        inline.push_text(&mut text);
+        if !inline
+            .tracked_change
+            .as_ref()
+            .is_some_and(|change| change.kind == TrackedChangeKind::Deletion)
+        {
+            inline.push_text(&mut text);
+        }
     }
-    text.trim().to_string()
+    let label = text
+        .chars()
+        .filter_map(|ch| match ch {
+            '\t' | '\r' | '\n' => Some(' '),
+            ch if is_table_of_contents_text_char(ch) => Some(ch),
+            _ => None,
+        })
+        .skip_while(|ch| ch.is_whitespace())
+        .take(MAX_TABLE_OF_CONTENTS_ENTRY_TEXT_CHARS)
+        .collect::<String>();
+    let label = label.trim_end();
+    (!label.is_empty()).then(|| label.to_string())
+}
+
+fn is_table_of_contents_text_char(ch: char) -> bool {
+    !ch.is_control() && !is_disallowed_model_text_char(ch)
+}
+
+fn validate_table_of_contents_text(
+    value: &str,
+    max_chars: usize,
+    reason: &'static str,
+) -> Result<String, DocumentError> {
+    let value = value.trim();
+    if value.is_empty()
+        || value.chars().take(max_chars + 1).count() > max_chars
+        || !value.chars().all(is_table_of_contents_text_char)
+    {
+        return Err(DocumentError::InvalidTableOfContents { reason });
+    }
+    Ok(value.to_string())
 }
 
 fn sanitized_table_of_contents_title(value: &str) -> Option<String> {
     let title = value
         .chars()
-        .filter(|ch| !ch.is_control())
+        .filter(|ch| is_table_of_contents_text_char(*ch))
         .take(MAX_TABLE_OF_CONTENTS_TITLE_CHARS)
         .collect::<String>();
     let trimmed = title.trim();
@@ -3074,6 +3424,244 @@ mod tests {
         };
         assert_eq!(table_of_contents.title, "Contenido");
         assert_eq!(table_of_contents.entries[0].text, "Intro revised");
+    }
+
+    #[test]
+    fn table_of_contents_manual_edit_and_remove_preserve_links_through_undo_redo() {
+        let mut document = Document::new_untitled();
+        document.sections[0].blocks = vec![
+            Block::TableOfContents(TableOfContents::new(vec![
+                TableOfContentsEntry {
+                    level: 1,
+                    text: "First heading".to_string(),
+                    target_bookmark_id: "first".to_string(),
+                },
+                TableOfContentsEntry {
+                    level: 2,
+                    text: "Second heading".to_string(),
+                    target_bookmark_id: "second".to_string(),
+                },
+            ])),
+            toc_test_heading(1, Some("first"), "First heading"),
+            toc_test_heading(2, Some("second"), "Second heading"),
+            toc_test_heading(1, None, "A new heading"),
+            Block::Paragraph(Paragraph {
+                bookmark_id: Some("toc-a-new-heading".to_string()),
+                style: StyleId::from("body"),
+                format: ParagraphFormat::default(),
+                inlines: vec![Inline::text("Reserved")],
+            }),
+        ];
+        let original = document.clone();
+        let mut undo = UndoStack::default();
+        let edit: DocumentCommand = serde_json::from_value(serde_json::json!({
+            "type": "update_table_of_contents",
+            "section_index": 0,
+            "block_index": 0,
+            "title": " Report overview ",
+            "entries": [
+                { "level": 1, "text": " New label ", "target_block_index": 3 },
+                { "level": 3, "text": "Second label", "target_block_index": 2 }
+            ]
+        }))
+        .unwrap();
+        assert!(undo
+            .apply_commands(&mut document, vec![edit.clone()])
+            .unwrap());
+        assert!(!undo.apply_commands(&mut document, vec![edit]).unwrap());
+
+        let Block::TableOfContents(contents) = &document.sections[0].blocks[0] else {
+            panic!("expected edited contents");
+        };
+        assert_eq!(contents.title, "Report overview");
+        assert_eq!(
+            contents.entries,
+            [
+                TableOfContentsEntry {
+                    level: 1,
+                    text: "New label".to_string(),
+                    target_bookmark_id: "toc-a-new-heading-2".to_string(),
+                },
+                TableOfContentsEntry {
+                    level: 3,
+                    text: "Second label".to_string(),
+                    target_bookmark_id: "second".to_string(),
+                },
+            ]
+        );
+        assert_eq!(
+            document.sections[0].blocks[3],
+            toc_test_heading(1, Some("toc-a-new-heading-2"), "A new heading")
+        );
+        let edited = document.clone();
+        undo.undo(&mut document).unwrap();
+        assert_eq!(document, original);
+        undo.redo(&mut document).unwrap();
+        assert_eq!(document, edited);
+
+        undo.apply(
+            &mut document,
+            DocumentCommand::RemoveTableOfContents {
+                section_index: 0,
+                block_index: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(document.sections[0].blocks, edited.sections[0].blocks[1..]);
+        let removed = document.clone();
+        undo.undo(&mut document).unwrap();
+        assert_eq!(document, edited);
+        undo.redo(&mut document).unwrap();
+        assert_eq!(document, removed);
+    }
+
+    #[test]
+    fn table_of_contents_manual_edits_validate_every_row_before_changing_headings() {
+        let mut document = Document::new_untitled();
+        document.sections[0].blocks = vec![
+            Block::TableOfContents(TableOfContents::new(vec![])),
+            toc_test_heading(1, None, "First"),
+            toc_test_heading(2, None, "Second"),
+            toc_test_heading(4, None, "Level four"),
+            Block::PageBreak,
+            toc_test_heading(3, None, "   "),
+        ];
+        let original = document.clone();
+        let entry = |level, text: &str, target_block_index| TableOfContentsEntryEdit {
+            level,
+            text: text.to_string(),
+            target_block_index,
+        };
+        let edit = |title: &str, entries| DocumentCommand::UpdateTableOfContents {
+            section_index: 0,
+            block_index: 0,
+            title: title.to_string(),
+            entries,
+        };
+        let valid = entry(1, "Entry", 1);
+        for invalid in [
+            entry(4, "Entry", 2),
+            entry(1, "", 2),
+            entry(1, "Line\nbreak", 2),
+            entry(1, "Invalid\u{ffff}", 2),
+            entry(
+                1,
+                &"é".repeat(MAX_TABLE_OF_CONTENTS_ENTRY_TEXT_CHARS + 1),
+                2,
+            ),
+            entry(1, "Duplicate target", 1),
+            entry(1, "Target outside document", 99),
+            entry(1, "Unsupported heading level", 3),
+            entry(1, "Target is not a heading", 4),
+            entry(1, "Target is a blank heading", 5),
+        ] {
+            assert!(document
+                .apply_command(edit("New title", vec![valid.clone(), invalid]))
+                .is_err());
+            assert_eq!(document, original);
+        }
+        for invalid in [
+            edit("  ", vec![]),
+            edit(&"é".repeat(MAX_TABLE_OF_CONTENTS_TITLE_CHARS + 1), vec![]),
+            edit("Too many", vec![valid; MAX_TABLE_OF_CONTENTS_ENTRIES + 1]),
+            DocumentCommand::UpdateTableOfContents {
+                section_index: 0,
+                block_index: 1,
+                title: "Not contents".to_string(),
+                entries: vec![],
+            },
+            DocumentCommand::RemoveTableOfContents {
+                section_index: 0,
+                block_index: 1,
+            },
+            DocumentCommand::RemoveTableOfContents {
+                section_index: 1,
+                block_index: 0,
+            },
+        ] {
+            assert!(document.apply_command(invalid).is_err());
+            assert_eq!(document, original);
+        }
+        document.apply_command(edit("Title only", vec![])).unwrap();
+        assert_eq!(
+            document.sections[0].blocks[0],
+            Block::TableOfContents(TableOfContents {
+                title: "Title only".to_string(),
+                entries: vec![]
+            })
+        );
+    }
+
+    #[test]
+    fn table_of_contents_refresh_omits_pending_deletions_and_bounds_generated_labels() {
+        let mut document = Document::new_untitled();
+        let change = |text, kind| Inline {
+            tracked_change: Some(TrackedChange {
+                id: "chg-heading".to_string(),
+                kind,
+                author: "Editor".to_string(),
+                created_at: Timestamp::UNIX_EPOCH,
+            }),
+            ..Inline::text(text)
+        };
+        document.sections[0].blocks = vec![
+            Block::TableOfContents(TableOfContents {
+                title: "Report index".to_string(),
+                entries: vec![],
+            }),
+            Block::Heading(Heading {
+                bookmark_id: Some("mixed".to_string()),
+                level: 1,
+                inlines: vec![
+                    Inline::text("Heading\n"),
+                    change("deleted ", TrackedChangeKind::Deletion),
+                    change("inserted", TrackedChangeKind::Insertion),
+                ],
+            }),
+            Block::Heading(Heading {
+                bookmark_id: None,
+                level: 2,
+                inlines: vec![change("invisible", TrackedChangeKind::Deletion)],
+            }),
+            toc_test_heading(
+                3,
+                None,
+                &"é".repeat(MAX_TABLE_OF_CONTENTS_ENTRY_TEXT_CHARS + 1),
+            ),
+        ];
+        document.sections[0].blocks.extend(
+            (0..MAX_TABLE_OF_CONTENTS_ENTRIES)
+                .map(|index| toc_test_heading(2, None, &format!("Extra heading {index}"))),
+        );
+        document
+            .apply_command(DocumentCommand::InsertOrUpdateTableOfContents {
+                section_index: 0,
+                block_index: 0,
+            })
+            .unwrap();
+        let Block::TableOfContents(contents) = &document.sections[0].blocks[0] else {
+            panic!("expected refreshed contents");
+        };
+        assert_eq!(contents.title, "Report index");
+        assert_eq!(contents.entries.len(), MAX_TABLE_OF_CONTENTS_ENTRIES);
+        assert_eq!(contents.entries[0].text, "Heading inserted");
+        assert_eq!(contents.entries[0].target_bookmark_id, "mixed");
+        assert_eq!(
+            contents.entries[1].text,
+            "é".repeat(MAX_TABLE_OF_CONTENTS_ENTRY_TEXT_CHARS)
+        );
+        assert!(!contents
+            .entries
+            .iter()
+            .any(|entry| entry.text.contains("invisible")));
+    }
+
+    fn toc_test_heading(level: u8, bookmark_id: Option<&str>, text: &str) -> Block {
+        Block::Heading(Heading {
+            bookmark_id: bookmark_id.map(str::to_string),
+            level,
+            inlines: vec![Inline::text(text)],
+        })
     }
 
     #[test]
@@ -4399,6 +4987,7 @@ mod tests {
     fn undo_history_is_capped_and_remains_usable() {
         let mut document = Document::new_untitled();
         let mut undo = UndoStack::default();
+        let mut oldest_id = None;
         for index in 0..(MAX_UNDO_ENTRIES + 25) {
             let block_index = document.sections[0].blocks.len();
             undo.apply(
@@ -4410,13 +4999,57 @@ mod tests {
                 },
             )
             .expect("insert should apply");
+            if index == 0 {
+                oldest_id = undo.history_entries().next().map(|entry| entry.id);
+            }
         }
-        assert!(undo.past.len() <= MAX_UNDO_ENTRIES);
+        assert_eq!(undo.past.len(), MAX_UNDO_ENTRIES);
 
         let snapshot = document.clone();
-        undo.undo(&mut document).expect("undo within window");
-        undo.redo(&mut document).expect("redo within window");
+        assert!(!undo.restore_history(&mut document, oldest_id.unwrap()));
         assert_eq!(document, snapshot);
+
+        let newest_id = undo.history_entries().next().unwrap().id;
+        undo.undo(&mut document).expect("undo within window");
+        assert!(!undo.restore_history(&mut document, newest_id));
+        undo.redo(&mut document).expect("redo within window");
+        assert_ne!(undo.history_entries().next().unwrap().id, newest_id);
+        assert!(!undo.restore_history(&mut document, newest_id));
+        assert_eq!(document, snapshot);
+    }
+
+    #[test]
+    fn restoring_a_snapshot_is_one_edit_and_discards_the_old_redo_branch() {
+        let mut document = Document::new_untitled();
+        document.meta.modified_at = Timestamp::UNIX_EPOCH;
+        document.sections[0].blocks = vec![body_paragraph("Historical version")];
+        let original = document.clone();
+        let mut undo = UndoStack::default();
+        for title in ["Second version", "Third version"] {
+            undo.apply(
+                &mut document,
+                DocumentCommand::UpdateTitle {
+                    title: title.into(),
+                },
+            )
+            .unwrap();
+        }
+
+        undo.undo(&mut document).unwrap();
+        let before_restore = document.clone();
+        let original_id = undo.history_entries().next().unwrap().id;
+        assert!(undo.restore_history(&mut document, original_id));
+        let restored = document.clone();
+        assert!(restored.meta.modified_at > original.meta.modified_at);
+        document.meta.modified_at = original.meta.modified_at;
+        assert_eq!(document, original);
+        document = restored.clone();
+
+        assert_eq!(undo.redo(&mut document), Err(DocumentError::NothingToRedo));
+        undo.undo(&mut document).unwrap();
+        assert_eq!(document, before_restore);
+        undo.redo(&mut document).unwrap();
+        assert_eq!(document, restored);
     }
 
     #[test]

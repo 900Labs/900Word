@@ -3738,7 +3738,7 @@ select:focus-visible {
 
 .ProseMirror .toc-list {
   margin: 0;
-  padding-left: 1.3rem;
+  padding-inline-start: 1.3rem;
 }
 
 .ProseMirror .toc-list li {
@@ -3746,11 +3746,11 @@ select:focus-visible {
 }
 
 .ProseMirror .toc-list .toc-level-2 {
-  margin-left: 1rem;
+  margin-inline-start: 1rem;
 }
 
 .ProseMirror .toc-list .toc-level-3 {
-  margin-left: 2rem;
+  margin-inline-start: 2rem;
 }
 
 .ProseMirror .toc-block a {
@@ -4499,4 +4499,71 @@ select:focus-visible {
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 0.6rem;
+}
+
+/* Contents and revision history share a modal shell with fixed actions. */
+.editing-dialog {
+  width: min(45rem, calc(100vw - 2rem));
+  max-width: none;
+  max-height: calc(100dvh - 2rem);
+  margin: auto;
+  padding: 0;
+  border: 1px solid #bdccc8;
+  border-radius: 14px;
+  color: #1d302d;
+  background: white;
+  font-size: 0.9375rem;
+  line-height: 1.45;
+  box-shadow: 0 16px 54px #152b2840;
+}
+
+.editing-dialog[open] { display: flex; flex-direction: column; }
+.editing-dialog::backdrop { background: #10292159; }
+.editing-dialog.large { font-size: 1.0625rem; }
+.editing-dialog.contrast { border: 3px solid black; color: black; }
+.editing-dialog.contrast :is(input, select, button, small, p) { border-color: currentColor; color: black; }
+.editing-dialog :is(header, footer) { padding: 1em 1.35em; }
+.editing-dialog header { border-bottom: 1px solid #dfe7e5; }
+.editing-dialog :is(h2,h3) { margin: 0; font-size: 1.28em; }
+.editing-dialog h3 { font-size: 1.06em; }
+.editing-dialog p { margin: 0.35em 0 0; }
+.editing-dialog :is(header p, small) { color: #4a605c; }
+.editing-dialog small { display: block; font-size: 0.88em; overflow-wrap: anywhere; }
+.editing-dialog :is(input, select, button) { min-height: 2.4em; border-radius: 6px; }
+.editing-dialog :is(input, select) { border: 1px solid #aebeba; padding: 0.35em 0.5em; background: white; color: inherit; }
+.editing-dialog :focus-visible { outline: 2px solid #00665a; outline-offset: 1px; }
+.editing-dialog footer { display: flex; flex-wrap: wrap; gap: 0.5em; justify-content: flex-end; border-top: 1px solid #dfe7e5; }
+.editing-dialog button.primary { color: white; background: #08665a; border-color: #08665a; padding-inline: 1.35em; }
+.editing-dialog button.primary:enabled:hover { background: #054b42; }
+.editing-dialog button[value="remove"] { margin-inline-end: auto; color: #942e22; background: white; }
+.editing-dialog [role="alert"] { margin: 0; padding: 0.35em 1.35em; color: #942e22; }
+.draft-scroll { padding: 1em 1.35em; overflow: auto; }
+.draft-scroll label { display: block; font-size: 0.9em; font-weight: 600; margin-bottom: 0.25em; }
+.contents-dialog input { width: 100%; }
+#contents-title { font-weight: 600; margin-bottom: 1em; }
+.contents-dialog [aria-invalid="true"] { border-color: #b52e22; }
+.contents-dialog .invalid-target { color: #942e22; }
+.contents-row { display: flex; gap: 0.55em; align-items: flex-start; margin-bottom: 0.85em; }
+.contents-text { flex: 1; min-width: 0; padding-inline-start: calc(var(--depth) * 1em); }
+.contents-row:last-child { margin-bottom: 0; }
+.contents-text small { margin: 0.2em 0.55em 0; }
+.contents-actions { display: flex; gap: 0.3em; }
+.contents-actions button { min-width: 2.4em; padding: 0; }
+.contents-actions button:disabled { opacity: 0.46; }
+.add-heading { max-width: 100%; }
+.history-empty { padding: 2em; text-align: center; }
+.history-body { display: grid; min-height: 0; grid-template-columns: minmax(13em, 36%) 1fr; max-height: 24em; }
+.history-list, .history-body section { padding: 0.8em; overflow: auto; }
+.history-list { background: #f3f6f5; border-inline-end: 1px solid #dfe7e5; }
+.history-body section { padding: 1.35em; }
+.history-body section p { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.65; margin-top: 1em; }
+.history-list .history-entry { display: block; width: 100%; text-align: start; background: transparent; border-color: transparent; padding: 0.55em 0.7em; }
+.history-list .history-entry[aria-pressed="true"] { background: #ddf2eb; border-color: #107463; color: #084c43; }
+.history-list .history-entry + .history-entry { margin-top: 0.32em; }
+.history-list .history-entry:focus-visible { outline-offset: -2px; }
+@media (max-width: 580px) {
+  .contents-row { flex-direction: column; }
+  .contents-text { width: 100%; }
+  .history-body { grid-template-columns: 1fr; grid-template-rows: minmax(4em, 9em) minmax(5em, 1fr); overflow: auto; }
+  .editing-dialog :is(header, footer, .draft-scroll) { padding: 0.75em; }
 }

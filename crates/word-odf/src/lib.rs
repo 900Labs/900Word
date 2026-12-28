@@ -26,8 +26,10 @@ mod image_styles;
 use image_styles::{ImageStyles, CAPTION_STYLES};
 
 mod page_layout;
+mod revisions;
 mod table_widths;
 mod text_styles;
+mod toc;
 
 const ODT_MIME_TYPE: &str = "application/vnd.oasis.opendocument.text";
 const TEXT_STYLE_PREFIX: &str = "900w";
@@ -243,6 +245,8 @@ pub enum OdtError {
     UnsafeAssetName { asset_id: String },
     #[error("document contains imported read-only header or footer content")]
     ReadOnlyPageRegion,
+    #[error("document contains a tracked change that cannot be represented safely in ODT")]
+    UnsupportedTrackedChange,
     #[error("xml error in {name}: {message}")]
     Xml { name: String, message: String },
     #[error("xml depth exceeds limit in {name}")]
@@ -273,6 +277,29 @@ pub fn write_odt_bytes_with_limits(
         .any(|section| section.page_regions.has_read_only_content())
     {
         return Err(OdtError::ReadOnlyPageRegion);
+    }
+    if document.sections.iter().any(|section| {
+        let regions = &section.page_regions;
+        [
+            &regions.header,
+            &regions.footer,
+            &regions.first_header,
+            &regions.first_footer,
+            &regions.even_header,
+            &regions.even_footer,
+        ]
+        .into_iter()
+        .any(|region| {
+            region.blocks.iter().any(|block| {
+                let PageRegionBlock::Paragraph(paragraph) = block;
+                paragraph
+                    .inlines
+                    .iter()
+                    .any(|inline| inline.tracked_change.is_some())
+            })
+        })
+    }) {
+        return Err(OdtError::UnsupportedTrackedChange);
     }
 
     let assets = image_assets_in_document(document)?;
@@ -715,7 +742,21 @@ fn render_content_xml(
     document: &Document,
     image_dimensions: &ImagePixelDimensions<'_>,
 ) -> Result<String, OdtError> {
+    match render_content_xml_with_revisions(document, image_dimensions, true) {
+        Err(OdtError::UnsupportedTrackedChange) => {
+            render_content_xml_with_revisions(document, image_dimensions, false)
+        }
+        rendered => rendered,
+    }
+}
+
+fn render_content_xml_with_revisions(
+    document: &Document,
+    image_dimensions: &ImagePixelDimensions<'_>,
+    standard_revisions: bool,
+) -> Result<String, OdtError> {
     let mut body = String::new();
+    let mut revisions = revisions::Writer::new(standard_revisions);
     // Writer ignores break-before on the document's first paragraph. Give
     // the initial blank page a paragraph of its own to keep page parity.
     if starts_with_page_break(document) {
@@ -723,13 +764,27 @@ fn render_content_xml(
             "<text:p text:style-name=\"{BLANK_START_STYLE}\"/>"
         ));
     }
+    let live_toc = toc::live_export(document);
     for section in &document.sections {
-        for block in &section.blocks {
-            render_block(block, document, image_dimensions, &mut body)?;
+        for (index, block) in section.blocks.iter().enumerate() {
+            match (block, live_toc) {
+                (Block::TableOfContents(table_of_contents), Some((live_index, mode)))
+                    if live_index == index =>
+                {
+                    toc::render(table_of_contents, mode, &mut body);
+                }
+                _ => render_block(block, document, image_dimensions, &mut revisions, &mut body)?,
+            }
         }
     }
 
     let automatic_styles = render_automatic_styles(document);
+    let revision_declarations = revisions.render(document.track_changes.recording);
+    let legacy_recording = if !standard_revisions && document.track_changes.recording {
+        r#" word900:track-changes-recording="true""#
+    } else {
+        ""
+    };
     Ok(format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
          <office:document-content \
@@ -745,9 +800,8 @@ fn render_content_xml(
          xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
          xmlns:word900=\"urn:900labs:900word:metadata\" \
          office:version=\"1.3\">\
-         {automatic_styles}<office:body><office:text word900:track-changes-recording=\"{}\">{body}</office:text></office:body>\
+         {automatic_styles}<office:body><office:text{legacy_recording}>{revision_declarations}{body}</office:text></office:body>\
          </office:document-content>",
-        document.track_changes.recording
     ))
 }
 
@@ -931,6 +985,7 @@ fn render_block(
     block: &Block,
     document: &Document,
     image_dimensions: &ImagePixelDimensions<'_>,
+    revisions: &mut revisions::Writer,
     output: &mut String,
 ) -> Result<(), OdtError> {
     match block {
@@ -952,8 +1007,9 @@ fn render_block(
                 &paragraph.inlines,
                 Some(document),
                 document.meta.modified_date(),
+                Some(revisions),
                 output,
-            );
+            )?;
             output.push_str("</text:p>");
         }
         Block::Heading(heading) => {
@@ -966,15 +1022,16 @@ fn render_block(
                 &heading.inlines,
                 Some(document),
                 document.meta.modified_date(),
+                Some(revisions),
                 output,
-            );
+            )?;
             output.push_str("</text:h>");
         }
         Block::TableOfContents(table_of_contents) => {
             render_table_of_contents(table_of_contents, output);
         }
-        Block::List(list) => render_list(list, document, image_dimensions, output)?,
-        Block::Table(table) => render_table(table, document, image_dimensions, output)?,
+        Block::List(list) => render_list(list, document, image_dimensions, revisions, output)?,
+        Block::Table(table) => render_table(table, document, image_dimensions, revisions, output)?,
         Block::Image(image) => render_image(
             image,
             document,
@@ -1046,6 +1103,7 @@ fn render_list(
     list: &ListBlock,
     document: &Document,
     image_dimensions: &ImagePixelDimensions<'_>,
+    revisions: &mut revisions::Writer,
     output: &mut String,
 ) -> Result<(), OdtError> {
     let ordered = document
@@ -1068,6 +1126,7 @@ fn render_list(
         1,
         document,
         image_dimensions,
+        revisions,
         output,
     )?;
     output.push_str("</text:list>");
@@ -1080,6 +1139,7 @@ fn render_list_items(
     depth: u8,
     document: &Document,
     image_dimensions: &ImagePixelDimensions<'_>,
+    revisions: &mut revisions::Writer,
     output: &mut String,
 ) -> Result<(), OdtError> {
     while let Some(item) = items.next_if(|item| item.level.clamp(1, MAX_LIST_LEVEL) >= min_level) {
@@ -1091,7 +1151,7 @@ fn render_list_items(
             output.push_str(&format!("<text:list-item word900:list-level=\"{level}\">"));
         }
         for block in &item.blocks {
-            render_block(block, document, image_dimensions, output)?;
+            render_block(block, document, image_dimensions, revisions, output)?;
         }
         if items
             .peek()
@@ -1104,6 +1164,7 @@ fn render_list_items(
                 depth + 1,
                 document,
                 image_dimensions,
+                revisions,
                 output,
             )?;
             output.push_str("</text:list>");
@@ -1117,6 +1178,7 @@ fn render_table(
     table: &Table,
     document: &Document,
     image_dimensions: &ImagePixelDimensions<'_>,
+    revisions: &mut revisions::Writer,
     output: &mut String,
 ) -> Result<(), OdtError> {
     let widths = table.sanitized_column_widths();
@@ -1149,7 +1211,7 @@ fn render_table(
             output.push_str(&table_cell_presentation_attrs(&cell.presentation));
             output.push('>');
             for block in &cell.blocks {
-                render_block(block, document, image_dimensions, output)?;
+                render_block(block, document, image_dimensions, revisions, output)?;
             }
             output.push_str("</table:table-cell>");
         }
@@ -1330,51 +1392,105 @@ fn render_inlines(
     inlines: &[Inline],
     document: Option<&Document>,
     modified_date: Date,
+    mut revisions: Option<&mut revisions::Writer>,
     output: &mut String,
-) {
+) -> Result<(), OdtError> {
     let mut active_comments: Vec<String> = Vec::new();
-    for inline in inlines {
-        let next_comments = inline_comment_ids(inline, document);
-        close_inactive_comments(&mut active_comments, &next_comments, output);
-        open_new_comments(&mut active_comments, &next_comments, document, output);
-
-        if let Some(reference) = inline.note_reference.as_ref() {
-            output.push_str(&render_note(reference, document));
-            continue;
-        }
-
-        let mut rendered = if let Some(field) = inline.field {
-            let rendered = render_page_field(field, &inline.text, modified_date);
-            if field.date_pattern().is_none() {
-                output.push_str(&rendered);
+    let legacy = revisions.as_ref().is_some_and(|writer| !writer.standard);
+    let preserve_spaces = revisions.is_some()
+        && !legacy
+        && inlines.iter().any(|inline| inline.tracked_change.is_some());
+    let mut remaining = inlines;
+    while let Some(inline) = remaining.first() {
+        let change = inline.tracked_change.as_ref();
+        let mut group = &remaining[..1];
+        let mut insertion = None;
+        if let (Some(writer), Some(change)) = (
+            revisions.as_deref_mut().filter(|writer| writer.standard),
+            change,
+        ) {
+            let count = remaining
+                .iter()
+                .take_while(|node| node.tracked_change.as_ref() == Some(change))
+                .count();
+            group = &remaining[..count];
+            if change.kind == TrackedChangeKind::Deletion {
+                close_inactive_comments(&mut active_comments, &[], output);
+                let id = writer.deleted_group(change, group, modified_date)?;
+                output.push_str(&format!("<text:change text:change-id=\"{id}\"/>"));
+                remaining = &remaining[count..];
                 continue;
             }
-            rendered
-        } else {
-            let mut text = escape_xml(&inline.text);
-            if text.contains('\r') {
-                text = text.replace("\r\n", "\n");
-            }
-            if text.contains(['\n', '\r']) {
-                // ODF readers collapse literal XML line endings in paragraph text.
-                text = text.replace(['\n', '\r'], "<text:line-break/>");
-            }
-            text
-        };
-        let style_name = text_style_name(&inline.marks, &inline.style);
-        let span_attrs = inline_span_attrs(style_name.as_deref(), inline.tracked_change.as_ref());
-        if !span_attrs.is_empty() {
-            rendered = format!("<text:span{span_attrs}>{rendered}</text:span>");
+            close_inactive_comments(&mut active_comments, &[], output);
+            let id = writer.insertion(change, group)?;
+            output.push_str(&format!("<text:change-start text:change-id=\"{id}\"/>"));
+            insertion = Some(id);
         }
-        if let Some(href) = inline.link.as_deref().and_then(sanitize_text_href) {
-            rendered = format!(
-                "<text:a xlink:href=\"{}\">{rendered}</text:a>",
-                escape_xml(&href)
-            );
+        for node in group {
+            let next_comments = inline_comment_ids(node, document);
+            close_inactive_comments(&mut active_comments, &next_comments, output);
+            open_new_comments(&mut active_comments, &next_comments, document, output);
+            let rendered = render_inline(node, document, modified_date, preserve_spaces);
+            let legacy_change = node
+                .tracked_change
+                .as_ref()
+                .filter(|change| legacy && validate_tracked_change_id(&change.id).is_ok());
+            if let Some(change) = legacy_change {
+                output.push_str(&format!(
+                    "<text:span word900:change-id=\"{}\" word900:change-kind=\"{}\" word900:change-author=\"{}\" word900:change-created-at=\"{}\">{rendered}</text:span>",
+                    escape_xml_attribute(&change.id),
+                    tracked_change_kind_name(change.kind),
+                    escape_xml_attribute(&change.author),
+                    change.created_at.display_with_offset(Offset::UTC),
+                ));
+            } else {
+                output.push_str(&rendered);
+            }
         }
-        output.push_str(&rendered);
+        if let Some(id) = insertion {
+            output.push_str(&format!("<text:change-end text:change-id=\"{id}\"/>"));
+        }
+        remaining = &remaining[group.len()..];
     }
     close_inactive_comments(&mut active_comments, &[], output);
+    Ok(())
+}
+
+fn render_inline(
+    inline: &Inline,
+    document: Option<&Document>,
+    modified_date: Date,
+    preserve_spaces: bool,
+) -> String {
+    if let Some(reference) = inline.note_reference.as_ref() {
+        return render_note(reference, document);
+    }
+    let mut rendered = if let Some(field) = inline.field {
+        let rendered = render_page_field(field, &inline.text, modified_date);
+        if field.date_pattern().is_none() {
+            return rendered;
+        }
+        rendered
+    } else if preserve_spaces {
+        render_note_body(&inline.text.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        escape_xml(&inline.text)
+            .replace("\r\n", "\n")
+            .replace(['\n', '\r'], "<text:line-break/>")
+    };
+    if let Some(style_name) = text_style_name(&inline.marks, &inline.style) {
+        rendered = format!(
+            "<text:span text:style-name=\"{}\">{rendered}</text:span>",
+            escape_xml(&style_name)
+        );
+    }
+    if let Some(href) = inline.link.as_deref().and_then(sanitize_text_href) {
+        rendered = format!(
+            "<text:a xlink:href=\"{}\">{rendered}</text:a>",
+            escape_xml(&href)
+        );
+    }
+    rendered
 }
 
 fn render_note(reference: &InlineNoteReference, document: Option<&Document>) -> String {
@@ -1429,7 +1545,13 @@ fn render_note_body(body: &str) -> String {
                 {
                     continue;
                 }
-                format!("<text:s text:c=\"{spaces}\"/>")
+                let mut encoded = String::new();
+                while spaces > 1000 {
+                    encoded.push_str("<text:s text:c=\"1000\"/>");
+                    spaces -= 1000;
+                }
+                encoded.push_str(&format!("<text:s text:c=\"{spaces}\"/>"));
+                encoded
             }
             _ => continue,
         };
@@ -1454,25 +1576,6 @@ fn parse_note_kind(value: &str) -> Option<NoteKind> {
         "endnote" => Some(NoteKind::Endnote),
         _ => None,
     }
-}
-
-fn inline_span_attrs(style_name: Option<&str>, tracked_change: Option<&TrackedChange>) -> String {
-    let mut attrs = String::new();
-    if let Some(style_name) = style_name {
-        attrs.push_str(&format!(" text:style-name=\"{}\"", escape_xml(style_name)));
-    }
-    if let Some(change) =
-        tracked_change.filter(|change| validate_tracked_change_id(&change.id).is_ok())
-    {
-        attrs.push_str(&format!(
-            " word900:change-id=\"{}\" word900:change-kind=\"{}\" word900:change-author=\"{}\" word900:change-created-at=\"{}\"",
-            escape_xml(&change.id),
-            tracked_change_kind_name(change.kind),
-            escape_xml(&change.author),
-            escape_xml(&change.created_at.display_with_offset(Offset::UTC).to_string())
-        ));
-    }
-    attrs
 }
 
 fn tracked_change_kind_name(kind: TrackedChangeKind) -> &'static str {
@@ -1938,7 +2041,7 @@ fn render_styles_xml(document: &Document) -> String {
          xmlns:xlink=\"http://www.w3.org/1999/xlink\" \
          xmlns:word900=\"urn:900labs:900word:metadata\" \
          office:version=\"1.3\">\
-         <office:styles>{}{}{}</office:styles>\
+         <office:styles>{}{}{}{}</office:styles>\
          <office:automatic-styles>{}",
         render_page_break_style(),
         if starts_with_page_break(document) {
@@ -1947,6 +2050,11 @@ fn render_styles_xml(document: &Document) -> String {
             String::new()
         },
         render_image_paragraph_styles(),
+        if toc::live_export(document).is_some() {
+            toc::render_styles()
+        } else {
+            String::new()
+        },
         render_page_layout_style(page)
     );
     render_date_styles(&mut output);
@@ -2072,7 +2180,8 @@ fn render_page_region(
     for block in &region.blocks {
         let PageRegionBlock::Paragraph(paragraph) = block;
         output.push_str("<text:p>");
-        render_inlines(&paragraph.inlines, None, modified_date, output);
+        render_inlines(&paragraph.inlines, None, modified_date, None, output)
+            .expect("page regions do not write tracked changes");
         output.push_str("</text:p>");
     }
     output.push_str("</");
@@ -2369,6 +2478,7 @@ fn parse_content_xml(
     // Writer may reference date styles in styles.xml from the body, even if
     // those definitions live in that part's automatic style container.
     date_styles.inherit_writer(shared_date_styles);
+    let revisions = revisions::Revisions::read(content, &style_indexes.text_styles)?;
     let mut state = ParseState::new(
         asset_payloads,
         annotations,
@@ -2377,18 +2487,48 @@ fn parse_content_xml(
         legacy_soft_page_breaks,
         style_indexes,
     );
+    state.track_changes.recording = revisions.recording.unwrap_or_default();
+    if revisions.unsupported {
+        state.warn_unsupported_revision();
+    }
+    state.revisions = revisions;
+    let mut xml_depth = 0_usize;
+    let mut body_scope = 0_usize;
     loop {
         match reader
             .read_event()
             .map_err(|err| xml_error("content.xml", err))?
         {
+            Event::Start(start)
+                if body_scope == 3
+                    && state.can_read_native_toc()
+                    && toc::is_index(&start, reader.resolver()) =>
+            {
+                let candidate = toc::read(&mut reader, &start, &mut state)?;
+                state.record_native_toc(candidate);
+            }
             Event::Start(start) => {
-                state.start(&start, reader.buffer_position(), reader.resolver())?
+                let resolver = reader.resolver();
+                if xml_depth == body_scope && body_scope < 3 {
+                    let (namespace, name) = resolver.resolve_element(start.name());
+                    let expected: [&[u8]; 3] = [b"document-content", b"body", b"text"];
+                    if namespace == ResolveResult::Bound(OFFICE_NAMESPACE)
+                        && name.as_ref() == expected[body_scope]
+                    {
+                        body_scope += 1;
+                    }
+                }
+                xml_depth += 1;
+                state.start(&start, reader.buffer_position(), resolver)?
             }
             Event::Empty(start) => {
                 state.empty(&start, reader.buffer_position(), reader.resolver())?
             }
-            Event::End(end) => state.end(end.name().as_ref())?,
+            Event::End(end) => {
+                xml_depth = xml_depth.saturating_sub(1);
+                body_scope = body_scope.min(xml_depth);
+                state.end(end.name().as_ref())?;
+            }
             Event::Text(text) => {
                 state.text(
                     &text
@@ -2442,6 +2582,12 @@ fn scan_annotation_ids(content: &str) -> Result<AnnotationIds, OdtError> {
             .read_event()
             .map_err(|err| xml_error("content.xml", err))?
         {
+            Event::Start(start) if local_name(start.name().as_ref()) == b"tracked-changes" => {
+                reader
+                    .read_to_end(start.name())
+                    .map_err(|err| xml_error("content.xml", err))?;
+                continue;
+            }
             Event::Start(start) => {
                 if hidden_depth > 0 {
                     hidden_depth += 1;
@@ -3149,6 +3295,9 @@ fn page_region_label(region: PageRegionKind) -> &'static str {
 #[derive(Debug)]
 struct ParseState<'a> {
     blocks: Vec<Block>,
+    saw_native_toc: bool,
+    native_toc: Option<toc::Candidate>,
+    in_native_toc_body: bool,
     contexts: Vec<ParseContext>,
     active_text: Option<ActiveText>,
     active_frame: Option<ImageFrame>,
@@ -3164,6 +3313,7 @@ struct ParseState<'a> {
     text_styles: text_styles::TextStyles,
     page: PageSetup,
     track_changes: TrackChangesState,
+    revisions: revisions::Revisions,
     notes: BTreeMap<String, Note>,
     warnings: Vec<DocumentWarning>,
     date_styles: DateStyleMatches,
@@ -3196,6 +3346,9 @@ impl<'a> ParseState<'a> {
     ) -> Self {
         Self {
             blocks: Vec::new(),
+            saw_native_toc: false,
+            native_toc: None,
+            in_native_toc_body: false,
             contexts: Vec::new(),
             active_text: None,
             active_frame: None,
@@ -3211,6 +3364,7 @@ impl<'a> ParseState<'a> {
             text_styles: style_indexes.text_styles,
             page: PageSetup::default(),
             track_changes: TrackChangesState::default(),
+            revisions: revisions::Revisions::default(),
             notes: BTreeMap::new(),
             warnings: Vec::new(),
             date_styles,
@@ -3266,6 +3420,19 @@ impl<'a> ParseState<'a> {
 
         match local_name(start.name().as_ref()) {
             b"text" => self.read_track_changes_state(start)?,
+            b"tracked-changes"
+                if resolver.resolve_element(start.name()).0
+                    == ResolveResult::Bound(IMAGE_TEXT_NAMESPACE) =>
+            {
+                self.unsupported_depth = 1;
+            }
+            b"change-start" | b"change-end" | b"change"
+                if resolver.resolve_element(start.name()).0
+                    == ResolveResult::Bound(IMAGE_TEXT_NAMESPACE) =>
+            {
+                self.warn_unsupported_revision();
+                self.unsupported_depth = 1;
+            }
             b"document-content" | b"automatic-styles" | b"body" => {}
             b"section" => self.flatten_section(),
             b"p" => self.start_paragraph(start, resolver)?,
@@ -3369,6 +3536,23 @@ impl<'a> ParseState<'a> {
         }
 
         match local_name(start.name().as_ref()) {
+            b"tracked-changes"
+                if resolver.resolve_element(start.name()).0
+                    == ResolveResult::Bound(IMAGE_TEXT_NAMESPACE) => {}
+            b"change-start" | b"change-end" | b"change"
+                if resolver.resolve_element(start.name()).0
+                    == ResolveResult::Bound(IMAGE_TEXT_NAMESPACE) =>
+            {
+                self.read_revision_marker(position);
+            }
+            b"tab"
+                if resolver.resolve_element(start.name()).0
+                    == ResolveResult::Bound(IMAGE_TEXT_NAMESPACE) =>
+            {
+                if let Some(active) = self.active_text.as_mut() {
+                    active.text.push('\t');
+                }
+            }
             b"s" => {
                 if let Some(active) = self.active_text.as_mut() {
                     let count = attr_value(start, b"c")?
@@ -3750,7 +3934,10 @@ impl<'a> ParseState<'a> {
     }
 
     fn read_track_changes_state(&mut self, start: &BytesStart<'_>) -> Result<(), OdtError> {
-        if attr_value_exact(start, b"word900:track-changes-recording")?.as_deref() == Some("true") {
+        if self.revisions.recording.is_none()
+            && attr_value_exact(start, b"word900:track-changes-recording")?.as_deref()
+                == Some("true")
+        {
             self.track_changes.recording = true;
         }
         if start.name().as_ref() == b"office:text"
@@ -3762,6 +3949,30 @@ impl<'a> ParseState<'a> {
             self.legacy_soft_page_breaks = false;
         }
         Ok(())
+    }
+
+    fn warn_unsupported_revision(&mut self) {
+        self.warn_once(
+            "odt_unsupported_tracked_change",
+            "An unsupported or ambiguous ODT tracked change was omitted during import",
+        );
+    }
+
+    fn read_revision_marker(&mut self, position: u64) {
+        let Some(marker) = self.revisions.markers.remove(&position) else {
+            self.warn_unsupported_revision();
+            return;
+        };
+        let Some(active) = self.active_text.as_mut() else {
+            self.warn_unsupported_revision();
+            return;
+        };
+        active.flush();
+        match marker {
+            revisions::Marker::Begin(change) => active.standard_tracked_change = Some(change),
+            revisions::Marker::End => active.standard_tracked_change = None,
+            revisions::Marker::Deletion(inlines) => active.inlines.extend(inlines),
+        }
     }
 
     fn read_soft_page_break(&mut self) {
@@ -3816,7 +4027,10 @@ impl<'a> ParseState<'a> {
         }
         let style_name = attr_value(start, b"style-name")?;
         let page_breaks = self.text_page_breaks(style_name.as_deref());
-        if attr_value_exact(start, b"word900:block-type")?.as_deref() == Some("table-of-contents") {
+        if !self.in_native_toc_body
+            && attr_value_exact(start, b"word900:block-type")?.as_deref()
+                == Some("table-of-contents")
+        {
             let title = attr_value_exact(start, b"word900:toc-title")?
                 .map(|value| sanitize_toc_title(&value))
                 .unwrap_or_else(|| "Contents".to_string());
@@ -5128,7 +5342,40 @@ impl<'a> ParseState<'a> {
         }
     }
 
+    fn can_read_native_toc(&self) -> bool {
+        self.unsupported_depth == 0
+            && self.active_text.is_none()
+            && self.active_note.is_none()
+            && self.active_annotation.is_none()
+            && self.active_frame.is_none()
+    }
+
+    fn record_native_toc(&mut self, candidate: Option<toc::Candidate>) {
+        if self.saw_native_toc || candidate.is_none() {
+            self.native_toc = None;
+            self.warn_unsupported_native_toc();
+        } else {
+            self.native_toc = candidate;
+        }
+        self.saw_native_toc = true;
+    }
+
+    fn warn_unsupported_native_toc(&mut self) {
+        self.warn_once(
+            "odt_unsupported_table_of_contents",
+            "Unsupported or stale ODT table of contents was imported as visible text",
+        );
+    }
+
     fn into_document(mut self) -> Document {
+        if let Some(candidate) = self.native_toc.take() {
+            if !candidate.promote(&mut self.blocks) {
+                self.warn_unsupported_native_toc();
+            }
+        }
+        if !self.revisions.markers.is_empty() {
+            self.warn_unsupported_revision();
+        }
         if matches!(self.blocks.as_slice(), [Block::Paragraph(first), Block::PageBreak, ..]
             if first.style.as_str() == BLANK_START_STYLE && first.inlines.is_empty()
                 && first.bookmark_id.is_none() && first.format.is_default())
@@ -5621,6 +5868,7 @@ struct ActiveText {
     link_stack: Vec<Option<String>>,
     comment_stack: Vec<String>,
     tracked_change_stack: Vec<Option<TrackedChange>>,
+    standard_tracked_change: Option<TrackedChange>,
     embedded_blocks: Vec<EmbeddedImage>,
     visible_image_caption: bool,
     named_image_caption: bool,
@@ -5643,6 +5891,7 @@ impl ActiveText {
             link_stack: Vec::new(),
             comment_stack: Vec::new(),
             tracked_change_stack: Vec::new(),
+            standard_tracked_change: None,
             embedded_blocks: Vec::new(),
             visible_image_caption: false,
             named_image_caption: false,
@@ -5662,6 +5911,7 @@ impl ActiveText {
             link_stack: Vec::new(),
             comment_stack: Vec::new(),
             tracked_change_stack: Vec::new(),
+            standard_tracked_change: None,
             embedded_blocks: Vec::new(),
             visible_image_caption: false,
             named_image_caption: false,
@@ -5681,6 +5931,7 @@ impl ActiveText {
             link_stack: Vec::new(),
             comment_stack: Vec::new(),
             tracked_change_stack: Vec::new(),
+            standard_tracked_change: None,
             embedded_blocks: Vec::new(),
             visible_image_caption: false,
             named_image_caption: false,
@@ -5788,10 +6039,12 @@ impl ActiveText {
     }
 
     fn active_tracked_change(&self) -> Option<TrackedChange> {
-        self.tracked_change_stack
-            .iter()
-            .rev()
-            .find_map(|change| change.clone())
+        self.standard_tracked_change.clone().or_else(|| {
+            self.tracked_change_stack
+                .iter()
+                .rev()
+                .find_map(|change| change.clone())
+        })
     }
 
     fn active_style(&self) -> InlineStyle {
@@ -9118,7 +9371,7 @@ mod tests {
     }
 
     #[test]
-    fn tracked_changes_round_trip_through_word900_odt_metadata() {
+    fn tracked_changes_round_trip_as_odf_revisions_and_resolve_as_groups() {
         let created_at = "2026-06-25T12:00:00Z".parse::<Timestamp>().unwrap();
         let mut document = Document::new_untitled();
         document.track_changes.recording = true;
@@ -9144,6 +9397,15 @@ mod tests {
                     }),
                 },
                 Inline {
+                    tracked_change: Some(TrackedChange {
+                        id: "chg-insert".to_string(),
+                        kind: TrackedChangeKind::Insertion,
+                        author: "Local User".to_string(),
+                        created_at,
+                    }),
+                    ..Inline::text(" together")
+                },
+                Inline {
                     text: " deleted".to_string(),
                     marks: vec![InlineMark::Strikethrough],
                     link: None,
@@ -9163,12 +9425,17 @@ mod tests {
 
         let bytes = write_odt_bytes(&document).expect("write should succeed");
         let content_xml = content_xml_from_package(&bytes);
-        assert!(content_xml.contains("word900:track-changes-recording=\"true\""));
+        assert!(content_xml.contains("<text:tracked-changes text:track-changes=\"true\">"));
         assert!(content_xml.contains("word900:change-id=\"chg-insert\""));
-        assert!(content_xml.contains("word900:change-kind=\"insertion\""));
         assert!(content_xml.contains("word900:change-id=\"chg-delete\""));
-        assert!(content_xml.contains("word900:change-kind=\"deletion\""));
-        assert!(content_xml.contains("word900:change-author=\"Local User\""));
+        assert!(content_xml.contains("<text:insertion><office:change-info>"));
+        assert!(content_xml.contains("<text:deletion><office:change-info>"));
+        assert!(content_xml.contains("<dc:creator>Local User</dc:creator>"));
+        assert_eq!(content_xml.matches("<text:change-start ").count(), 1);
+        assert_eq!(content_xml.matches("<text:change-end ").count(), 1);
+        let (_, active_body) = content_xml.split_once("</text:tracked-changes>").unwrap();
+        assert_eq!(active_body.matches("<text:change ").count(), 1);
+        assert!(!active_body.contains("deleted"));
 
         let parsed = read_odt_bytes(&bytes).expect("read should succeed");
         assert!(parsed.track_changes.recording);
@@ -9203,6 +9470,195 @@ mod tests {
             Some(TrackedChangeKind::Deletion)
         );
         assert_eq!(deleted.marks, vec![InlineMark::Strikethrough]);
+        let together = paragraph
+            .inlines
+            .iter()
+            .find(|inline| inline.text == " together")
+            .unwrap();
+        assert_eq!(together.tracked_change.as_ref(), Some(inserted_change));
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        let resolved_text = |command| {
+            let mut document = parsed.clone();
+            document.apply_command(command).unwrap();
+            let saved = read_odt_bytes(&write_odt_bytes(&document).unwrap()).unwrap();
+            let [Block::Paragraph(paragraph)] = saved.sections[0].blocks.as_slice() else {
+                panic!("expected the revised paragraph");
+            };
+            assert!(paragraph
+                .inlines
+                .iter()
+                .all(|inline| inline.tracked_change.is_none()));
+            paragraph
+                .inlines
+                .iter()
+                .map(|inline| inline.text.as_str())
+                .collect::<String>()
+        };
+        assert_eq!(
+            resolved_text(word_core::DocumentCommand::AcceptAllTrackedChanges),
+            "Before inserted together"
+        );
+        assert_eq!(
+            resolved_text(word_core::DocumentCommand::RejectAllTrackedChanges),
+            "Before  deleted"
+        );
+    }
+
+    #[test]
+    fn ambiguous_standard_revisions_keep_body_text_and_omit_deleted_payload_and_metadata() {
+        let info = concat!(
+            r#"<office:change-info xmlns:dc="http://purl.org/dc/elements/1.1/">"#,
+            "<dc:creator>Private review metadata</dc:creator><dc:date>2026-03-09T12:15:00</dc:date>",
+            "</office:change-info>",
+        );
+        let deletion = format!(
+            r#"<text:changed-region text:id="ct1"><text:deletion>{info}<text:p>Private deleted text</text:p></text:deletion></text:changed-region>"#
+        );
+        let rich = deletion.replace("Private deleted text", r#"<text:section text:display="none"><text:p>Private deleted text</text:p></text:section>"#);
+        let insertion = |id| {
+            format!(
+                r#"<text:changed-region text:id="{id}"><text:insertion>{info}</text:insertion></text:changed-region>"#
+            )
+        };
+        let duplicate_point = r#"<text:p>Visible<text:change text:change-id="ct1"/><text:change text:change-id="ct1"/></text:p>"#;
+        let hidden_point = r#"<text:section text:display="none"><text:p><text:change text:change-id="ct1"/>Private hidden text</text:p></text:section><text:p>Visible</text:p>"#;
+        for (changes, body) in [
+            (deletion.clone(), r#"<text:p>Visible</text:p>"#),
+            (deletion.clone(), duplicate_point),
+            (deletion.clone(), hidden_point),
+            (
+                format!("{deletion}{deletion}"),
+                r#"<text:p>Visible<text:change text:change-id="ct1"/></text:p>"#,
+            ),
+            (
+                rich,
+                r#"<text:p>Visible<text:change text:change-id="ct1"/></text:p>"#,
+            ),
+            (
+                format!("{}{}", insertion("ct1"), insertion("ct2")),
+                r#"<text:p><text:change-start text:change-id="ct1"/>Vis<text:change-start text:change-id="ct2"/>i<text:change-end text:change-id="ct1"/>ble<text:change-end text:change-id="ct2"/></text:p>"#,
+            ),
+        ] {
+            let package = test_package_with_text_body(&format!(
+                "<text:tracked-changes>{changes}</text:tracked-changes>{body}"
+            ));
+            let doc = read_odt_bytes(&package).unwrap();
+            assert!(doc.track_changes.recording);
+            assert!(doc
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "odt_unsupported_tracked_change"));
+            let [Block::Paragraph(paragraph)] = doc.sections[0].blocks.as_slice() else {
+                panic!("expected the visible paragraph");
+            };
+            assert_eq!(
+                paragraph
+                    .inlines
+                    .iter()
+                    .map(|inline| inline.text.as_str())
+                    .collect::<String>(),
+                "Visible"
+            );
+            assert!(paragraph
+                .inlines
+                .iter()
+                .all(|inline| inline.tracked_change.is_none()));
+            assert!(!content_xml_from_package(&write_odt_bytes(&doc).unwrap()).contains("Private"));
+        }
+    }
+
+    #[test]
+    fn legacy_fallback_keeps_tracked_fields() {
+        let mut document = Document::new_untitled();
+        let Block::Paragraph(paragraph) = &mut document.sections[0].blocks[0] else {
+            panic!("expected a paragraph")
+        };
+        let mut field = Inline::field(PageField::Date);
+        field.tracked_change = Some(TrackedChange::new(TrackedChangeKind::Deletion));
+        paragraph.inlines.push(field);
+        let bytes = write_odt_bytes(&document).unwrap();
+        let xml = content_xml_from_package(&bytes);
+        assert!(xml.contains(r#"word900:change-kind="deletion""#));
+        assert!(!xml.contains("<text:tracked-changes"));
+        let parsed = read_odt_bytes(&bytes).unwrap();
+        assert_eq!(parsed.sections[0].blocks, document.sections[0].blocks);
+    }
+
+    #[test]
+    fn legacy_fallback_keeps_commented_revision_ids_styles_and_anchors() {
+        let mut document = Document::new_untitled();
+        document.track_changes.recording = true;
+        let date = "2026-03-09T12:15:00Z".parse::<Timestamp>().unwrap();
+        let Block::Paragraph(paragraph) = &mut document.sections[0].blocks[0] else {
+            panic!("expected a paragraph")
+        };
+        for (name, kind) in [
+            ("deletion", TrackedChangeKind::Deletion),
+            ("insertion", TrackedChangeKind::Insertion),
+        ] {
+            let id = format!("cmt-{name}");
+            document.comments.insert(
+                id.clone(),
+                CommentThread {
+                    id: id.clone(),
+                    author: "Reviewer".to_owned(),
+                    body: format!("{name} review"),
+                    created_at: date,
+                    updated_at: date,
+                    resolved: false,
+                },
+            );
+            let mut inline = Inline::text(format!("Revised {name}"));
+            inline.comment_ids.push(id);
+            inline.marks.push(InlineMark::Bold);
+            inline.style.text_color = Some("#1d4ed8".to_owned());
+            inline.tracked_change = Some(TrackedChange {
+                id: format!("chg-{name}"),
+                kind,
+                author: "Reviser".to_owned(),
+                created_at: date,
+            });
+            paragraph.inlines.push(inline);
+        }
+        let bytes = write_odt_bytes(&document).unwrap();
+        let xml = content_xml_from_package(&bytes);
+        assert!(!xml.contains("<text:tracked-changes"));
+        assert!(xml.contains("word900:track-changes-recording=\"true\""));
+        let parsed = read_odt_bytes(&bytes).unwrap();
+        assert_eq!(parsed.sections[0].blocks, document.sections[0].blocks);
+        assert_eq!(parsed.comments, document.comments);
+        assert!(parsed.track_changes.recording);
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+    }
+
+    #[test]
+    fn native_odt_exceeding_standard_revision_limit_keeps_every_change() {
+        let mut document = Document::new_untitled();
+        let Block::Paragraph(paragraph) = &mut document.sections[0].blocks[0] else {
+            panic!("expected a paragraph")
+        };
+        let date = "2026-03-09T12:15:00Z".parse::<Timestamp>().unwrap();
+        for index in 0..513 {
+            let mut inline = Inline::text(format!("Revision {index}"));
+            inline.tracked_change = Some(TrackedChange {
+                id: format!("chg-group-{index}"),
+                kind: if index % 2 == 0 {
+                    TrackedChangeKind::Deletion
+                } else {
+                    TrackedChangeKind::Insertion
+                },
+                author: "Reviser".to_owned(),
+                created_at: date,
+            });
+            paragraph.inlines.push(inline);
+        }
+        let written = write_odt_bytes(&document).unwrap();
+        let xml = content_xml_from_package(&written);
+        assert!(!xml.contains("<text:tracked-changes"));
+        assert_eq!(xml.matches("word900:change-id=").count(), 513);
+        let parsed = read_odt_bytes(&written).unwrap();
+        assert_eq!(parsed.sections[0].blocks, document.sections[0].blocks);
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
     }
 
     #[test]
@@ -9490,7 +9946,7 @@ mod tests {
     }
 
     #[test]
-    fn table_of_contents_round_trips_through_word900_metadata() {
+    fn heading_table_of_contents_round_trips_as_a_live_odf_index() {
         let mut document = Document::new_untitled();
         document.sections[0].blocks = vec![
             Block::TableOfContents(TableOfContents {
@@ -9522,8 +9978,8 @@ mod tests {
 
         let bytes = write_odt_bytes(&document).expect("write should succeed");
         let content_xml = content_xml_from_package(&bytes);
-        assert!(content_xml.contains("word900:block-type=\"table-of-contents\""));
-        assert!(content_xml.contains("word900:toc-entries="));
+        assert!(content_xml.contains("<text:table-of-content text:name=\"Word900Contents\">"));
+        assert!(content_xml.contains("<text:table-of-content-source"));
         assert!(content_xml.contains("xlink:href=\"#bm-intro\""));
         assert!(!content_xml.contains("<text:page-number"));
         assert!(!content_xml.contains("<text:page-count"));
@@ -9549,6 +10005,129 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn explicit_manual_odf_index_preserves_custom_rows_and_links() {
+        let mut document = Document::new_untitled();
+        let toc = Block::TableOfContents(TableOfContents {
+            title: "Reading order".to_string(),
+            entries: vec![
+                TableOfContentsEntry {
+                    level: 1,
+                    text: "Read this first".to_string(),
+                    target_bookmark_id: "bm-end".to_string(),
+                },
+                TableOfContentsEntry {
+                    level: 3,
+                    text: "Background".to_string(),
+                    target_bookmark_id: "bm-start".to_string(),
+                },
+            ],
+        });
+        document.sections[0].blocks = vec![
+            toc.clone(),
+            Block::Heading(Heading {
+                bookmark_id: Some("bm-start".to_string()),
+                level: 1,
+                inlines: vec![Inline::text("Introduction")],
+            }),
+            Block::Heading(Heading {
+                bookmark_id: Some("bm-omitted".to_string()),
+                level: 1,
+                inlines: vec![Inline::text("Omitted heading")],
+            }),
+            Block::Heading(Heading {
+                bookmark_id: Some("bm-end".to_string()),
+                level: 2,
+                inlines: vec![Inline::text("Conclusion")],
+            }),
+        ];
+        let bytes = write_odt_bytes(&document).unwrap();
+        let xml = content_xml_from_package(&bytes);
+        assert!(xml.contains(r#"<text:table-of-content text:name="Word900ManualContents">"#));
+        let parsed = read_odt_bytes(&bytes).unwrap();
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        assert_eq!(parsed.sections[0].blocks[0], toc);
+
+        // An ordinary outline with the same custom cached rows must not be promoted.
+        let generic = xml.replace("Word900ManualContents", "UnknownIndex");
+        let parsed = read_odt_bytes(&test_package_with_content(&generic)).unwrap();
+        let blocks = &parsed.sections[0].blocks;
+        assert!(matches!(&blocks[0], Block::Paragraph(p) if p.inlines[0].text == "Reading order"));
+        assert!(matches!(&blocks[1], Block::Paragraph(p)
+            if p.inlines[0].text == "Read this first"
+                && p.inlines[0].link.as_deref() == Some("#bm-end")));
+        assert!(parsed
+            .warnings
+            .iter()
+            .any(|w| w.code == "odt_unsupported_table_of_contents"));
+    }
+
+    #[test]
+    fn stale_custom_or_ambiguous_odf_indexes_keep_visible_paragraphs() {
+        let mut document = Document::new_untitled();
+        document.sections[0].blocks = vec![
+            Block::TableOfContents(TableOfContents {
+                title: "Project contents".to_string(),
+                entries: vec![TableOfContentsEntry {
+                    level: 1,
+                    text: "Current heading".to_string(),
+                    target_bookmark_id: "bm-heading".to_string(),
+                }],
+            }),
+            Block::Heading(Heading {
+                bookmark_id: Some("bm-heading".to_string()),
+                level: 1,
+                inlines: vec![Inline::text("Current heading")],
+            }),
+            paragraph_block("After index"),
+        ];
+        let xml = content_xml_from_package(&write_odt_bytes(&document).unwrap());
+        for variant in [
+            xml.replace("Current heading</text:h>", "Renamed heading</text:h>"),
+            xml.replace(
+                "<text:index-entry-text/>",
+                "<text:index-entry-page-number/>",
+            ),
+            xml.replace(
+                "After index",
+                r#"<text:bookmark text:name="bm-heading"/>After index"#,
+            ),
+            xml.replace(r##"xlink:href="#bm-heading""##, r##"xlink:href="#absent""##),
+        ] {
+            let parsed = read_odt_bytes(&test_package_with_content(&variant)).unwrap();
+            let blocks = &parsed.sections[0].blocks;
+            assert!(
+                matches!(&blocks[0], Block::Paragraph(p) if p.inlines[0].text == "Project contents")
+            );
+            assert!(
+                matches!(&blocks[1], Block::Paragraph(p) if p.inlines[0].text == "Current heading")
+            );
+            assert!(matches!(blocks[2], Block::Heading(_)));
+            assert!(
+                matches!(&blocks[3], Block::Paragraph(p) if p.inlines[0].text == "After index")
+            );
+            assert!(parsed
+                .warnings
+                .iter()
+                .any(|w| w.code == "odt_unsupported_table_of_contents"));
+        }
+        let hidden = xml.replace(
+            r#"text:style-name="Word900TOCLevel1"><text:a"#,
+            r#"text:style-name="Word900TOCLevel1" text:display="none"><text:a"#,
+        );
+        let parsed = read_odt_bytes(&test_package_with_content(&hidden)).unwrap();
+        let blocks = &parsed.sections[0].blocks;
+        assert_eq!(blocks.len(), 3);
+        assert!(
+            matches!(&blocks[0], Block::Paragraph(p) if p.inlines[0].text == "Project contents")
+        );
+        assert!(matches!(blocks[1], Block::Heading(_)));
+        assert!(parsed
+            .warnings
+            .iter()
+            .any(|w| w.code == "odt_unsupported_table_of_contents"));
     }
 
     #[test]

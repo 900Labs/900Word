@@ -107,6 +107,12 @@ export interface TableOfContentsEntry {
   target_bookmark_id: string;
 }
 
+export interface ContentsEntryEdit {
+  level: number;
+  text: string;
+  target_block_index: number;
+}
+
 export interface TableOfContentsBlock {
   type: 'TableOfContents';
   value: {
@@ -434,6 +440,18 @@ export type DocumentCommand =
     }
   | {
       type: 'insert_or_update_table_of_contents';
+      section_index: number;
+      block_index: number;
+    }
+  | {
+      type: 'update_table_of_contents';
+      section_index: number;
+      block_index: number;
+      title: string;
+      entries: ContentsEntryEdit[];
+    }
+  | {
+      type: 'remove_table_of_contents';
       section_index: number;
       block_index: number;
     }
@@ -901,7 +919,7 @@ function blockHasPageField(block: Block): boolean {
   return false;
 }
 
-function hasInlineContent(block: Block): block is ParagraphBlock | HeadingBlock {
+export function hasInlineContent(block: Block): block is ParagraphBlock | HeadingBlock {
   return block.type === 'Paragraph' || block.type === 'Heading';
 }
 
@@ -948,7 +966,7 @@ function isImageBlock(block: Block): block is ImageBlock {
   );
 }
 
-function isTableOfContentsBlock(block: Block): block is TableOfContentsBlock {
+export function isTableOfContentsBlock(block: Block): block is TableOfContentsBlock {
   return (
     block.type === 'TableOfContents' &&
     typeof block.value === 'object' &&

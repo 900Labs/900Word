@@ -12,6 +12,7 @@ use word_core::{
 };
 
 const EVERYDAY_DRAFT: &str = "everyday.odt";
+const CONTENTS_REVIEW_DRAFT: &str = "contents-review.odt";
 
 #[cfg(target_os = "macos")]
 mod native_dialogs;
@@ -62,6 +63,7 @@ fn save(pickers: State<'_, Pickers>) -> Option<PathBuf> {
         3 => "output.pdf",
         4 => "review.pdf",
         5 => EVERYDAY_DRAFT,
+        6 => CONTENTS_REVIEW_DRAFT,
         _ => return None,
     };
     Some(pickers.dir.join(path))
@@ -73,6 +75,7 @@ fn open(pickers: State<'_, Pickers>) -> PathBuf {
         1 => "read-only.odt",
         3 => "review.odt",
         4 if pickers.dir.join(EVERYDAY_DRAFT).is_file() => EVERYDAY_DRAFT,
+        5 => CONTENTS_REVIEW_DRAFT,
         _ => "draft.odt",
     };
     pickers.dir.join(file)
@@ -343,6 +346,11 @@ fn run_workflow(dir: &Path, workflow: Workflow) -> Result<(), Box<dyn std::error
         assert_eq!(result["everydayDraftRestored"], true);
         verify_everyday_draft(&fs::read(dir.join(EVERYDAY_DRAFT))?)?;
         println!("Generated everyday ODT decoded with the replaced text, page break, list, table and footnote");
+        assert_eq!(result["contentsDraftRestored"], true);
+        assert_eq!(result["trackedChangeReviewed"], true);
+        assert_eq!(result["sessionHistoryRestored"], true);
+        verify_contents_review_draft(&fs::read(dir.join(CONTENTS_REVIEW_DRAFT))?)?;
+        println!("Generated contents and review ODT decoded with its custom entry, heading target and pending deletion");
     }
     Ok(())
 }
@@ -432,6 +440,61 @@ fn single_paragraph_text(blocks: &[Block]) -> String {
         panic!("expected a single generated paragraph")
     };
     text_without_note_refs(&paragraph.inlines)
+}
+
+fn verify_contents_review_draft(bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    let doc = word_odf::read_odt_bytes(bytes)?;
+    let blocks = &doc.sections[0].blocks;
+    let contents = blocks
+        .iter()
+        .find_map(|block| match block {
+            Block::TableOfContents(contents) => Some(contents),
+            _ => None,
+        })
+        .ok_or("expected saved table of contents")?;
+    let heading = blocks
+        .iter()
+        .find_map(|block| match block {
+            Block::Heading(heading) => Some(heading),
+            _ => None,
+        })
+        .ok_or("expected saved heading")?;
+    assert_eq!(heading.level, 1);
+    assert_eq!(text_without_note_refs(&heading.inlines), "Generated agenda");
+    assert_eq!(contents.title, "Meeting guide");
+    let [entry] = contents.entries.as_slice() else {
+        return Err("expected one saved contents entry".into());
+    };
+    assert_eq!(entry.text, "Agenda overview");
+    assert_eq!(entry.level, 1);
+    assert_eq!(
+        heading.bookmark_id.as_ref(),
+        Some(&entry.target_bookmark_id)
+    );
+
+    let body = blocks
+        .iter()
+        .find_map(|block| match block {
+            Block::Paragraph(paragraph) if !paragraph.inlines.is_empty() => Some(paragraph),
+            _ => None,
+        })
+        .ok_or("expected saved review paragraph")?;
+    assert_eq!(
+        text_without_note_refs(&body.inlines),
+        "Check the folder. Draft reminder."
+    );
+    let pending: Vec<_> = body
+        .inlines
+        .iter()
+        .filter_map(|inline| {
+            inline
+                .tracked_change
+                .as_ref()
+                .map(|change| (change.kind, inline.text.as_str()))
+        })
+        .collect();
+    assert_eq!(pending, [(TrackedChangeKind::Deletion, " Draft reminder.")]);
+    Ok(())
 }
 
 fn text_without_note_refs(inlines: &[Inline]) -> String {

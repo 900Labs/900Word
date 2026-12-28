@@ -13,6 +13,11 @@
   const everydayNote = 'Check the generated inventory before sending.';
   const everydayItems = ['Pack the folder', 'Confirm the count'];
   const everydayCells = ['Item', 'Count', 'Folders', '2'];
+  const contentsHeading = 'Generated agenda';
+  const contentsTitle = 'Meeting guide';
+  const contentsLabel = 'Agenda overview';
+  const reviewBody = 'Check the folder.';
+  const pendingDeletion = ' Draft reminder.';
   const times = {};
   const minimumLayout = window.probeMinimumLayout ? {} : undefined;
   async function until(description, check, timeoutMs = 4500) {
@@ -50,7 +55,7 @@
   }
   async function choose(value) {
     await waitForDraftDecision();
-    $('.draft-dialog button[value="' + value + '"]').click();
+    $('.draft-dialog[open] button[value="' + value + '"]').click();
     await until('draft transition stuck', idle);
     if (editor().textContent !== text || !(await state()).dirty) throw new Error('draft lost');
   }
@@ -90,7 +95,7 @@
     await emit('probe-native-quit-checkpoint', {
       decision, beforeQuitText: editor().textContent, dirty: file.dirty, hasPath: file.has_current_path
     });
-    $('.draft-dialog button[value="' + decision + '"]').click();
+    $('.draft-dialog[open] button[value="' + decision + '"]').click();
     await until(`AppKit ${decision} and Quit did not exit`, () => false);
   }
   async function testNativeDialogs() {
@@ -185,7 +190,7 @@
       return window.probeSelectedPicker === 'open' && $('.draft-dialog[open]');
     }, 125000);
     if (editor().textContent !== `${text} pending edit`) throw new Error('Open changed the draft before its decision');
-    $('.draft-dialog button[value="discard"]').click();
+    $('.draft-dialog[open] button[value="discard"]').click();
     await until('native Open did not restore the expected saved draft', async () => {
       const file = await state();
       return idle() && file.has_current_path && !file.dirty && editor()?.querySelector('strong,b')?.textContent === text;
@@ -338,14 +343,14 @@
       grid?.type === 'Table' && grid.value.rows.length === 2 && grid.value.rows.every((row, i) => row.cells.length === 2 &&
         row.cells.every((cell, j) => cell.blocks.length === 1 && paragraphText(cell.blocks[0]) === everydayCells[i * 2 + j]));
   }
+  async function blankDraft() {
+    const file = await state();
+    return idle() && editor()?.isContentEditable && document.activeElement === editor() &&
+      !editor().textContent && !file.has_current_path && !file.dirty;
+  }
   async function testEverydayEditing() {
-    const blank = async () => {
-      const file = await state();
-      return idle() && editor()?.isContentEditable && document.activeElement === editor() &&
-        !editor().textContent && !file.has_current_path && !file.dirty;
-    };
     shortcut('n');
-    await until('everyday draft did not start blank', blank);
+    await until('everyday draft did not start blank', blankDraft);
     document.execCommand('insertText', false, everydayText);
     await until('everyday text did not reach Rust', () => currentParagraphIs(everydayText));
     await testFindAndReplace();
@@ -387,12 +392,159 @@
       return idle() && file.has_current_path && !file.dirty;
     });
     shortcut('n');
-    await until('everyday draft did not clear before re-open', blank);
+    await until('everyday draft did not clear before re-open', blankDraft);
     shortcut('o');
     await until('reopened everyday draft did not restore its model and editor', async () => {
       const file = await state();
       return idle() && file.has_current_path && !file.dirty && await everydayDraftMatches();
     });
+  }
+  async function clickControl(selector, failure) {
+    await until(failure, () => $(selector)?.offsetWidth && !$(selector).disabled);
+    $(selector).click();
+  }
+  const agendaHeading = () => $('.ProseMirror > h1');
+  const reviewParagraph = () => Array.from(document.querySelectorAll('.ProseMirror > p')).find(node => node.textContent);
+  async function contentsMatches(title, label, headingText) {
+    const toc = $('.ProseMirror > nav[data-900word-block="table-of-contents"]');
+    const link = toc?.querySelector('.toc-list > li > a');
+    if (toc?.querySelector('.toc-title')?.textContent !== title || link?.textContent !== label ||
+        toc.querySelectorAll('.toc-list > li').length !== 1 || agendaHeading()?.textContent !== headingText) {
+      return false;
+    }
+    const blocks = (await documentState()).sections[0].blocks;
+    const entry = blocks.find(block => block.type === 'TableOfContents')?.value;
+    const heading = blocks.find(block => block.type === 'Heading')?.value;
+    return entry?.title === title && entry.entries.length === 1 && entry.entries[0].level === 1 &&
+      entry.entries[0].text === label && heading?.level === 1 && heading?.bookmark_id &&
+      heading.inlines.map(inline => inline.text).join('') === headingText &&
+      entry.entries[0].target_bookmark_id === heading.bookmark_id && link.getAttribute('href') === `#${heading.bookmark_id}`;
+  }
+  async function deletionMatches(pending) {
+    const paragraph = reviewParagraph();
+    const marker = paragraph?.querySelector('[data-tracked-change-kind="deletion"]');
+    if (paragraph?.textContent !== (pending ? reviewBody + pendingDeletion : reviewBody) ||
+        (pending ? marker?.textContent !== pendingDeletion : marker)) return false;
+    const blocks = (await documentState()).sections[0].blocks;
+    const body = blocks.find(block => paragraphText(block));
+    if (body?.type !== 'Paragraph' || paragraphText(body) !== paragraph.textContent) return false;
+    const changes = body.value.inlines.filter(inline => inline.tracked_change);
+    return pending ? changes.length === 1 && changes[0].tracked_change.kind === 'deletion' &&
+      changes[0].tracked_change.id === marker.dataset.trackedChangeId && changes[0].text === pendingDeletion : changes.length === 0;
+  }
+  async function testSessionHistory() {
+    const historyOpen = '[data-history="open"]';
+    const historyDialog = '.history-dialog[open]';
+    const entries = () => document.querySelectorAll(`${historyDialog} .history-entry`);
+    const restore = `${historyDialog} button[value="restore"]`;
+    await clickControl('#ribbon-review-tab', 'Review ribbon missing');
+    await clickControl(historyOpen, 'History control missing');
+    await until('reopened document did not start with empty session history', () =>
+      $(`${historyDialog} .history-empty`) && entries().length === 0 && $(restore)?.disabled);
+    await clickControl(`${historyDialog} button[value="cancel"]`, 'History cancel unavailable');
+    await until('History cancel did not dismiss the dialog', idle);
+
+    const revisedHeading = `${contentsHeading} continued`;
+    enterText(agendaHeading(), ' continued');
+    await until('heading edit did not leave the explicit contents label intact', () =>
+      contentsMatches(contentsTitle, contentsLabel, revisedHeading));
+    await clickControl(historyOpen, 'History control missing after heading edit');
+    await until('single heading edit did not add one history entry', () => entries().length === 1);
+    entries()[0].click();
+    await until('history entry did not become selected', () => entries()[0]?.getAttribute('aria-pressed') === 'true');
+    await clickControl(restore, 'Restore history control unavailable');
+    await until('history restore did not recover the earlier draft', async () => {
+      const file = await state();
+      return idle() && file.has_current_path && file.dirty &&
+        await contentsMatches(contentsTitle, contentsLabel, contentsHeading) && await deletionMatches(true);
+    });
+    shortcut('z');
+    await until('Undo did not reverse the history restore', () => contentsMatches(contentsTitle, contentsLabel, revisedHeading));
+    return revisedHeading;
+  }
+  async function testContentsReviewAndHistory() {
+    shortcut('n');
+    await until('contents and review draft did not start blank', blankDraft);
+    document.execCommand('insertText', false, contentsHeading);
+    await until('generated heading text did not reach Rust', () => currentParagraphIs(contentsHeading));
+    caretAtEnd(editor().firstElementChild);
+    pressKey('Enter');
+    await until('generated heading did not gain a separate body paragraph', () => editor()?.children.length === 2);
+    enterText(editor().lastElementChild, reviewBody + pendingDeletion);
+    await until('review body did not reach Rust', async () =>
+      paragraphText((await documentState()).sections[0].blocks[1]) === reviewBody + pendingDeletion);
+    const styleSelect = $('.style-tools select');
+    caretAtEnd(editor().firstElementChild);
+    styleSelect.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    styleSelect.value = 'heading-1';
+    styleSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await until('Heading 1 style did not produce a heading', () => agendaHeading()?.textContent === contentsHeading);
+
+    await clickControl('#ribbon-insert-tab', 'Insert ribbon missing');
+    await clickControl('[data-contents="insert"]', 'Insert contents control missing');
+    await until('inserted contents did not reflect the heading and link target', () =>
+      contentsMatches('Contents', contentsHeading, contentsHeading));
+    await clickControl('[data-contents="edit"]', 'Edit contents control missing');
+    const dialog = '.contents-dialog[open]';
+    const title = `${dialog} #contents-title`;
+    const label = `${dialog} .contents-label`;
+    const apply = `${dialog} button[value="apply"]`;
+    await until('contents edit did not prefill the title and entry', () => $(title)?.value === 'Contents' && $(label)?.value === contentsHeading);
+    inputValue($(title), contentsTitle);
+    inputValue($(label), contentsLabel);
+    await clickControl(apply, 'Apply contents edit unavailable');
+    await until('contents changes did not reach the editor and Rust', () => idle() && contentsMatches(contentsTitle, contentsLabel, contentsHeading));
+
+    await clickControl('#ribbon-review-tab', 'Review ribbon missing');
+    await clickControl('.comment-tools .review-toggle input', 'Record changes control missing');
+    await until('change recording did not turn on', async () => idle() && (await documentState()).track_changes?.recording);
+    editor().focus();
+    const selection = document.getSelection();
+    const bodyText = reviewParagraph().firstChild;
+    selection.setBaseAndExtent(bodyText, reviewBody.length, bodyText, reviewBody.length + pendingDeletion.length);
+    document.dispatchEvent(new Event('selectionchange'));
+    pressKey('Backspace');
+    await until('recorded deletion did not reach the editor and Rust', () => deletionMatches(true));
+    await clickControl('.comment-tools .review-toggle input', 'Could not stop recording before saving the review draft');
+    await until('stopping recording changed the pending deletion', async () =>
+      idle() && !(await documentState()).track_changes?.recording && await deletionMatches(true));
+
+    shortcut('s', true);
+    await until('contents and review Save As did not persist', async () => {
+      const file = await state();
+      return idle() && file.has_current_path && !file.dirty;
+    });
+    shortcut('n');
+    await until('contents and review draft did not clear before reopen', blankDraft);
+    shortcut('o');
+    await until('reopened ODT did not restore contents and pending change', async () => {
+      const file = await state();
+      return idle() && file.has_current_path && !file.dirty && await deletionMatches(true) &&
+        await contentsMatches(contentsTitle, contentsLabel, contentsHeading);
+    });
+
+    const revisedHeading = await testSessionHistory();
+    await clickControl('#ribbon-insert-tab', 'Insert ribbon missing for refresh');
+    await clickControl('[data-contents="refresh"]', 'Refresh contents control missing');
+    await until('Refresh did not show the current heading and custom title', () =>
+      $(title)?.value === contentsTitle && $(label)?.value === revisedHeading);
+    await clickControl(apply, 'Apply refreshed contents unavailable');
+    await until('contents refresh did not regenerate the entry', () => idle() && contentsMatches(contentsTitle, revisedHeading, revisedHeading));
+    shortcut('z');
+    await until('Undo did not restore the custom contents entry', () => contentsMatches(contentsTitle, contentsLabel, revisedHeading));
+
+    await clickControl('#ribbon-review-tab', 'Review ribbon missing after refresh');
+    if (!$('.review-panel')) await clickControl('.comment-tools button[title="Review changes"]', 'Review changes control missing');
+    const changeRow = '.review-panel .changes-list .review-deletion';
+    await until('reopened pending deletion was missing from Review', () => $(changeRow)?.querySelector('.change-text')?.textContent.includes(pendingDeletion.trim()));
+    const changeId = () => reviewParagraph()?.querySelector('[data-tracked-change-kind="deletion"]')?.dataset.trackedChangeId;
+    const pendingId = changeId();
+    if (!pendingId) throw new Error('Review entry lost its tracked deletion marker');
+    await clickControl(`${changeRow} .change-actions button:first-child`, 'Accept deletion control missing');
+    await until('accepting the deletion did not remove the text and review entry', () => idle() && !$(changeRow) && deletionMatches(false));
+    shortcut('z');
+    await until('Undo did not restore the same pending deletion', () => $(changeRow) && changeId() === pendingId && deletionMatches(true));
+    return { contentsDraftRestored: true, sessionHistoryRestored: true, trackedChangeReviewed: true };
   }
   try {
     await until('initial mount', () => idle() && $('.primary-start-action') && editor());
@@ -481,6 +633,7 @@
       $('.sharing-dialog button[value="' + decision + '"]').click();
       await until('stale export warning or blocked dialog', idle);
     }
+    let contentsReviewChecks;
     if (window.probePrintPreview) {
       // Opt-in macOS diagnostic. Ask for the sheet and exit without submitting a job.
       shortcut('o');
@@ -490,8 +643,9 @@
       await new Promise(resolve => setTimeout(resolve, 750));
     } else {
       await testEverydayEditing();
+      contentsReviewChecks = await testContentsReviewAndHistory();
     }
-    await emit('probe-result', { ok: true, times, formattedFooterRestored: true, evenRegionsRestored: true, previewRequested: Boolean(window.probePrintPreview), everydayDraftRestored: !window.probePrintPreview, minimumLayout });
+    await emit('probe-result', { ok: true, times, formattedFooterRestored: true, evenRegionsRestored: true, previewRequested: Boolean(window.probePrintPreview), everydayDraftRestored: !window.probePrintPreview, minimumLayout, ...contentsReviewChecks });
   } catch (error) {
     await emit('probe-result', { ok: false, error: String(error), status: $('.document-status')?.textContent, minimumLayout });
   }

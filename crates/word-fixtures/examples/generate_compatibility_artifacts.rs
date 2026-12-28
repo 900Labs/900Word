@@ -36,6 +36,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &output_dir.join("900word-writer-fidelity-sample"),
         &word_fixtures::writer_fidelity_sample(),
     )?;
+    write_document_packages(
+        &output_dir.join("900word-review-fidelity-sample"),
+        &word_fixtures::review_fidelity_sample(),
+    )?;
+    fs::write(
+        output_dir.join("900word-curated-sample.odt"),
+        word_odf::write_odt_bytes(&word_fixtures::curated_review_sample())?,
+    )?;
 
     let multipage = word_fixtures::multipage_sample();
     let multipage_base = output_dir.join("900word-multipage-sample");
@@ -81,6 +89,8 @@ fn write_document_packages(
 fn compatibility_readme() -> &'static str {
     "# 900Word Compatibility Artifacts\n\n\
 Generated placeholder files for manual compatibility testing.\n\n\
+The review sample has heading-derived contents and pending insertions and deletions. The curated ODT uses the same report with a custom contents title, entry labels, order, and levels.\n\n\
+After saving the curated sample in Writer, set `WRITER_CURATED_ODT_COPY` to the saved file and run `cargo test --locked -p word-fixtures --test review_fidelity generated_writer_odt_retains_curated_contents -- --ignored`.\n\n\
 Do not commit these files. Do not edit them to include real user, customer, school, NGO, legal, medical, financial, or personal content.\n\n\
 Use docs/COMPATIBILITY_TESTING.md for the manual matrix and evidence template.\n"
 }

@@ -2,12 +2,12 @@ use jiff::Timestamp;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 use word_core::{
-    AssetRef, Block, CommentThread, Document, Heading, ImageAlignment, ImageBlock,
+    AssetRef, Block, CommentThread, Document, DocumentCommand, Heading, ImageAlignment, ImageBlock,
     ImagePresentation, Inline, InlineMark, InlineNoteReference, ListBlock, ListItem, Note,
     NoteKind, PageField, PageRegionBlock, PageRegionParagraph, PageSetup, Paragraph,
     ParagraphAlignment, ParagraphFormat, StyleId, Table, TableCell, TableCellBorder,
-    TableCellPresentation, TableOfContents, TableOfContentsEntry, TableRow, TrackChangesState,
-    TrackedChange, TrackedChangeKind,
+    TableCellPresentation, TableOfContents, TableOfContentsEntry, TableOfContentsEntryEdit,
+    TableRow, TrackChangesState, TrackedChange, TrackedChangeKind,
 };
 
 mod visual;
@@ -282,6 +282,94 @@ pub fn writer_fidelity_sample() -> Document {
             Inline::text(" closes the field survey."),
         ]),
     ];
+    document
+}
+
+pub fn review_fidelity_sample() -> Document {
+    let mut document = Document::new_untitled();
+    let updated = "2026-01-01T10:30:00Z"
+        .parse::<Timestamp>()
+        .expect("generated survey update timestamp");
+    document.id = fixture_id(50);
+    document.meta.title = "Creek Crossing Maintenance Plan".to_string();
+    document.meta.created_at = fixture_timestamp();
+    document.track_changes.recording = true;
+
+    let section = &mut document.sections[0];
+    section.id = fixture_id(51);
+    let mut inserted_day = tracked_inline(
+        "Tuesday",
+        TrackedChangeKind::Insertion,
+        "chg-crossing-window",
+        updated,
+    );
+    inserted_day.marks.push(InlineMark::Bold);
+    section.blocks = vec![
+        heading_block_with_bookmark(1, "Access and staging", "crossing-access"),
+        paragraph_block_with_inlines(vec![Inline::text(
+            "Leave room for the service vehicle beside the west gate.",
+        )]),
+        heading_block_with_bookmark(2, "Survey window", "crossing-survey"),
+        paragraph_block_with_inlines(vec![
+            Inline::text("Inspect the culvert on "),
+            Inline {
+                tracked_change: Some(TrackedChange {
+                    id: "chg-crossing-original-window".to_string(),
+                    kind: TrackedChangeKind::Deletion,
+                    author: "Field Coordinator".to_string(),
+                    created_at: fixture_timestamp(),
+                }),
+                ..Inline::text("Monday afternoon")
+            },
+            inserted_day,
+            tracked_inline(
+                " morning",
+                TrackedChangeKind::Insertion,
+                "chg-crossing-window",
+                updated,
+            ),
+            Inline::text(". Meet at the west gate."),
+        ]),
+        heading_block_with_bookmark(1, "Reporting and handover", "crossing-report"),
+        paragraph_block_with_inlines(vec![Inline::text(
+            "Attach the inspection photos and hand the gate key to the site lead.",
+        )]),
+    ];
+    document
+        .apply_command(DocumentCommand::InsertOrUpdateTableOfContents {
+            section_index: 0,
+            block_index: 0,
+        })
+        .expect("generate linked contents for the review fixture");
+    document.meta.modified_at = updated;
+    document
+}
+
+pub fn curated_review_sample() -> Document {
+    let mut document = review_fidelity_sample();
+    document.id = fixture_id(52);
+    document.sections[0].id = fixture_id(53);
+    let modified_at = document.meta.modified_at;
+    document
+        .apply_command(DocumentCommand::UpdateTableOfContents {
+            section_index: 0,
+            block_index: 0,
+            title: "Field crew quick reference".to_string(),
+            entries: vec![
+                TableOfContentsEntryEdit {
+                    text: "Where to leave the key".to_string(),
+                    level: 1,
+                    target_block_index: 5,
+                },
+                TableOfContentsEntryEdit {
+                    text: "Site access".to_string(),
+                    level: 3,
+                    target_block_index: 1,
+                },
+            ],
+        })
+        .expect("generate curated contents for the review fixture");
+    document.meta.modified_at = modified_at;
     document
 }
 
