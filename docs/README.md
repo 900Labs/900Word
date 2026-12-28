@@ -10,6 +10,7 @@ Start with the root [README](../README.md) for product overview and source-build
 - [081 · Native quit, printing and cross-platform acceptance](sprints/sprint-081-native-acceptance.md)
 - [082 · Windows runtime, file selection and keyboard access](sprints/sprint-082-windows-acceptance.md)
 - [083 · Document compatibility and round-trip fidelity](sprints/sprint-083-document-fidelity.md)
+- [084 · Nested numbering, formatted dates and image proportions](sprints/sprint-084-numbering-dates-images.md)
 
 ## Build, Release, And Validation
 

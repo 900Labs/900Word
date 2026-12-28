@@ -55,7 +55,7 @@ npm run build
 cargo run --locked -p nine-hundred-word --features tauri/custom-protocol --example native_workflow
 ```
 
-The example embeds the current frontend, substitutes temporary chooser results, and drives the real WebView, Tauri IPC and native codecs. It checks blank startup, bold text, Close and Quit cancellation, failed and canceled saves, ODT reopen, read-only transitions, pending deletions and PDF warnings. CI runs it on macOS, Linux and [Windows](../.github/workflows/windows-acceptance.yml) independently of the portable local gate.
+The example embeds the current frontend, substitutes temporary chooser results, and drives the real WebView, Tauri IPC and native codecs. It checks blank startup, bold text, insertion of a formatted date in the footer, Close and Quit cancellation, failed and canceled saves, ODT reopen, read-only transitions, pending deletions and PDF warnings. The standard run reports `formattedFooterRestored` after checking both the Rust field and the token shown in Settings. CI runs it on macOS, Linux and [Windows](../.github/workflows/windows-acceptance.yml) independently of the portable local gate.
 
 On macOS, append `-- --quit-test` to the Cargo command for two isolated AppKit termination cases. Append `-- --dialogs-test` separately to cancel the real Open and Save As sheets. Both use generated drafts. The earlier `-- --preview` diagnostic checks only the initial print request.
 

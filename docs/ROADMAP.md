@@ -742,4 +742,8 @@ Merged after v0.1.0. See the [hardening record](sprints/sprint-077-security-hard
 
 ## Sprint 083 — Document compatibility and round-trip fidelity
 
-[DOCX round trips](sprints/sprint-083-document-fidelity.md) cover live page fields, generated contents, picture captions and alignment, and explicit column proportions after an office application saves a copy. [The sample checks](COMPATIBILITY_TESTING.md#sprint-083-docx-save-back) also cover conversion to native ODT and back to DOCX. Follow-up work includes visible nested numbering and formatted dates.
+[DOCX round trips](sprints/sprint-083-document-fidelity.md) cover live page fields, generated contents, picture captions and alignment, and explicit column proportions after an office application saves a copy. [The sample checks](COMPATIBILITY_TESTING.md#sprint-083-docx-save-back) also cover conversion to native ODT and back to DOCX. Sprint 084 follows up on visible nested numbering and formatted dates.
+
+## Sprint 084 — Nested numbering, formatted dates and image proportions
+
+[The illustrated and photographic reports](sprints/sprint-084-numbering-dates-images.md) exercise two levels of numbering, four numeric date formats and proportional inline images. [Word and Writer checks](COMPATIBILITY_TESTING.md#sprint-084-visual-check) cover both the rendered page and a native conversion of the saved copies. The next compatibility work should examine Writer’s own ODT rewrites and multi-page documents with different page regions.

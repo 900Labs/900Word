@@ -14,6 +14,8 @@ Sprint 056 extends it to unique safe paragraph/heading bookmark markers plus gen
 
 [Sprint 083](../sprints/sprint-083-document-fidelity.md) recognizes the generated style IDs observed after Word and Writer Save As and a bounded subset of simple and run-based page fields. Reconstruct only data the model can represent. Retain cached text for unsupported field results and honor the actual column grid on import. Export consistent fixed widths when validated proportions are available. The [sample results](../COMPATIBILITY_TESTING.md#sprint-083-docx-save-back) explain these choices.
 
+[Sprint 084](../sprints/sprint-084-numbering-dates-images.md) replaces the square-only export rule from Sprint 065. Measure the supported raster, scale its longer side and retain legacy square imports. Emit real numbering levels and let Word apply the default parent restart. Rejoin Writer’s initial restart only on an immediate transition to a deeper item of the same base template. Recognize four numeric date formats and preserve the available result for unknown formats. The [visual checks](../COMPATIBILITY_TESTING.md#sprint-084-visual-check) combine a rendered page with structural reimport.
+
 ## Consequences
 
 - Imported HTML is sanitized before reaching the frontend.

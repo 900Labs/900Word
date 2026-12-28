@@ -135,3 +135,23 @@ On 28 December 2026 the [document fidelity changes](sprints/sprint-083-document-
 The first macOS verification stopped when npm aborted at the build step. The standalone build and a complete rerun with four build jobs and four test threads passed. Vite retained its large-chunk warning. Cargo audit reported nine allowed warnings, Cargo deny passed and npm audit found zero vulnerabilities.
 
 These are local source checks. They do not qualify a signed build, physical older hardware, Windows desktop behavior or a full office-suite compatibility matrix.
+
+## Sprint 084 numbering, dates and images
+
+On 28 December 2026 the [document changes](sprints/sprint-084-numbering-dates-images.md) landed locally in `3aa3f04e00e3d689cd9970966ef4d279ee856e69`. The editor follow-up at `e3c646275c5d831c49a9b50824135862469da0ef` changed only the editor, its test and its CSS. The Rust sources and lockfile were identical across these revisions.
+
+| Environment | Result |
+| --- | --- |
+| Clean macOS 27.3 arm64 clone, Rust 1.92.0, Node 22.22.3 | `npm run verify:release-candidate` passed at both revisions. The final code passed 460 Rust tests, 230 frontend tests and `cargo clippy --locked --workspace --all-targets -- -D warnings`. Three opt-in test functions require external inputs. |
+| macOS native shell | The [standard workflow](QUALITY_GATE.md#native-editing-workflow) at `e3c646275c` selected `dd/MM/yyyy`, added text and a footer field, saved and reopened the ODT, and returned `formattedFooterRestored` with the expected field and Settings token. |
+| Mounted editor in Chromium 151 and WebKit 26.5 | Native list values displayed 1, 1, 2, 2, 1 across two parents, then 1, 1, 1, 2, 1 after indenting the third item. Also checked eight levels, adjacent lists, bullets, pasted markup, caret position and a narrow right-to-left container. |
+| Rust 1.88.0 on macOS | The five packages below passed 326 tests with the opt-in environment variables set for both broad DOCX copies and Word’s illustrated copy. The separate Writer illustration check passed too. |
+| Debian 12 arm64, Rust 1.94.0 | The portable tests below passed offline from an archive of `3aa3f04e00`. There were 323 passes and three external-input skips. |
+
+```sh
+cargo test --locked --offline -p word-core -p word-docx -p word-odf -p word-export -p word-fixtures
+```
+
+The [Word and Writer comparison](COMPATIBILITY_TESTING.md#sprint-084-visual-check) used generated documents only. The three opt-in functions passed for four saved files across the broad and illustrated samples. A separate local variation with a photographic JPEG and all four dates also survived both external saves. The three original DOCX and three ODT files matched regenerated inputs byte for byte.
+
+The bundle stayed within budget with Vite’s existing large-chunk warning. Cargo audit reported nine allowed warnings, Cargo deny passed and npm audit found zero vulnerabilities. The portable and macOS results do not cover a Windows run, signing, a physical older computer or general office-suite compatibility.

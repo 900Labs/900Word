@@ -19,7 +19,7 @@ Run this matrix before making public claims such as "opens in Word", "works in G
 
 Create the fixtures from generated or placeholder content:
 
-The repository includes a generated broad-coverage sample for the first manual pass:
+The generator creates a broad document and a [visual report](#sprint-084-visual-check) with landscape and portrait artwork.
 
 ```bash
 cargo run -p word-fixtures --example generate_compatibility_artifacts -- target/compatibility
@@ -33,6 +33,7 @@ The command writes only generated placeholder artifacts under the ignored `targe
 - `900word-compatibility-sample.html`
 - `900word-compatibility-sample.print.html`
 - `900word-compatibility-sample.pdf`
+- `900word-visual-sample.docx`, `900word-visual-sample.odt` and `900word-visual-sample.html`
 
 Regenerate these artifacts from the release candidate commit being tested. Do not edit generated artifacts to include real content. Use additional generated or sanitized placeholder documents when a release claim needs a workflow-specific fixture beyond the broad sample.
 
@@ -146,13 +147,44 @@ cargo run --locked -p word-fixtures --example generate_compatibility_artifacts -
 cargo test --locked -p word-fixtures --test docx_fidelity
 ```
 
-Open `900word-compatibility-sample.docx` in Word and choose Save As to create `word-copy.docx` in the updated DOCX format. For Writer, open the same original, save `writer-copy.docx` as Office Open XML Text and substitute the displayed footer date below. The opt-in tests target the versions and outcomes above. Run either command independently.
+Open `900word-compatibility-sample.docx` in Word and choose Save As to create `word-copy.docx` in the updated DOCX format. For Writer, open the same original, save `writer-copy.docx` as Office Open XML Text. The current checks expect [Sprint 084](#sprint-084-visual-check) behavior, including a live short date in the Writer copy. Run either command independently.
 
 ```sh
 WORD_GENERATED_DOCX_COPY=target/compatibility/word-copy.docx \
   cargo test --locked -p word-fixtures --test docx_fidelity generated_word_save_as -- --ignored
-WRITER_GENERATED_DOCX_COPY=target/compatibility/writer-copy.docx WRITER_CACHED_DATE='12/28/26' \
+WRITER_GENERATED_DOCX_COPY=target/compatibility/writer-copy.docx \
   cargo test --locked -p word-fixtures --test docx_fidelity generated_writer_save_as -- --ignored
 ```
 
 Keep the copies local. If an application update changes a result, compare the emitted field instructions, style IDs and grid with the original before revising the expectations.
+
+## Sprint 084 visual check
+
+On 28 December 2026, Word for Mac 16.118.1 and LibreOfficeDev Writer 26.8.0.0.alpha0 `2c87e51e` each saved new DOCX copies of three generated documents on macOS 27.3 arm64. The broad sample repeated the [Sprint 083 diagnostic](#sprint-083-docx-save-back). The illustrated report and a local photographic variant tested the shapes and numbers that a transparent pixel could conceal.
+
+| Check | Observation |
+| --- | --- |
+| Numbering | Word’s page and Writer’s rendered pages showed **1. Survey the harbor**, indented **1. Trace the dawn skyline** and **2. Mark the waterline**, then **2. Record the highland view**. Inspect the page itself. Word’s accessibility tree reported sequential item positions. |
+| Images | The centered 960 × 540 landscape and right-aligned 480 × 720 portrait kept their proportions at 200% and 175%. The sun and moon stayed round. Both captions followed their pictures. |
+| Photographic variant | A separate generated 1536 × 1024 JPEG replaced the landscape. The lifebuoy remained circular and the picture stayed two inches wide. The header displayed `28/12/2026`, `12/28/2026` and `2026-12-28`. The footer showed `12/28/26`. These were live values on the test date. |
+| Broad sample | Both copies retained page fields, links, picture metadata, the comment anchor and 25% / 25% / 50% columns. Writer’s short date now reopens as a live `M/d/yy` field. |
+| Six saved copies | Each went through DOCX import, a native ODT save and reopen, DOCX export and reimport. List levels, image presentation and the live field types survived. Embedded image bytes matched the original inputs. Word returned no import warnings. Writer returned only `docx_even_page_regions_ignored`. |
+
+Word opened read-only originals and prompted about converting to the updated format on Save As. No repair prompt appeared. The originals remained unchanged. Writer used an isolated profile and the Office Open XML Text filter. We compared Writer’s PDF renderings of the original DOCX, original ODT and saved DOCX. Headless checks cannot determine whether an interactive dialog appears.
+
+We also rendered the native ODT and the re-exported DOCX from each of the six copies. Each output had one page. Poppler 26.09.0 (`pdftoppm -r 200 -singlefile -png`) produced 12 page images. All 12 matched the corresponding original rendered by Writer in the same format, byte for byte with `cmp`. This comparison uses the same machine, fonts and date. It does not imply identical layout across applications.
+
+### Repeat the visual check
+
+1. Run the [generator and basic checks](#repeat-these-checks). Open `900word-visual-sample.docx` in each suite. Save separate DOCX copies in `target/compatibility`. Keep the originals unchanged.
+2. Check both numbered children, the return to the parent level, the circles, the captions and the short date. Open the generated ODT in Writer for a second visual comparison.
+3. Run this command once per saved copy, substituting its path. Compare the rendered page as well as the field and list assertions. A report of re-encoded media calls for a visual comparison.
+
+```sh
+VISUAL_GENERATED_DOCX_COPY=target/compatibility/visual-copy.docx \
+  cargo test --locked -p word-fixtures --test docx_fidelity generated_visual_save_as -- --ignored --nocapture
+```
+
+The repeatable fixture uses two original PNG illustrations. The photographic check used a separate local variation with an original generated JPEG and the three extra dates in the header. No binary inputs or external copies are required by the default tests. The [basic PDF writer](adr/006-pdf-export-strategy.md) embedded the JPEG at equal horizontal and vertical resolution and used its usual placeholder for the portrait PNG. A Writer-rendered PDF exercises a different renderer.
+
+This check covers short generated reports. Multi-page layout, arbitrary numbering templates and date locales, third-party ODT editing, physical print output and the remaining interactive matrix still need separate evidence.

@@ -26,10 +26,11 @@ All notable changes to 900Word are tracked here.
 
 ### Fixed
 
+- Show nested numbers in Word, restart child numbering under each parent and preserve separate lists. Keep supported numeric dates live through DOCX and ODT conversion. Choose a format when inserting a header or footer date.
+- Preserve landscape and portrait proportions in DOCX and ODT and align side captions with their pictures. See [the illustrated and photographic checks](docs/COMPATIBILITY_TESTING.md#sprint-084-visual-check).
 - Keep supported page fields live and reconnect generated contents links, image captions and alignment after Word or Writer rewrites the DOCX. Preserve explicit column proportions on export. See the [tested examples and limits](docs/COMPATIBILITY_TESTING.md#sprint-083-docx-save-back).
 - Preserve long generated contents lists when reopening a native ODT. Keep edited and excess DOCX rows visible without adding a second title.
 - Ignore Word’s empty comment reference marker when reading an otherwise supported comment.
-
 - Keep ordinary text after an ODT insertion or deletion outside the closed revision when reopening the document.
 - A blank document now opens when Rust omits default style properties. Formatting and review controls follow the current document.
 - New, Open, Recent, templates, recovery, window close and application Quit now check pending edits and offer Save, Discard or Cancel. A recovery-list warning no longer masks a successful save.
