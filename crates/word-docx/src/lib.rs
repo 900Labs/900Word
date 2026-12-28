@@ -58,7 +58,7 @@ const MAX_DOCX_IMAGE_SCALE_PERCENT: u16 = 200;
 const MAX_DOCX_COMMENT_PARTS: usize = 4;
 const MAX_DOCX_COMMENTS: usize = 128;
 const MAX_DOCX_REVISIONS: usize = 512;
-const DOCX_TABLE_GRID_TOTAL_DXA: u32 = 10_000;
+const PRECISE_DOCX_TABLE_WIDTH_DXA: u32 = 2_000;
 const DOCX_LINE_SPACING_BASE: u32 = 240;
 const MAX_DOCX_PARAGRAPH_SPACING_MM: u16 = 100;
 const MAX_DOCX_PARAGRAPH_INDENT_MM: u16 = 100;
@@ -482,6 +482,15 @@ struct RunProperties {
     superscript: bool,
     subscript: bool,
     style: InlineStyle,
+    content: RunPropertyContent,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum RunPropertyContent {
+    #[default]
+    Empty,
+    ProofingOnly,
+    Rich,
 }
 
 impl RunProperties {
@@ -815,6 +824,7 @@ struct DocxRenderContext<'a> {
     notes: &'a DocxNoteExports,
     revisions: &'a DocxRevisionExports,
     next_drawing_id: u32,
+    table_body_width_dxa: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -1018,6 +1028,9 @@ pub fn write_docx_bytes(document: &Document) -> Result<Vec<u8>, DocxError> {
         notes: &note_exports,
         revisions: &revision_exports,
         next_drawing_id: 1,
+        table_body_width_dxa: docx_table_body_width_dxa(
+            document.sections.first().map(|section| &section.page),
+        ),
     };
     writer.write_all(
         render_document_xml(document, &mut render_context, &page_region_exports).as_bytes(),
@@ -1906,6 +1919,10 @@ fn parse_docx_comment_run(
             Event::Empty(start) if local_name(start.name().as_ref()) == b"br" => {
                 text.push('\n');
             }
+            // The suite supplies the comment number. It isn't part of the author's text.
+            Event::Empty(start)
+                if local_name(start.name().as_ref()) == b"annotationRef"
+                    && start.attributes().next().is_none() => {}
             Event::End(end) if local_name(end.name().as_ref()) == b"r" => break,
             Event::Start(start) => {
                 let local = local_name(start.name().as_ref()).to_vec();
@@ -3077,56 +3094,333 @@ fn parse_page_region_paragraph(
     reader: &mut Reader<&[u8]>,
     warnings: &mut WarningSink,
 ) -> Result<PageRegionParagraph, DocxError> {
-    let mut inlines = Vec::new();
+    let parsed = parse_page_region_inlines(reader, b"p", warnings)?;
+    Ok(PageRegionParagraph {
+        inlines: parsed.inlines,
+    })
+}
+
+fn parse_page_region_inlines(
+    reader: &mut Reader<&[u8]>,
+    end_name: &[u8],
+    warnings: &mut WarningSink,
+) -> Result<PageRegionInlines, DocxError> {
+    let mut parsed = PageRegionInlines::default();
+    let in_paragraph = end_name == b"p";
+    let mut nested_simple_fields = 0;
     let mut wrappers = Vec::new();
     loop {
         match read_unwrapped_event(reader, &mut wrappers, PAGE_REGION_XML)? {
-            Event::Start(start) if local_name(start.name().as_ref()) == b"pPr" => {
+            Event::Start(start) if in_paragraph && local_name(start.name().as_ref()) == b"pPr" => {
                 skip_element(reader, b"pPr", PAGE_REGION_XML)?;
             }
             Event::Start(start) if local_name(start.name().as_ref()) == b"r" => {
-                let run = parse_run(reader, None, warnings, PAGE_REGION_XML)?;
-                append_inlines(&mut inlines, run);
+                parse_run(
+                    reader,
+                    None,
+                    warnings,
+                    PAGE_REGION_XML,
+                    Some((&mut parsed, in_paragraph)),
+                )?;
             }
             Event::Start(start) if local_name(start.name().as_ref()) == b"fldSimple" => {
-                let field = page_field_from_instruction(
+                if !in_paragraph {
+                    parsed.degrade_field(warnings);
+                    nested_simple_fields += 1;
+                    continue;
+                }
+
+                let unlocked = !page_region_field_locked(&start)?;
+                let field = page_region_field_from_instruction(
                     attr_value(&start, b"instr", PAGE_REGION_XML)?.as_deref(),
-                );
-                let run = parse_simple_field(reader, field, warnings, PAGE_REGION_XML)?;
-                append_inlines(&mut inlines, run);
-            }
-            Event::Empty(start) if local_name(start.name().as_ref()) == b"fldSimple" => {
-                if let Some(field) = page_field_from_instruction(
-                    attr_value(&start, b"instr", PAGE_REGION_XML)?.as_deref(),
-                ) {
-                    inlines.push(Inline::field(field));
+                )
+                .filter(|_| parsed.complex.is_none() && unlocked);
+                // This call is only made from a paragraph. Nested simple fields
+                // are flattened by the counter above while preserving their runs.
+                let result = parse_page_region_inlines(reader, b"fldSimple", warnings)?;
+                if let Some(inline) = field
+                    .filter(|_| !result.degraded)
+                    .and_then(|kind| formatted_page_field(kind, &result.inlines))
+                {
+                    parsed.inlines.push(inline);
                 } else {
-                    warnings.warn(
-                        "docx_field_degraded",
-                        "Unsupported DOCX fields were imported as visible text when available",
-                    );
+                    parsed.degrade_field(warnings);
+                    parsed.append_visible(result.inlines);
                 }
             }
-            Event::End(end) if local_name(end.name().as_ref()) == b"p" => break,
-            Event::Start(start) => {
-                warnings.warn(
-                    "docx_page_region_content_degraded",
-                    "Unsupported DOCX header or footer content was ignored during import",
+            Event::Empty(start) if local_name(start.name().as_ref()) == b"fldSimple" => {
+                let field = page_region_field_from_instruction(
+                    attr_value(&start, b"instr", PAGE_REGION_XML)?.as_deref(),
                 );
+                let unlocked = !page_region_field_locked(&start)?;
+                if let Some(field) =
+                    field.filter(|_| in_paragraph && parsed.complex.is_none() && unlocked)
+                {
+                    parsed.inlines.push(Inline::field(field));
+                } else {
+                    parsed.degrade_field(warnings);
+                }
+            }
+            Event::End(end)
+                if nested_simple_fields > 0 && local_name(end.name().as_ref()) == b"fldSimple" =>
+            {
+                nested_simple_fields -= 1;
+            }
+            Event::End(end) if local_name(end.name().as_ref()) == end_name => break,
+            Event::Start(start) => {
+                parsed.degrade_content(warnings);
                 let end = local_name(start.name().as_ref()).to_vec();
                 skip_element(reader, &end, PAGE_REGION_XML)?;
             }
-            Event::Empty(_) => {
-                warnings.warn(
-                    "docx_page_region_content_degraded",
-                    "Unsupported DOCX header or footer content was ignored during import",
-                );
-            }
+            Event::Empty(start)
+                if local_name(start.name().as_ref()) == b"r"
+                    || (in_paragraph && local_name(start.name().as_ref()) == b"pPr") => {}
+            Event::Empty(_) => parsed.degrade_content(warnings),
             Event::Eof => break,
             _ => {}
         }
     }
-    Ok(PageRegionParagraph { inlines })
+    if let Some(field) = parsed.complex.take() {
+        // A complex field cannot claim the content of later paragraphs if its end is missing.
+        parsed.degrade_field(warnings);
+        parsed.append_visible(field.visible);
+    }
+    Ok(parsed)
+}
+
+#[derive(Default)]
+struct PageRegionInlines {
+    inlines: Vec<Inline>,
+    complex: Option<ComplexPageField>,
+    degraded: bool,
+}
+
+struct ComplexPageField {
+    depth: usize,
+    can_promote: bool,
+    separated: bool,
+    instruction: String,
+    visible: Vec<Inline>,
+}
+
+impl PageRegionInlines {
+    fn append_visible(&mut self, inlines: Vec<Inline>) {
+        if let Some(field) = self.complex.as_mut() {
+            if !field.separated && inlines.iter().any(|inline| !inline.text.is_empty()) {
+                field.can_promote = false;
+            }
+            append_inlines(&mut field.visible, inlines);
+        } else {
+            append_inlines(&mut self.inlines, inlines);
+        }
+    }
+
+    fn instruction(&mut self, instruction: &str, warnings: &mut WarningSink) {
+        const MAX_INSTRUCTION_BYTES: usize = 64;
+
+        let Some(field) = self.complex.as_mut() else {
+            self.degrade_field(warnings);
+            return;
+        };
+        if field.can_promote
+            && !field.separated
+            && field.instruction.len() + instruction.len() <= MAX_INSTRUCTION_BYTES
+        {
+            field.instruction.push_str(instruction);
+        } else {
+            field.can_promote = false;
+        }
+    }
+
+    fn marker(
+        &mut self,
+        marker: &BytesStart<'_>,
+        supported: bool,
+        warnings: &mut WarningSink,
+    ) -> Result<(), DocxError> {
+        let kind = attr_value(marker, b"fldCharType", PAGE_REGION_XML)?;
+        let supported = supported && !page_region_field_locked(marker)?;
+        if kind.as_deref() == Some("begin") {
+            if let Some(field) = self.complex.as_mut() {
+                field.depth += 1;
+                field.can_promote = false;
+            } else {
+                self.complex = Some(ComplexPageField {
+                    depth: 1,
+                    can_promote: supported,
+                    separated: false,
+                    instruction: String::new(),
+                    visible: Vec::new(),
+                });
+            }
+            return Ok(());
+        }
+
+        let Some(field) = self.complex.as_mut() else {
+            self.degrade_field(warnings);
+            return Ok(());
+        };
+        field.can_promote &= supported;
+        match kind.as_deref() {
+            Some("separate") if field.depth == 1 && !field.separated => field.separated = true,
+            Some("end") => {
+                field.depth -= 1;
+                if field.depth == 0 {
+                    let field = self.complex.take().expect("complex field is active");
+                    // A field with no result may omit the separator.
+                    if let Some(inline) =
+                        page_region_field_from_instruction(Some(&field.instruction))
+                            .filter(|_| {
+                                field.can_promote && (field.separated || field.visible.is_empty())
+                            })
+                            .and_then(|kind| formatted_page_field(kind, &field.visible))
+                    {
+                        self.inlines.push(inline);
+                    } else {
+                        self.degrade_field(warnings);
+                        self.append_visible(field.visible);
+                    }
+                }
+            }
+            _ => field.can_promote = false,
+        }
+        Ok(())
+    }
+
+    fn degrade_content(&mut self, warnings: &mut WarningSink) {
+        self.mark_degraded();
+        warnings.warn(
+            "docx_page_region_content_degraded",
+            "Unsupported DOCX header or footer content was ignored during import",
+        );
+    }
+
+    fn degrade_field(&mut self, warnings: &mut WarningSink) {
+        self.mark_degraded();
+        warnings.warn(
+            "docx_field_degraded",
+            "Unsupported DOCX fields were imported as visible text when available",
+        );
+    }
+
+    fn mark_degraded(&mut self) {
+        self.degraded = true;
+        if let Some(field) = self.complex.as_mut() {
+            field.can_promote = false;
+        }
+    }
+}
+
+fn parse_page_region_run_event(
+    reader: &mut Reader<&[u8]>,
+    event: &Event<'_>,
+    parsed: &mut PageRegionInlines,
+    warnings: &mut WarningSink,
+    allow_complex: bool,
+    text: &mut String,
+    properties: &RunProperties,
+) -> Result<bool, DocxError> {
+    let (start, empty) = match event {
+        Event::Start(start) => (start, false),
+        Event::Empty(start) => (start, true),
+        _ => return Ok(false),
+    };
+    let name = start.local_name();
+    match (name.as_ref(), empty) {
+        (b"rPr" | b"t" | b"delText", true) => return Ok(true),
+        (b"rPr" | b"t" | b"delText", false) | (b"tab" | b"br", true) => return Ok(false),
+        (b"fldChar" | b"instrText", _) => {}
+        _ => {
+            parsed.mark_degraded();
+            return Ok(false);
+        }
+    }
+
+    if !text.is_empty() {
+        parsed.append_visible(vec![inline_from_run(
+            std::mem::take(text),
+            properties,
+            None,
+        )]);
+    }
+
+    // Keep raw XML text so removing nested elements or references cannot turn an
+    // unsupported instruction into a supported literal code.
+    let contents = if empty {
+        None
+    } else {
+        Some(
+            reader
+                .read_text(start.name())
+                .map_err(|err| xml_error(PAGE_REGION_XML, err))?,
+        )
+    };
+    let text = contents
+        .as_ref()
+        .map(|contents| contents.xml10_content())
+        .transpose()
+        .map_err(|err| xml_error(PAGE_REGION_XML, err))?
+        .unwrap_or_default();
+    if name.as_ref() == b"fldChar" {
+        parsed.marker(
+            start,
+            allow_complex && text.trim_ascii().is_empty(),
+            warnings,
+        )?;
+    } else {
+        parsed.instruction(&text, warnings);
+    }
+    Ok(true)
+}
+
+fn page_region_field_from_instruction(instruction: Option<&str>) -> Option<PageField> {
+    let mut tokens = instruction?.split_ascii_whitespace();
+    let code = tokens.next()?;
+    // MERGEFORMAT preserves formatting on updates without changing the value.
+    // Anything else (including extra switches) needs its visible cached result.
+    if let Some(switch) = tokens.next() {
+        if switch != r"\*"
+            || !tokens.next()?.eq_ignore_ascii_case("MERGEFORMAT")
+            || tokens.next().is_some()
+        {
+            return None;
+        }
+    }
+    if code.eq_ignore_ascii_case("PAGE") {
+        Some(PageField::PageNumber)
+    } else if code.eq_ignore_ascii_case("NUMPAGES") {
+        Some(PageField::PageCount)
+    } else if code.eq_ignore_ascii_case("DATE") {
+        Some(PageField::Date)
+    } else {
+        None
+    }
+}
+
+fn page_region_field_locked(start: &BytesStart<'_>) -> Result<bool, DocxError> {
+    Ok(attr_value(start, b"fldLock", PAGE_REGION_XML)?
+        .is_some_and(|value| !matches!(value.as_str(), "0" | "false" | "off")))
+}
+
+fn formatted_page_field(field: PageField, cached: &[Inline]) -> Option<Inline> {
+    let mut inline = Inline::field(field);
+    // One dynamic inline cannot reproduce a layout break or multiple formats.
+    if cached
+        .iter()
+        .any(|run| run.text.contains(['\t', '\r', '\n']))
+    {
+        return None;
+    }
+    if let Some(first) = cached.iter().find(|run| !run.text.is_empty()) {
+        if cached.iter().any(|run| {
+            !run.text.is_empty() && (run.marks != first.marks || run.style != first.style)
+        }) {
+            return None;
+        }
+        inline.marks.clone_from(&first.marks);
+        inline.style.clone_from(&first.style);
+    }
+    Some(inline)
 }
 
 fn parse_paragraph(
@@ -3359,6 +3653,10 @@ fn parse_paragraph_properties(
     warnings: &mut WarningSink,
 ) -> Result<ParagraphProperties, DocxError> {
     let mut properties = ParagraphProperties::default();
+    let mut generated_layout_supported = true;
+    let mut generated_spacing = false;
+    let mut generated_indent = false;
+    let mut caption_centered = false;
 
     loop {
         match reader
@@ -3369,60 +3667,106 @@ fn parse_paragraph_properties(
                 if local_name(start.name().as_ref()) == b"pStyle" =>
             {
                 if let Some(style) = attr_value(&start, b"val", DOCUMENT_XML)? {
-                    if style == DOCX_IMAGE_CAPTION_STYLE_ID {
-                        properties.generated_role = Some(GeneratedParagraphRole::ImageCaption);
-                    } else if let Some(role) = generated_role_from_style(&style) {
-                        properties.generated_role = Some(role);
-                    } else {
-                        properties.heading_level = heading_level_from_style(&style);
-                    }
+                    properties.generated_role = generated_role_from_style(&style);
+                    properties.heading_level = heading_level_from_style(&style);
                 }
             }
             Event::Start(start) if local_name(start.name().as_ref()) == b"numPr" => {
-                mark_generated_caption_rich(&mut properties);
+                generated_layout_supported = false;
                 mark_image_alignment_rich(&mut properties);
                 properties.list_marker = parse_num_properties(reader, numbering, warnings)?;
             }
             Event::Empty(start) if local_name(start.name().as_ref()) == b"numPr" => {
-                mark_generated_caption_rich(&mut properties);
+                generated_layout_supported = false;
                 mark_image_alignment_rich(&mut properties);
             }
             Event::Empty(start) | Event::Start(start)
                 if local_name(start.name().as_ref()) == b"jc" =>
             {
-                mark_generated_caption_rich(&mut properties);
                 properties.format.alignment =
                     attr_value(&start, b"val", DOCUMENT_XML)?.and_then(docx_paragraph_alignment);
+                if properties.generated_role == Some(GeneratedParagraphRole::ImageCaption)
+                    && properties.format.alignment == Some(ParagraphAlignment::Center)
+                    && !caption_centered
+                {
+                    caption_centered = true;
+                } else {
+                    generated_layout_supported = false;
+                }
+            }
+            Event::Empty(start)
+                if local_name(start.name().as_ref()) == b"bidi"
+                    && start.attributes().count() == 1
+                    && matches!(
+                        attr_value(&start, b"val", DOCUMENT_XML)?.as_deref(),
+                        Some("0" | "false" | "off")
+                    ) =>
+            {
+                // Writer makes the default direction explicit on images and captions.
+            }
+            Event::Empty(start)
+                if local_name(start.name().as_ref()) == b"rPr"
+                    && start.attributes().next().is_none() => {}
+            Event::Start(start) if local_name(start.name().as_ref()) == b"rPr" => {
+                let has_attributes = start.attributes().next().is_some();
+                let run_properties = parse_run_properties(reader, DOCUMENT_XML, warnings)?;
+                if has_attributes || run_properties.content != RunPropertyContent::Empty {
+                    generated_layout_supported = false;
+                }
+                if has_attributes || run_properties.content == RunPropertyContent::Rich {
+                    mark_image_alignment_rich(&mut properties);
+                }
             }
             Event::Empty(start) if local_name(start.name().as_ref()) == b"pageBreakBefore" => {
-                mark_generated_caption_rich(&mut properties);
+                generated_layout_supported = false;
                 mark_image_alignment_rich(&mut properties);
                 properties.page_break_before = truthy_word_bool(&start, DOCUMENT_XML)?;
             }
             Event::Start(start) if local_name(start.name().as_ref()) == b"pageBreakBefore" => {
-                mark_generated_caption_rich(&mut properties);
+                generated_layout_supported = false;
                 mark_image_alignment_rich(&mut properties);
                 properties.page_break_before = truthy_word_bool(&start, DOCUMENT_XML)?;
                 skip_element(reader, b"pageBreakBefore", DOCUMENT_XML)?;
             }
             Event::Empty(start) if local_name(start.name().as_ref()) == b"spacing" => {
-                mark_generated_caption_rich(&mut properties);
+                // Writer can copy the generated style into direct paragraph
+                // formatting. Check the original twips, before rounding to millimetres.
+                if !generated_spacing
+                    && generated_spacing_matches(&start, properties.generated_role)?
+                {
+                    generated_spacing = true;
+                } else {
+                    generated_layout_supported = false;
+                }
                 mark_image_alignment_rich(&mut properties);
                 apply_docx_paragraph_spacing(&start, &mut properties.format)?;
             }
             Event::Start(start) if local_name(start.name().as_ref()) == b"spacing" => {
-                mark_generated_caption_rich(&mut properties);
+                generated_layout_supported = false;
                 mark_image_alignment_rich(&mut properties);
                 apply_docx_paragraph_spacing(&start, &mut properties.format)?;
                 skip_element(reader, b"spacing", DOCUMENT_XML)?;
             }
             Event::Empty(start) if local_name(start.name().as_ref()) == b"ind" => {
-                mark_generated_caption_rich(&mut properties);
+                let expected = match properties.generated_role {
+                    Some(GeneratedParagraphRole::TocEntry(2)) => Some("360"),
+                    Some(GeneratedParagraphRole::TocEntry(3)) => Some("720"),
+                    _ => None,
+                };
+                if !generated_indent
+                    && expected.is_some()
+                    && start.attributes().count() == 1
+                    && attr_value(&start, b"start", DOCUMENT_XML)?.as_deref() == expected
+                {
+                    generated_indent = true;
+                } else {
+                    generated_layout_supported = false;
+                }
                 mark_image_alignment_rich(&mut properties);
                 apply_docx_paragraph_indent(&start, &mut properties.format)?;
             }
             Event::Start(start) if local_name(start.name().as_ref()) == b"ind" => {
-                mark_generated_caption_rich(&mut properties);
+                generated_layout_supported = false;
                 mark_image_alignment_rich(&mut properties);
                 apply_docx_paragraph_indent(&start, &mut properties.format)?;
                 skip_element(reader, b"ind", DOCUMENT_XML)?;
@@ -3431,7 +3775,7 @@ fn parse_paragraph_properties(
             Event::Start(start)
                 if is_any_docx_revision_markup(local_name(start.name().as_ref())) =>
             {
-                mark_generated_caption_rich(&mut properties);
+                generated_layout_supported = false;
                 mark_image_alignment_rich(&mut properties);
                 warnings.warn(
                     "docx_revision_markup_degraded",
@@ -3443,7 +3787,7 @@ fn parse_paragraph_properties(
             Event::Empty(start)
                 if is_any_docx_revision_markup(local_name(start.name().as_ref())) =>
             {
-                mark_generated_caption_rich(&mut properties);
+                generated_layout_supported = false;
                 mark_image_alignment_rich(&mut properties);
                 warnings.warn(
                     "docx_revision_markup_degraded",
@@ -3451,13 +3795,13 @@ fn parse_paragraph_properties(
                 );
             }
             Event::Start(start) => {
-                mark_generated_caption_rich(&mut properties);
+                generated_layout_supported = false;
                 mark_image_alignment_rich(&mut properties);
                 let end = local_name(start.name().as_ref()).to_vec();
                 skip_element(reader, &end, DOCUMENT_XML)?;
             }
             Event::Empty(_) => {
-                mark_generated_caption_rich(&mut properties);
+                generated_layout_supported = false;
                 mark_image_alignment_rich(&mut properties);
             }
             Event::Eof => break,
@@ -3465,7 +3809,32 @@ fn parse_paragraph_properties(
         }
     }
 
+    // A structured label has no place to retain a user's direct formatting.
+    // Accept the untouched style or the complete generated layout, never a partial match.
+    let layout_matches = match properties.generated_role {
+        Some(GeneratedParagraphRole::ImageCaption) => generated_spacing == caption_centered,
+        Some(GeneratedParagraphRole::TocEntry(2 | 3)) => generated_spacing == generated_indent,
+        _ => true,
+    };
+    if !generated_layout_supported || !layout_matches {
+        properties.generated_role = None;
+    }
     Ok(properties)
+}
+
+fn generated_spacing_matches(
+    start: &BytesStart<'_>,
+    role: Option<GeneratedParagraphRole>,
+) -> Result<bool, DocxError> {
+    let (before, after) = match role {
+        Some(GeneratedParagraphRole::ImageCaption) => ("80", "120"),
+        Some(GeneratedParagraphRole::TocTitle) => ("120", "80"),
+        Some(GeneratedParagraphRole::TocEntry(_)) => ("0", "40"),
+        None => return Ok(false),
+    };
+    Ok(start.attributes().count() == 2
+        && attr_value(start, b"before", DOCUMENT_XML)?.as_deref() == Some(before)
+        && attr_value(start, b"after", DOCUMENT_XML)?.as_deref() == Some(after))
 }
 
 fn apply_docx_paragraph_spacing(
@@ -3695,10 +4064,16 @@ fn parse_paragraph_run(
             .map_err(|err| xml_error(parse_context.name, err))?
         {
             Event::Start(start) if local_name(start.name().as_ref()) == b"rPr" => {
-                plain_text_only = false;
-                image_alignment_safe = false;
+                let has_attributes = start.attributes().next().is_some();
                 properties = parse_run_properties(reader, parse_context.name, state.warnings)?;
+                plain_text_only &=
+                    !has_attributes && properties.content == RunPropertyContent::Empty;
+                image_alignment_safe &=
+                    !has_attributes && properties.content != RunPropertyContent::Rich;
             }
+            Event::Empty(start)
+                if local_name(start.name().as_ref()) == b"rPr"
+                    && start.attributes().next().is_none() => {}
             Event::Start(start)
                 if matches!(local_name(start.name().as_ref()), b"t" | b"delText") =>
             {
@@ -4274,12 +4649,27 @@ fn parse_run(
     link: Option<String>,
     warnings: &mut WarningSink,
     name: &str,
+    mut page_region: Option<(&mut PageRegionInlines, bool)>,
 ) -> Result<Vec<Inline>, DocxError> {
     let mut properties = RunProperties::default();
     let mut text = String::new();
 
     loop {
-        match reader.read_event().map_err(|err| xml_error(name, err))? {
+        let event = reader.read_event().map_err(|err| xml_error(name, err))?;
+        if let Some((parsed, allow_complex)) = page_region.as_mut() {
+            if parse_page_region_run_event(
+                reader,
+                &event,
+                parsed,
+                warnings,
+                *allow_complex,
+                &mut text,
+                &properties,
+            )? {
+                continue;
+            }
+        }
+        match event {
             Event::Start(start) if local_name(start.name().as_ref()) == b"rPr" => {
                 properties = parse_run_properties(reader, name, warnings)?;
             }
@@ -4374,16 +4764,26 @@ fn parse_run(
     if text.is_empty() {
         return Ok(Vec::new());
     }
-    Ok(vec![Inline {
+    let inline = inline_from_run(text, &properties, link);
+    if let Some((parsed, _)) = page_region {
+        parsed.append_visible(vec![inline]);
+        Ok(Vec::new())
+    } else {
+        Ok(vec![inline])
+    }
+}
+
+fn inline_from_run(text: String, properties: &RunProperties, link: Option<String>) -> Inline {
+    Inline {
         text,
         marks: properties.marks(),
         link,
         comment_ids: Vec::new(),
-        style: properties.style,
+        style: properties.style.clone(),
         field: None,
         note_reference: None,
         tracked_change: None,
-    }])
+    }
 }
 
 fn parse_run_properties(
@@ -4393,7 +4793,25 @@ fn parse_run_properties(
 ) -> Result<RunProperties, DocxError> {
     let mut properties = RunProperties::default();
     loop {
-        match reader.read_event().map_err(|err| xml_error(name, err))? {
+        let event = reader.read_event().map_err(|err| xml_error(name, err))?;
+        if properties.content != RunPropertyContent::Rich {
+            properties.content = match &event {
+                Event::Empty(start)
+                    if local_name(start.name().as_ref()) == b"noProof"
+                        && start.attributes().next().is_none() =>
+                {
+                    RunPropertyContent::ProofingOnly
+                }
+                Event::Start(_) | Event::Empty(_) | Event::CData(_) | Event::GeneralRef(_) => {
+                    RunPropertyContent::Rich
+                }
+                Event::Text(text) if text.iter().any(|byte| !byte.is_ascii_whitespace()) => {
+                    RunPropertyContent::Rich
+                }
+                _ => properties.content,
+            };
+        }
+        match event {
             Event::Empty(start) | Event::Start(start)
                 if local_name(start.name().as_ref()) == b"b" =>
             {
@@ -4520,13 +4938,8 @@ fn parse_simple_field(
     warnings: &mut WarningSink,
     name: &str,
 ) -> Result<Vec<Inline>, DocxError> {
-    if let Some(field) = field {
-        let inlines = parse_simple_field_inlines(reader, warnings, name)?;
-        let mut inline = Inline::field(field);
-        if let Some((marks, style)) = common_inline_format(&inlines) {
-            inline.marks = marks;
-            inline.style = style;
-        }
+    let inlines = parse_simple_field_inlines(reader, warnings, name)?;
+    if let Some(inline) = field.and_then(|kind| formatted_page_field(kind, &inlines)) {
         return Ok(vec![inline]);
     }
 
@@ -4534,7 +4947,7 @@ fn parse_simple_field(
         "docx_field_degraded",
         "Unsupported DOCX fields were imported as visible text when available",
     );
-    parse_simple_field_inlines(reader, warnings, name)
+    Ok(inlines)
 }
 
 fn parse_simple_field_inlines(
@@ -4546,7 +4959,7 @@ fn parse_simple_field_inlines(
     loop {
         match reader.read_event().map_err(|err| xml_error(name, err))? {
             Event::Start(start) if local_name(start.name().as_ref()) == b"r" => {
-                let run = parse_run(reader, None, warnings, name)?;
+                let run = parse_run(reader, None, warnings, name, None)?;
                 append_inlines(&mut inlines, run);
             }
             Event::End(end) if local_name(end.name().as_ref()) == b"fldSimple" => break,
@@ -4559,16 +4972,6 @@ fn parse_simple_field_inlines(
         }
     }
     Ok(inlines)
-}
-
-fn common_inline_format(inlines: &[Inline]) -> Option<(Vec<InlineMark>, InlineStyle)> {
-    let mut formatted = inlines.iter().filter(|inline| !inline.text.is_empty());
-    let first = formatted.next()?;
-    if formatted.all(|inline| inline.marks == first.marks && inline.style == first.style) {
-        Some((first.marks.clone(), first.style.clone()))
-    } else {
-        None
-    }
 }
 
 fn page_field_from_instruction(instruction: Option<&str>) -> Option<PageField> {
@@ -4677,7 +5080,9 @@ fn push_toc_parsed_block(
     match role {
         GeneratedParagraphRole::ImageCaption => false,
         GeneratedParagraphRole::TocTitle => {
-            let Some(title) = toc_paragraph_text(block) else {
+            let Some(title) =
+                generated_label(block, word_core::MAX_TABLE_OF_CONTENTS_TITLE_CHARS, false)
+            else {
                 return false;
             };
             blocks.push(ParsedBlock {
@@ -4701,23 +5106,20 @@ fn push_toc_parsed_block(
                 ..
             }) = blocks.last_mut()
             {
+                if table_of_contents.entries.len() >= word_core::MAX_TABLE_OF_CONTENTS_ENTRIES {
+                    return false;
+                }
                 table_of_contents.entries.push(entry);
                 return true;
             }
-            blocks.push(ParsedBlock {
-                block: Block::TableOfContents(TableOfContents::new(vec![entry])),
-                list_marker: None,
-                generated_role: None,
-                counts_for_cell_alignment: false,
-                paragraph_alignment: None,
-            });
-            true
+            // Never synthesize a title after an edited, missing or overflow row.
+            false
         }
     }
 }
 
 fn push_image_caption_parsed_block(blocks: &mut [ParsedBlock], block: &Block) -> bool {
-    let Some(caption) = generated_image_caption_text(block) else {
+    let Some(caption) = generated_label(block, 512, false) else {
         return false;
     };
     let Some(ParsedBlock {
@@ -4739,42 +5141,31 @@ fn push_image_caption_parsed_block(blocks: &mut [ParsedBlock], block: &Block) ->
     true
 }
 
-fn generated_image_caption_text(block: &Block) -> Option<String> {
+// Keep the full visible paragraph whenever the structured model would drop
+// annotations, formatting or the end of a long label.
+fn generated_label(block: &Block, max_chars: usize, allow_link: bool) -> Option<String> {
     let Block::Paragraph(paragraph) = block else {
         return None;
     };
-    if paragraph.bookmark_id.is_some() || !paragraph.format.is_default() {
+    if paragraph.bookmark_id.is_some()
+        || paragraph.inlines.iter().any(|inline| {
+            (!allow_link && inline.link.is_some())
+                || !inline.comment_ids.is_empty()
+                || inline.field.is_some()
+                || inline.note_reference.is_some()
+                || inline.tracked_change.is_some()
+                || !inline.marks.is_empty()
+                || !inline.style.is_default()
+        })
+    {
         return None;
     }
-    let mut text = String::new();
-    for inline in &paragraph.inlines {
-        if inline.link.is_some()
-            || !inline.comment_ids.is_empty()
-            || inline.field.is_some()
-            || inline.note_reference.is_some()
-            || inline.tracked_change.is_some()
-            || !inline.marks.is_empty()
-            || !inline.style.is_default()
-        {
-            return None;
-        }
-        text.push_str(&inline.text);
-    }
-    let caption = text.trim().chars().take(512).collect::<String>();
-    (!caption.is_empty()).then_some(caption)
-}
-
-fn toc_paragraph_text(block: &Block) -> Option<String> {
-    let Block::Paragraph(paragraph) = block else {
-        return None;
-    };
-    Some(
-        inline_text(&paragraph.inlines)
-            .trim()
-            .chars()
-            .take(512)
-            .collect(),
-    )
+    let text = inline_text(&paragraph.inlines);
+    let label = text.trim();
+    (!label.is_empty()
+        && label.chars().count() <= max_chars
+        && !label.chars().any(char::is_control))
+    .then(|| label.to_owned())
 }
 
 fn toc_entry_from_block(block: &Block, level: u8) -> Option<TableOfContentsEntry> {
@@ -4795,14 +5186,11 @@ fn toc_entry_from_block(block: &Block, level: u8) -> Option<TableOfContentsEntry
         }
     }
     let target_bookmark_id = target?;
-    let text = inline_text(&paragraph.inlines)
-        .trim()
-        .chars()
-        .take(512)
-        .collect::<String>();
-    if text.is_empty() {
-        return None;
-    }
+    let text = generated_label(
+        block,
+        word_core::MAX_TABLE_OF_CONTENTS_ENTRY_TEXT_CHARS,
+        true,
+    )?;
     Some(TableOfContentsEntry {
         level: level.clamp(1, 3),
         text,
@@ -5485,12 +5873,23 @@ fn heading_level_from_style(style: &str) -> Option<u8> {
 }
 
 fn generated_role_from_style(style: &str) -> Option<GeneratedParagraphRole> {
-    if style == DOCX_TOC_TITLE_STYLE_ID {
-        return Some(GeneratedParagraphRole::TocTitle);
+    // Both Word and Writer rebuild style IDs from our display names on Save As.
+    // Accept just those spellings, never a generic TOC or Caption style.
+    match style {
+        DOCX_TOC_TITLE_STYLE_ID | "900WordTOCtitle" => Some(GeneratedParagraphRole::TocTitle),
+        DOCX_IMAGE_CAPTION_STYLE_ID | "900Wordimagecaption" => {
+            Some(GeneratedParagraphRole::ImageCaption)
+        }
+        _ => {
+            let suffix = style
+                .strip_prefix(DOCX_TOC_ENTRY_STYLE_PREFIX)
+                .or_else(|| style.strip_prefix("900WordTOCentry"))?;
+            match suffix.as_bytes() {
+                [level @ b'1'..=b'3'] => Some(GeneratedParagraphRole::TocEntry(level - b'0')),
+                _ => None,
+            }
+        }
     }
-    let suffix = style.strip_prefix(DOCX_TOC_ENTRY_STYLE_PREFIX)?;
-    let level = suffix.parse::<u8>().ok()?.clamp(1, 3);
-    Some(GeneratedParagraphRole::TocEntry(level))
 }
 
 fn truthy_word_bool(start: &BytesStart<'_>, name: &str) -> Result<bool, DocxError> {
@@ -6367,12 +6766,39 @@ fn render_list_xml(
 }
 
 fn render_table_xml(table: &Table, context: &mut DocxRenderContext<'_>, output: &mut String) {
-    output.push_str("<w:tbl><w:tblPr><w:tblW w:w=\"0\" w:type=\"auto\"/></w:tblPr>");
-    render_table_grid_xml(table, output);
+    let available_width = context.table_body_width_dxa;
+    // At very narrow text widths, an absolute twip cannot represent each per-mille
+    // step reliably. Use a proportional grid and percentage preferences there.
+    let relative_widths = available_width < PRECISE_DOCX_TABLE_WIDTH_DXA;
+    let (preferred_width, width_type, grid_total) = if relative_widths {
+        (5_000, "pct", 1_000)
+    } else {
+        (available_width, "dxa", available_width)
+    };
+    let cell_width_multiplier = preferred_width / grid_total;
+    let grid_widths = table
+        .sanitized_column_widths()
+        .map(|widths| docx_table_grid_widths(&widths, grid_total));
+
+    output.push_str("<w:tbl><w:tblPr>");
+    if let Some(widths) = &grid_widths {
+        output.push_str(&format!(
+            r#"<w:tblW w:w="{preferred_width}" w:type="{width_type}"/><w:tblLayout w:type="fixed"/></w:tblPr>"#
+        ));
+        render_table_grid_xml(widths, output);
+    } else {
+        output.push_str(r#"<w:tblW w:w="0" w:type="auto"/></w:tblPr>"#);
+    }
     for row in &table.rows {
         output.push_str("<w:tr>");
-        for cell in &row.cells {
-            output.push_str("<w:tc><w:tcPr><w:tcW w:w=\"0\" w:type=\"auto\"/>");
+        for (index, cell) in row.cells.iter().enumerate() {
+            output.push_str("<w:tc><w:tcPr>");
+            if let Some(widths) = &grid_widths {
+                let width = widths[index] * cell_width_multiplier;
+                output.push_str(&format!(r#"<w:tcW w:w="{width}" w:type="{width_type}"/>"#));
+            } else {
+                output.push_str(r#"<w:tcW w:w="0" w:type="auto"/>"#);
+            }
             render_table_cell_presentation_xml(&cell.presentation, output);
             output.push_str("</w:tcPr>");
             if cell.blocks.is_empty() {
@@ -6408,14 +6834,37 @@ fn render_table_xml(table: &Table, context: &mut DocxRenderContext<'_>, output: 
     output.push_str("</w:tbl>");
 }
 
-fn render_table_grid_xml(table: &Table, output: &mut String) {
-    let Some(widths) = table.sanitized_column_widths() else {
-        return;
-    };
+fn docx_table_body_width_dxa(page: Option<&PageSetup>) -> u32 {
+    let fallback = PageSetup::default();
+    let page = page
+        .filter(|page| page.validate().is_ok())
+        .unwrap_or(&fallback);
+    mm_to_docx_twips(page.width_mm)
+        - mm_to_docx_twips(page.margin_left_mm)
+        - mm_to_docx_twips(page.margin_right_mm)
+}
+
+fn docx_table_grid_widths(widths: &[u16], total: u32) -> Vec<u32> {
+    let mut cumulative = 0;
+    let mut previous_boundary = 0;
+    widths
+        .iter()
+        .map(|width| {
+            cumulative += u32::from(*width);
+            // Round boundaries so all columns still sum to the grid total.
+            let boundary = (cumulative * total + 500) / 1_000;
+            let width = boundary - previous_boundary;
+            previous_boundary = boundary;
+            width
+        })
+        .collect()
+}
+
+fn render_table_grid_xml(widths: &[u32], output: &mut String) {
     output.push_str("<w:tblGrid>");
     for width in widths {
         output.push_str("<w:gridCol w:w=\"");
-        output.push_str(&((u32::from(width) * DOCX_TABLE_GRID_TOTAL_DXA) / 1000).to_string());
+        output.push_str(&width.to_string());
         output.push_str("\"/>");
     }
     output.push_str("</w:tblGrid>");
@@ -8872,6 +9321,32 @@ mod tests {
     }
 
     #[test]
+    fn comment_number_marker_is_not_a_lost_comment_body() {
+        for (marker, degraded) in [
+            ("<w:annotationRef/>", false),
+            (r#"<w:annotationRef w:val="unexpected"/>"#, true),
+            (
+                "<w:annotationRef><w:t>unexpected</w:t></w:annotationRef>",
+                true,
+            ),
+            ("<w:object/>", true),
+        ] {
+            let xml = format!("<w:r>{marker}<w:t>Note</w:t></w:r>");
+            let mut reader = Reader::from_str(&xml);
+            reader.read_event().unwrap();
+            let mut warnings = WarningSink::default();
+            assert_eq!(
+                parse_docx_comment_run(&mut reader, &mut warnings).unwrap(),
+                "Note"
+            );
+            assert_eq!(
+                warnings.seen.contains("docx_comment_content_degraded"),
+                degraded
+            );
+        }
+    }
+
+    #[test]
     fn ignores_unsafe_missing_and_remote_docx_comments_targets_with_generic_warnings() {
         for (target, target_mode, extra_parts, expected_code) in [
             (
@@ -9774,6 +10249,182 @@ mod tests {
     }
 
     #[test]
+    fn page_region_complex_fields_preserve_order_and_common_cached_formatting() {
+        let xml = r#"<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p>
+<w:r><w:t xml:space="preserve">Page </w:t></w:r>
+<w:r><w:fldChar w:fldCharType="begin"/></w:r>
+<w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r>
+<w:r><w:fldChar w:fldCharType="separate"/></w:r>
+<w:r><w:rPr><w:b/><w:sz w:val="28"/></w:rPr><w:t>3</w:t></w:r>
+<w:r><w:fldChar w:fldCharType="end"/><w:t xml:space="preserve"> of </w:t></w:r>
+<w:r><w:fldChar w:fldCharType="begin"></w:fldChar><w:instrText> num</w:instrText><w:instrText>pages </w:instrText>
+<w:fldChar w:fldCharType="separate"/><w:t>12</w:t><w:fldChar w:fldCharType="end"/></w:r>
+<w:r><w:t xml:space="preserve"> - </w:t><w:fldChar w:fldCharType="begin"/><w:instrText> DATE </w:instrText>
+<w:fldChar w:fldCharType="separate"/><w:t>12/28/26</w:t><w:fldChar w:fldCharType="end"/><w:t> end</w:t></w:r>
+</w:p></w:ftr>"#;
+
+        let mut warnings = WarningSink::default();
+        let region = parse_page_region_xml(xml, &mut warnings).expect("footer should import");
+        assert!(warnings.warnings.is_empty(), "{:?}", warnings.warnings);
+        let PageRegionBlock::Paragraph(paragraph) = &region.blocks[0];
+        let expected = vec![
+            Inline::text("Page "),
+            Inline {
+                marks: vec![InlineMark::Bold],
+                style: InlineStyle {
+                    font_size_pt: Some(14),
+                    ..InlineStyle::default()
+                },
+                ..Inline::field(PageField::PageNumber)
+            },
+            Inline::text(" of "),
+            Inline::field(PageField::PageCount),
+            Inline::text(" - "),
+            Inline::field(PageField::Date),
+            Inline::text(" end"),
+        ];
+        assert_eq!(paragraph.inlines, expected);
+
+        let mut document = Document::new_untitled();
+        document.sections[0].page_regions.footer = region;
+        let bytes = write_docx_bytes(&document).expect("footer should export again");
+        let reopened = read_docx_bytes(&bytes).expect("footer should reopen");
+        assert_eq!(
+            reopened.sections[0].page_regions.footer,
+            document.sections[0].page_regions.footer
+        );
+    }
+
+    #[test]
+    fn page_region_mergeformat_keeps_fields_live_without_accepting_other_switches() {
+        let xml = r#"<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p>
+<w:fldSimple w:instr=" PAGE \* MERGEFORMAT "/>
+<w:fldSimple w:instr=" NUMPAGES \* mergeformat "><w:r><w:t>4</w:t></w:r></w:fldSimple>
+<w:r><w:fldChar w:fldCharType="begin"/><w:instrText>PAGE \* </w:instrText><w:instrText>MERGEFORMAT</w:instrText>
+<w:fldChar w:fldCharType="separate"/><w:t>3</w:t><w:fldChar w:fldCharType="end"/></w:r>
+<w:r><w:fldChar w:fldCharType="begin"/><w:instrText>PAGE</w:instrText><w:fldChar w:fldCharType="end"/></w:r>
+<w:fldSimple w:instr="PAGE \* MERGEFORMAT \* ROMAN"><w:r><w:t>III</w:t></w:r></w:fldSimple>
+</w:p></w:ftr>"#;
+        let mut warnings = WarningSink::default();
+        let region = parse_page_region_xml(xml, &mut warnings).unwrap();
+        let PageRegionBlock::Paragraph(paragraph) = &region.blocks[0];
+        assert_eq!(
+            paragraph.inlines,
+            [
+                Inline::field(PageField::PageNumber),
+                Inline::field(PageField::PageCount),
+                Inline::field(PageField::PageNumber),
+                Inline::field(PageField::PageNumber),
+                Inline::text("III"),
+            ]
+        );
+        assert!(warnings.seen.contains("docx_field_degraded"));
+    }
+
+    #[test]
+    fn page_region_preserves_unrepresentable_field_results() {
+        let xml = r#"<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p>
+<w:r><w:fldChar w:fldCharType="begin"/><w:instrText>PAGE</w:instrText><w:fldChar w:fldCharType="separate"/></w:r>
+<w:r><w:rPr><w:b/></w:rPr><w:t>1</w:t></w:r><w:r><w:t>2</w:t><w:fldChar w:fldCharType="end"/></w:r>
+<w:fldSimple w:instr="DATE"><w:r><w:t>Dec</w:t><w:tab/><w:t>28</w:t><w:br/><w:t>2026</w:t></w:r></w:fldSimple>
+</w:p></w:ftr>"#;
+        let mut warnings = WarningSink::default();
+        let region = parse_page_region_xml(xml, &mut warnings).unwrap();
+        let PageRegionBlock::Paragraph(paragraph) = &region.blocks[0];
+        assert_eq!(inline_text(&paragraph.inlines), "12Dec\t28\n2026");
+        assert_eq!(paragraph.inlines[0].marks, [InlineMark::Bold]);
+        assert_eq!(paragraph.inlines[0].text, "1");
+        assert!(paragraph.inlines.iter().all(|i| i.field.is_none()));
+        assert!(warnings.seen.contains("docx_field_degraded"));
+    }
+
+    #[test]
+    fn page_region_complex_fields_keep_cached_text_when_they_cannot_be_promoted() {
+        let begin = r#"<w:fldChar w:fldCharType="begin"/>"#;
+        let separate = r#"<w:fldChar w:fldCharType="separate"/>"#;
+        let end = r#"<w:fldChar w:fldCharType="end"/>"#;
+        let page = "<w:instrText> PAGE </w:instrText>";
+        let cached = "<w:t>cached</w:t>";
+        let cases = [
+            format!("{begin}<w:instrText> IF </w:instrText>{separate}{cached}{end}"),
+            format!(r"{begin}<w:instrText> PAGE \* ROMAN </w:instrText>{separate}{cached}{end}"),
+            format!("{begin}<w:instrText>PA<w:tab/>GE</w:instrText>{separate}{cached}{end}"),
+            format!("{begin}<w:instrText>PAGE123</w:instrText>{separate}{cached}{end}"),
+            format!("{begin}{page}{begin}{page}{separate}{cached}{end}{separate}{end}"),
+            format!("{begin}{page}{separate}{separate}{cached}{end}"),
+            format!("{begin}{page}{cached}{end}"),
+            format!("{begin}{page}{separate}{cached}"),
+            format!("{page}{separate}{cached}{end}"),
+            format!(
+                "{begin}<w:instrText>{}PAGE</w:instrText>{separate}{cached}{end}",
+                " ".repeat(65)
+            ),
+            format!(
+                r#"<w:fldChar w:fldCharType="begin" w:fldLock="true"/>{page}{separate}{cached}{end}"#
+            ),
+            format!(
+                r#"<w:fldChar w:fldCharType="begin"><w:fldData>AA==</w:fldData></w:fldChar>{page}{separate}{cached}{end}"#
+            ),
+        ];
+
+        for field in cases {
+            let xml = format!(
+                r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r>
+<w:t>Before </w:t>{field}<w:t> after</w:t></w:r></w:p>
+<w:p><w:r><w:t>Other paragraph</w:t></w:r></w:p></w:hdr>"#,
+            );
+            let mut warnings = WarningSink::default();
+            let region = parse_page_region_xml(&xml, &mut warnings).expect("header should import");
+            let [PageRegionBlock::Paragraph(first), PageRegionBlock::Paragraph(second)] =
+                region.blocks.as_slice()
+            else {
+                panic!("two header paragraphs expected for {field}");
+            };
+            assert_eq!(
+                first.inlines,
+                [Inline::text("Before cached after")],
+                "{field}"
+            );
+            assert_eq!(second.inlines, [Inline::text("Other paragraph")], "{field}");
+            assert!(
+                warnings.seen.contains("docx_field_degraded"),
+                "{field}: {:?}",
+                warnings.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn page_region_complex_and_simple_fields_do_not_promote_nested_markup() {
+        let xml = r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p>
+<w:fldSimple w:instr="PAGE"><w:r><w:rPr><w:b/></w:rPr><w:fldChar w:fldCharType="begin"/><w:instrText>DATE</w:instrText>
+<w:fldChar w:fldCharType="separate"/><w:t>First</w:t><w:fldChar w:fldCharType="end"/></w:r></w:fldSimple>
+<w:r><w:t xml:space="preserve"> + </w:t><w:fldChar w:fldCharType="begin"/><w:instrText>DATE</w:instrText>
+<w:fldChar w:fldCharType="separate"/></w:r><w:fldSimple w:instr="PAGE"><w:r><w:t>Second</w:t></w:r></w:fldSimple>
+<w:r><w:fldChar w:fldCharType="end"/><w:t xml:space="preserve"> + </w:t></w:r>
+<w:fldSimple w:instr="NUMPAGES" w:fldLock="1"><w:r><w:t>Third</w:t></w:r></w:fldSimple>
+<w:fldSimple w:instr="DATE"><w:fldSimple w:instr="PAGE"><w:r><w:rPr><w:i/></w:rPr>
+<w:t xml:space="preserve"> fourth</w:t></w:r></w:fldSimple></w:fldSimple>
+</w:p></w:hdr>"#;
+        let mut warnings = WarningSink::default();
+        let region = parse_page_region_xml(xml, &mut warnings).expect("header should import");
+        let PageRegionBlock::Paragraph(paragraph) = &region.blocks[0];
+        let first = Inline {
+            marks: vec![InlineMark::Bold],
+            ..Inline::text("First")
+        };
+        let fourth = Inline {
+            marks: vec![InlineMark::Italic],
+            ..Inline::text(" fourth")
+        };
+        assert_eq!(
+            paragraph.inlines,
+            [first, Inline::text(" + Second + Third"), fourth]
+        );
+        assert!(warnings.seen.contains("docx_field_degraded"));
+    }
+
+    #[test]
     fn imports_synthetic_docx_header_footer_text_and_page_fields() {
         let bytes = synthetic_docx_with_parts(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
@@ -10394,6 +11045,102 @@ mod tests {
     }
 
     #[test]
+    fn recognizes_only_generated_contents_styles_and_preserves_ambiguous_rows() {
+        let long = "ñ".repeat(word_core::MAX_TABLE_OF_CONTENTS_ENTRY_TEXT_CHARS + 1);
+        let xml = format!(
+            r##"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+<w:p><w:pPr><w:pStyle w:val="900WordTOCtitle"/></w:pPr><w:r><w:t>Index</w:t></w:r></w:p>
+<w:p><w:pPr><w:pStyle w:val="900WordTOCentry3"/></w:pPr><w:hyperlink w:anchor="deep"><w:r><w:t>Deep</w:t></w:r><w:r><w:t xml:space="preserve"> dive</w:t></w:r></w:hyperlink></w:p>
+<w:p><w:pPr><w:pStyle w:val="Heading3"/></w:pPr><w:bookmarkStart w:id="1" w:name="deep"/><w:r><w:t>Deep dive</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>
+<w:p><w:pPr><w:pStyle w:val="TOC1"/></w:pPr><w:hyperlink w:anchor="deep"><w:r><w:t>Other suite</w:t></w:r></w:hyperlink></w:p>
+<w:p><w:pPr><w:pStyle w:val="900WordTOCentry4"/></w:pPr><w:hyperlink w:anchor="deep"><w:r><w:t>Other level</w:t></w:r></w:hyperlink></w:p>
+<w:p><w:pPr><w:pStyle w:val="900WordTOCentry2"/></w:pPr><w:r><w:t>No link</w:t></w:r></w:p>
+<w:p><w:pPr><w:pStyle w:val="900WordTOCentry2"/></w:pPr><w:hyperlink w:anchor="bad name"><w:r><w:t>Invalid</w:t></w:r></w:hyperlink></w:p>
+<w:p><w:pPr><w:pStyle w:val="900WordTOCentry2"/></w:pPr><w:hyperlink w:anchor="deep"><w:r><w:t>Two</w:t></w:r></w:hyperlink><w:hyperlink w:anchor="other"><w:r><w:t> links</w:t></w:r></w:hyperlink></w:p>
+<w:p><w:pPr><w:pStyle w:val="900WordTOCentry1"/></w:pPr><w:hyperlink w:anchor="deep"><w:r><w:t>{long}</w:t></w:r></w:hyperlink></w:p>
+<w:p><w:pPr><w:pStyle w:val="900WordTOCtitle"/></w:pPr><w:ins w:id="2" w:author="Generated"><w:r><w:t>Tracked</w:t></w:r></w:ins></w:p>
+</w:body></w:document>"##
+        );
+        let document = read_docx_bytes(&synthetic_docx(&xml, None, None)).unwrap();
+        let blocks = &document.sections[0].blocks;
+        let Block::TableOfContents(toc) = &blocks[0] else {
+            panic!("rewritten styles must restore the generated contents");
+        };
+        assert_eq!(toc.title, "Index");
+        assert_eq!(toc.entries.len(), 1);
+        assert_eq!(toc.entries[0].level, 3);
+        assert_eq!(toc.entries[0].text, "Deep dive");
+        assert_eq!(toc.entries[0].target_bookmark_id, "deep");
+        let visible = blocks[2..]
+            .iter()
+            .map(|block| match block {
+                Block::Paragraph(p) => inline_text(&p.inlines),
+                _ => panic!("ambiguous row must stay visible"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            visible,
+            [
+                "Other suite",
+                "Other level",
+                "No link",
+                "Invalid",
+                "Two links",
+                &long,
+                "Tracked"
+            ]
+        );
+        assert!(
+            matches!(blocks.last(), Some(Block::Paragraph(p)) if p.inlines[0].tracked_change.is_some())
+        );
+    }
+
+    #[test]
+    fn preserves_edited_contents_layout_and_recognizes_materialized_writer_defaults() {
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+<w:p><w:pPr><w:pStyle w:val="900WordTOCtitle"/><w:spacing w:before="120" w:after="80"/></w:pPr><w:r><w:t>Index</w:t></w:r></w:p>
+<w:p><w:pPr><w:pStyle w:val="900WordTOCentry2"/><w:spacing w:before="0" w:after="40"/><w:ind w:start="360"/></w:pPr><w:hyperlink w:anchor="deep"><w:r><w:t>Entry</w:t></w:r></w:hyperlink></w:p>
+<w:p><w:pPr><w:pStyle w:val="900WordTOCtitle"/><w:jc w:val="right"/></w:pPr><w:r><w:t>Edited title</w:t></w:r></w:p>
+<w:p><w:pPr><w:pStyle w:val="900WordTOCentry2"/><w:spacing w:before="0" w:after="40"/><w:ind w:start="361"/></w:pPr><w:hyperlink w:anchor="deep"><w:r><w:t>Edited row</w:t></w:r></w:hyperlink></w:p>
+<w:p><w:pPr><w:pStyle w:val="900WordTOCentry1"/></w:pPr><w:hyperlink w:anchor="deep"><w:r><w:t>Next row</w:t></w:r></w:hyperlink></w:p>
+</w:body></w:document>"#;
+        let document = read_docx_bytes(&synthetic_docx(xml, None, None)).unwrap();
+        let [Block::TableOfContents(toc), Block::Paragraph(title), Block::Paragraph(row), Block::Paragraph(next)] =
+            document.sections[0].blocks.as_slice()
+        else {
+            panic!("edited content must remain visible")
+        };
+        assert_eq!(toc.title, "Index");
+        assert_eq!(toc.entries[0].level, 2);
+        assert_eq!(title.format.alignment, Some(ParagraphAlignment::Right));
+        assert_eq!(row.inlines[0].link.as_deref(), Some("#deep"));
+        assert!(row.format.indent_start_mm.is_some());
+        assert_eq!(next.inlines[0].link.as_deref(), Some("#deep"));
+        assert_eq!(inline_text(&next.inlines), "Next row");
+    }
+
+    #[test]
+    fn excess_contents_entries_never_invent_another_title() {
+        let rows = r#"<w:p><w:pPr><w:pStyle w:val="900WordTOCentry1"/></w:pPr><w:hyperlink w:anchor="deep"><w:r><w:t>Row</w:t></w:r></w:hyperlink></w:p>"#
+            .repeat(word_core::MAX_TABLE_OF_CONTENTS_ENTRIES + 2);
+        let xml = format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+<w:p><w:pPr><w:pStyle w:val="900WordTOCtitle"/></w:pPr><w:r><w:t>Index</w:t></w:r></w:p>{rows}
+</w:body></w:document>"#
+        );
+        let document = read_docx_bytes(&synthetic_docx(&xml, None, None)).unwrap();
+        let [Block::TableOfContents(toc), Block::Paragraph(first), Block::Paragraph(second)] =
+            document.sections[0].blocks.as_slice()
+        else {
+            panic!("excess rows must remain paragraphs")
+        };
+        assert_eq!(toc.entries.len(), word_core::MAX_TABLE_OF_CONTENTS_ENTRIES);
+        for row in [first, second] {
+            assert_eq!(row.inlines[0].link.as_deref(), Some("#deep"));
+        }
+    }
+
+    #[test]
     fn imports_generated_toc_style_without_internal_link_as_visible_paragraph() {
         let bytes = synthetic_docx(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
@@ -10445,28 +11192,174 @@ mod tests {
     }
 
     #[test]
-    fn exports_and_imports_table_column_width_grid_hints() {
+    fn exports_and_imports_fixed_table_widths_and_cell_presentation() {
         let mut document = Document::new_untitled();
-        document.sections[0].blocks = vec![Block::Table(Table {
-            column_widths: vec![250, 750],
-            rows: vec![TableRow {
-                cells: vec![table_cell_with_text("A1"), table_cell_with_text("B1")],
-            }],
-        })];
+        let mut colored_cell = table_cell_with_text("A1");
+        colored_cell.presentation = TableCellPresentation {
+            background_color: Some("#dbeafe".to_string()),
+            text_alignment: Some(ParagraphAlignment::Center),
+            border: TableCellBorder::Hidden,
+        };
+        let table = Table {
+            column_widths: vec![250, 250, 500],
+            rows: vec![
+                TableRow {
+                    cells: vec![
+                        colored_cell,
+                        table_cell_with_text("B1"),
+                        table_cell_with_text("C1"),
+                    ],
+                },
+                TableRow {
+                    cells: vec![
+                        table_cell_with_text("A2"),
+                        table_cell_with_text("B2"),
+                        table_cell_with_text("C2"),
+                    ],
+                },
+            ],
+        };
+        document.sections[0].blocks = vec![Block::Table(table.clone())];
 
         let bytes = write_docx_bytes(&document).expect("docx should write table widths");
         validate_docx_package(&bytes, PackageLimits::default()).expect("written package validates");
         let document_xml = read_zip_text_part(&bytes, DOCUMENT_XML);
 
         assert!(document_xml
-            .contains(r#"<w:tblGrid><w:gridCol w:w="2500"/><w:gridCol w:w="7500"/></w:tblGrid>"#));
+            .contains(r#"<w:tblW w:w="9072" w:type="dxa"/><w:tblLayout w:type="fixed"/>"#));
+        assert!(document_xml.contains(r#"<w:tblGrid><w:gridCol w:w="2268"/><w:gridCol w:w="2268"/><w:gridCol w:w="4536"/></w:tblGrid>"#));
+        assert_eq!(
+            document_xml
+                .matches(r#"<w:tcW w:w="2268" w:type="dxa"/>"#)
+                .count(),
+            4
+        );
+        assert_eq!(
+            document_xml
+                .matches(r#"<w:tcW w:w="4536" w:type="dxa"/>"#)
+                .count(),
+            2
+        );
+        assert!(document_xml.contains(r#"<w:shd w:val="clear" w:fill="DBEAFE"/>"#));
+        assert!(document_xml.contains(r#"<w:jc w:val="center"/>"#));
         assert!(!document_xml.contains("word900:column-widths"));
 
         let parsed = read_docx_bytes(&bytes).expect("written package should import");
-        let Block::Table(table) = &parsed.sections[0].blocks[0] else {
+        let Block::Table(reopened) = &parsed.sections[0].blocks[0] else {
             panic!("table should round-trip through docx converter");
         };
-        assert_eq!(table.column_widths, vec![250, 750]);
+        assert_eq!(reopened, &table);
+    }
+
+    #[test]
+    fn fixed_table_proportions_survive_repeated_exports_on_ordinary_and_narrow_pages() {
+        let narrow_page = PageSetup {
+            width_mm: 51,
+            ..PageSetup::default()
+        };
+        for (page, widths, preferred_width, cell_width) in [
+            (
+                PageSetup::default(),
+                vec![333, 333, 334],
+                r#"<w:tblW w:w="9072" w:type="dxa"/>"#,
+                r#"<w:tcW w:w="3021" w:type="dxa"/>"#,
+            ),
+            (
+                narrow_page.clone(),
+                vec![333, 333, 334],
+                r#"<w:tblW w:w="5000" w:type="pct"/>"#,
+                r#"<w:tcW w:w="1665" w:type="pct"/>"#,
+            ),
+            (
+                PageSetup::default(),
+                vec![50, 950],
+                r#"<w:tblW w:w="9072" w:type="dxa"/>"#,
+                r#"<w:tcW w:w="454" w:type="dxa"/>"#,
+            ),
+            (
+                narrow_page,
+                vec![50, 950],
+                r#"<w:tblW w:w="5000" w:type="pct"/>"#,
+                r#"<w:tcW w:w="250" w:type="pct"/>"#,
+            ),
+        ] {
+            let mut document = Document::new_untitled();
+            document.sections[0].page = page;
+            document.sections[0].blocks = vec![Block::Table(Table {
+                column_widths: widths.clone(),
+                rows: vec![TableRow {
+                    cells: ["A", "B", "C"]
+                        .into_iter()
+                        .take(widths.len())
+                        .map(table_cell_with_text)
+                        .collect(),
+                }],
+            })];
+
+            for _ in 0..3 {
+                let bytes = write_docx_bytes(&document).expect("fixed table should export");
+                let xml = read_zip_text_part(&bytes, DOCUMENT_XML);
+                assert!(xml.contains(preferred_width));
+                assert!(xml.contains(cell_width));
+                document = read_docx_bytes(&bytes).expect("fixed table should import");
+                let Block::Table(table) = &document.sections[0].blocks[0] else {
+                    panic!("table should round-trip");
+                };
+                assert_eq!(table.column_widths, widths);
+            }
+        }
+    }
+
+    #[test]
+    fn reexports_actual_docx_grid_after_an_external_resize() {
+        let rows = r#"<w:tr>
+            <w:tc><w:tcPr><w:tcW w:w="2268" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc>
+            <w:tc><w:tcPr><w:tcW w:w="2268" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc>
+            <w:tc><w:tcPr><w:tcW w:w="4536" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>C</w:t></w:r></w:p></w:tc>
+        </w:tr>"#;
+        let xml = format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+                <w:tbl><w:tblPr><w:tblW w:w="9072" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr>
+                <w:tblGrid><w:gridCol w:w="656"/><w:gridCol w:w="1199"/><w:gridCol w:w="3217"/></w:tblGrid>
+                {rows}</w:tbl>
+            </w:body></w:document>"#
+        );
+        let document = read_docx_bytes(&synthetic_docx(&xml, None, None))
+            .expect("external table should import");
+        let Block::Table(table) = &document.sections[0].blocks[0] else {
+            panic!("expected a table");
+        };
+        assert_eq!(table.column_widths, vec![129, 237, 634]);
+
+        let output = write_docx_bytes(&document).expect("resized table should re-export");
+        let reopened = read_docx_bytes(&output).expect("re-exported table should import");
+        assert_eq!(reopened.sections[0].blocks, document.sections[0].blocks);
+    }
+
+    #[test]
+    fn exports_auto_table_widths_without_usable_proportions() {
+        for (widths, row_lengths) in [
+            (vec![], vec![2]),
+            (vec![49, 951], vec![2]),
+            (vec![250, 750], vec![2, 1]),
+        ] {
+            let mut document = Document::new_untitled();
+            document.sections[0].blocks = vec![Block::Table(Table {
+                column_widths: widths,
+                rows: row_lengths
+                    .into_iter()
+                    .map(|length| TableRow {
+                        cells: (0..length).map(|_| table_cell_with_text("Cell")).collect(),
+                    })
+                    .collect(),
+            })];
+            let bytes = write_docx_bytes(&document).expect("auto table should export");
+            let xml = read_zip_text_part(&bytes, DOCUMENT_XML);
+            assert!(xml.contains(r#"<w:tblW w:w="0" w:type="auto"/>"#));
+            assert!(xml.contains(r#"<w:tcW w:w="0" w:type="auto"/>"#));
+            assert!(!xml.contains("<w:tblLayout"));
+            assert!(!xml.contains("<w:tblGrid"));
+        }
     }
 
     #[test]
@@ -11621,11 +12514,98 @@ mod tests {
     }
 
     #[test]
+    fn preserves_docx_image_alignment_with_non_layout_word_and_libreoffice_properties() {
+        for (case, paragraph_properties, run_properties, expected) in [
+            (
+                "word-proofing-marker",
+                "",
+                "<w:rPr><w:noProof/></w:rPr>",
+                ImageAlignment::Center,
+            ),
+            (
+                "libreoffice-empty-properties",
+                r#"<w:pStyle w:val="Normal"/><w:bidi w:val="0"/><w:rPr/>"#,
+                "<w:rPr/>",
+                ImageAlignment::Center,
+            ),
+            (
+                "paired-empty-properties",
+                "<w:rPr></w:rPr>",
+                "<w:rPr></w:rPr>",
+                ImageAlignment::Center,
+            ),
+            (
+                "active-bidi",
+                r#"<w:bidi w:val="1"/>"#,
+                "<w:rPr><w:noProof/></w:rPr>",
+                ImageAlignment::Inline,
+            ),
+            (
+                "implicit-active-bidi",
+                "<w:bidi/>",
+                "<w:rPr/>",
+                ImageAlignment::Inline,
+            ),
+            (
+                "unknown-bidi-value",
+                r#"<w:bidi w:val="unknown"/>"#,
+                "<w:rPr/>",
+                ImageAlignment::Inline,
+            ),
+            (
+                "rich-paragraph-mark",
+                "<w:rPr><w:i/></w:rPr>",
+                "<w:rPr/>",
+                ImageAlignment::Inline,
+            ),
+            (
+                "proofing-with-visible-formatting",
+                "",
+                "<w:rPr><w:noProof/><w:b/></w:rPr>",
+                ImageAlignment::Inline,
+            ),
+            (
+                "proofing-with-unsupported-formatting",
+                "",
+                r#"<w:rPr><w:noProof/><w:position w:val="6"/></w:rPr>"#,
+                ImageAlignment::Inline,
+            ),
+            (
+                "nonempty-proofing-marker",
+                "",
+                "<w:rPr><w:noProof><w:b/></w:noProof></w:rPr>",
+                ImageAlignment::Inline,
+            ),
+        ] {
+            let bytes = synthetic_docx_with_binary_parts(
+                &format!(
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+<w:body><w:p><w:pPr><w:jc w:val="center"/>{paragraph_properties}</w:pPr><w:r>{run_properties}<w:drawing><wp:inline><a:graphic><a:graphicData><a:blip r:embed="rImg1"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p></w:body></w:document>"#
+                ),
+                Some(
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/>
+</Relationships>"#,
+                ),
+                None,
+                &[],
+                &[("word/media/image1.png", SAMPLE_PNG)],
+            );
+
+            let document = read_docx_bytes(&bytes).expect("image paragraph should import");
+            let [Block::Image(image)] = document.sections[0].blocks.as_slice() else {
+                panic!("a single image block expected for {case}");
+            };
+            assert_eq!(image.presentation.alignment, expected, "{case}");
+        }
+    }
+
+    #[test]
     fn keeps_mixed_text_image_alignment_off_image_metadata() {
         for (case, paragraph_xml, expected_image_index, expected_block_count) in [
             (
                 "mixed-text",
-                r#"<w:p><w:pPr><w:jc w:val="right"/></w:pPr><w:r><w:t>Before</w:t></w:r><w:r><w:drawing><wp:inline><a:graphic><a:graphicData><a:blip r:embed="rImg1"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r><w:r><w:t>After</w:t></w:r></w:p>"#,
+                r#"<w:p><w:pPr><w:jc w:val="right"/></w:pPr><w:r><w:t>Before</w:t></w:r><w:r><w:rPr><w:noProof/></w:rPr><w:drawing><wp:inline><a:graphic><a:graphicData><a:blip r:embed="rImg1"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r><w:r><w:t>After</w:t></w:r></w:p>"#,
                 1_usize,
                 3_usize,
             ),
@@ -11783,6 +12763,58 @@ mod tests {
             image.presentation.caption.as_deref(),
             Some("Safe generated caption")
         );
+    }
+
+    #[test]
+    fn accepts_the_renamed_caption_with_only_the_generated_layout() {
+        for (properties, attaches) in [
+            ("", true),
+            (
+                r#"<w:bidi w:val="0"/><w:spacing w:before="80" w:after="120"/><w:jc w:val="center"/><w:rPr></w:rPr>"#,
+                true,
+            ),
+            (
+                r#"<w:bidi w:val="1"/><w:spacing w:before="80" w:after="120"/><w:jc w:val="center"/><w:rPr></w:rPr>"#,
+                false,
+            ),
+            (r#"<w:jc w:val="center"/>"#, false),
+            (
+                r#"<w:spacing w:before="80" w:after="120"/><w:jc w:val="center"/>"#,
+                true,
+            ),
+            (
+                r#"<w:spacing w:before="81" w:after="120"/><w:jc w:val="center"/>"#,
+                false,
+            ),
+            (r#"<w:jc w:val="right"/>"#, false),
+        ] {
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><w:body>
+<w:p><w:r><w:drawing><wp:inline><a:graphic><a:graphicData><a:blip r:embed="rImg1"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>
+<w:p><w:pPr><w:pStyle w:val="900Wordimagecaption"/>{properties}</w:pPr><w:r><w:rPr></w:rPr><w:t>Figure A</w:t></w:r></w:p>
+</w:body></w:document>"#
+            );
+            let bytes = synthetic_docx_with_binary_parts(
+                &xml,
+                Some(
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/></Relationships>"#,
+                ),
+                None,
+                &[],
+                &[("word/media/image1.png", SAMPLE_PNG)],
+            );
+            let document = read_docx_bytes(&bytes).unwrap();
+            let blocks = &document.sections[0].blocks;
+            let Block::Image(image) = &blocks[0] else {
+                panic!("missing image")
+            };
+            assert_eq!(
+                image.presentation.caption.as_deref(),
+                attaches.then_some("Figure A"),
+                "{properties}"
+            );
+            assert_eq!(blocks.len(), if attaches { 1 } else { 2 });
+        }
     }
 
     #[test]

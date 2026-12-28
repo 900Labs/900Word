@@ -17,3 +17,4 @@ word-core = { path = "../word-core" }
 word-docx = { path = "../word-docx" }
 word-export = { path = "../word-export" }
 word-odf = { path = "../word-odf" }
+zip.workspace = true

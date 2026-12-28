@@ -31,6 +31,13 @@ const PAGE_LAYOUT_STYLE: &str = "900w-page-layout";
 const MASTER_PAGE_STYLE: &str = "Standard";
 const MAX_IMAGE_DIMENSION: u32 = 16384;
 const MAX_IMAGE_PIXELS: u64 = 64_000_000;
+const MAX_BOOKMARK_ID_BYTES: usize = 64;
+// For generated compact JSON, an allowed label character takes at most four
+// UTF-8 bytes and the bookmark ID is ASCII. The XML attribute is decoded first.
+const MAX_TOC_ENTRIES_JSON_BYTES: usize = 2 + word_core::MAX_TABLE_OF_CONTENTS_ENTRIES
+    * (r#"{"level":0,"text":"","target_bookmark_id":""},"#.len()
+        + word_core::MAX_TABLE_OF_CONTENTS_ENTRY_TEXT_CHARS * 4
+        + MAX_BOOKMARK_ID_BYTES);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PackageLimits {
@@ -4149,41 +4156,37 @@ fn sanitize_toc_title(value: &str) -> String {
 }
 
 fn parse_toc_entries_metadata(value: &str) -> Option<Vec<TableOfContentsEntry>> {
-    if value.len() > 16 * 1024 {
+    if value.len() > MAX_TOC_ENTRIES_JSON_BYTES {
         return None;
     }
-    let entries = serde_json::from_str::<Vec<TableOfContentsEntry>>(value).ok()?;
-    if entries.len() > word_core::MAX_TABLE_OF_CONTENTS_ENTRIES {
-        return None;
+    let json_whitespace = [' ', '\t', '\n', '\r'];
+    let mut remaining = value.trim_matches(json_whitespace).strip_prefix('[')?;
+    let mut entries = Vec::new();
+    if remaining.trim_start_matches(json_whitespace) == "]" {
+        return Some(entries);
     }
-    let mut safe_entries = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let text = sanitize_toc_entry_text(&entry.text)?;
-        if !(1..=3).contains(&entry.level) {
+
+    for _ in 0..word_core::MAX_TABLE_OF_CONTENTS_ENTRIES {
+        let mut stream = serde_json::Deserializer::from_str(remaining).into_iter();
+        let mut entry: TableOfContentsEntry = stream.next()?.ok()?;
+        if !(1..=3).contains(&entry.level)
+            || entry.text.is_empty()
+            || entry.text.trim() != entry.text
+            || entry.text.chars().count() > word_core::MAX_TABLE_OF_CONTENTS_ENTRY_TEXT_CHARS
+            || entry.text.chars().any(|ch| ch.is_control())
+        {
             return None;
         }
-        let target_bookmark_id = sanitize_bookmark_id(&entry.target_bookmark_id)?;
-        safe_entries.push(TableOfContentsEntry {
-            level: entry.level,
-            text,
-            target_bookmark_id,
-        });
-    }
-    Some(safe_entries)
-}
+        entry.target_bookmark_id = sanitize_bookmark_id(&entry.target_bookmark_id)?;
+        entries.push(entry);
 
-fn sanitize_toc_entry_text(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed != value {
-        return None;
+        let tail = remaining[stream.byte_offset()..].trim_start_matches(json_whitespace);
+        if tail == "]" {
+            return Some(entries);
+        }
+        remaining = tail.strip_prefix(',')?;
     }
-    if trimmed.chars().count() > word_core::MAX_TABLE_OF_CONTENTS_ENTRY_TEXT_CHARS {
-        return None;
-    }
-    if trimmed.chars().any(|ch| ch.is_control()) {
-        return None;
-    }
-    Some(trimmed.to_string())
+    None
 }
 
 fn visible_table_of_contents_matches_metadata(
@@ -4191,43 +4194,34 @@ fn visible_table_of_contents_matches_metadata(
     entries: &[TableOfContentsEntry],
     inlines: &[Inline],
 ) -> bool {
-    let visible = inlines
+    let mut visible = inlines
         .iter()
-        .flat_map(|inline| {
-            let link = inline.link.clone();
-            inline.text.chars().map(move |ch| (ch, link.clone()))
-        })
-        .collect::<Vec<_>>();
-    let visible_text = visible.iter().map(|(ch, _)| *ch).collect::<String>();
-    let mut expected = title.trim().to_string();
-    let mut linked_ranges = Vec::new();
-
-    for entry in entries {
-        expected.push('\n');
-        for _ in 1..entry.level.clamp(1, 3) {
-            expected.push_str("  ");
-        }
-        let start = expected.chars().count();
-        expected.push_str(&entry.text);
-        let end = expected.chars().count();
-        linked_ranges.push((start, end, format!("#{}", entry.target_bookmark_id)));
-    }
-
-    if visible_text != expected {
+        .flat_map(|inline| inline.text.chars().map(|ch| (ch, inline.link.as_deref())));
+    if !title
+        .trim()
+        .chars()
+        .all(|ch| visible.next() == Some((ch, None)))
+    {
         return false;
     }
 
-    for (index, (_, link)) in visible.iter().enumerate() {
-        let expected_link = linked_ranges
-            .iter()
-            .find(|(start, end, _)| *start <= index && index < *end)
-            .map(|(_, _, target)| target.as_str());
-        if link.as_deref() != expected_link {
+    for entry in entries {
+        let prefix = ["\n", "\n  ", "\n    "][usize::from(entry.level.clamp(1, 3) - 1)];
+        if !prefix.chars().all(|ch| visible.next() == Some((ch, None))) {
+            return false;
+        }
+        if !entry.text.chars().all(|ch| {
+            visible.next().is_some_and(|(visible_ch, link)| {
+                ch == visible_ch
+                    && link.and_then(|href| href.strip_prefix('#'))
+                        == Some(entry.target_bookmark_id.as_str())
+            })
+        }) {
             return false;
         }
     }
 
-    true
+    visible.next().is_none()
 }
 
 fn sanitize_bookmark_id(value: &str) -> Option<String> {
@@ -4237,7 +4231,7 @@ fn sanitize_bookmark_id(value: &str) -> Option<String> {
     if !first.is_ascii_alphabetic() {
         return None;
     }
-    if trimmed.len() > 64 {
+    if trimmed.len() > MAX_BOOKMARK_ID_BYTES {
         return None;
     }
     if chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') {
@@ -6554,6 +6548,47 @@ mod tests {
     }
 
     #[test]
+    fn large_generated_table_of_contents_round_trips_within_model_limits() {
+        for (case, entry_count, label) in [
+            ("ASCII labels", 100, "A".repeat(130)),
+            (
+                "maximum Unicode labels",
+                word_core::MAX_TABLE_OF_CONTENTS_ENTRIES,
+                "🧪".repeat(word_core::MAX_TABLE_OF_CONTENTS_ENTRY_TEXT_CHARS),
+            ),
+        ] {
+            let entries = (0..entry_count)
+                .map(|index| TableOfContentsEntry {
+                    level: (index % 3 + 1) as u8,
+                    text: label.clone(),
+                    target_bookmark_id: format!("bm-{index:04}-{}", "x".repeat(56)),
+                })
+                .collect::<Vec<_>>();
+            assert!(serde_json::to_string(&entries).unwrap().len() > 16 * 1024);
+            let toc = TableOfContents::new(entries);
+            let mut document = Document::new_untitled();
+            document.sections[0].blocks = std::iter::once(Block::TableOfContents(toc.clone()))
+                .chain(toc.entries.iter().map(|entry| {
+                    Block::Heading(Heading {
+                        bookmark_id: Some(entry.target_bookmark_id.clone()),
+                        level: entry.level,
+                        inlines: vec![Inline::text(&entry.text)],
+                    })
+                }))
+                .collect();
+
+            let bytes = write_odt_bytes(&document).expect("bounded TOC can be saved");
+            let parsed = read_odt_bytes(&bytes).expect("bounded TOC document reopens");
+            let Block::TableOfContents(reopened) = &parsed.sections[0].blocks[0] else {
+                panic!("{case} should reopen as a contents block");
+            };
+            assert_eq!(reopened.entries.len(), entry_count, "{case}");
+            assert!(reopened == &toc, "{case} changed on reopen");
+            assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        }
+    }
+
+    #[test]
     fn mismatched_table_of_contents_metadata_imports_as_visible_text() {
         let hidden_entries =
             escape_xml(r#"[{"level":1,"text":"Hidden payload","target_bookmark_id":"bm-hidden"}]"#);
@@ -6589,6 +6624,76 @@ mod tests {
             .collect::<String>();
         assert!(visible_text.contains("Visible heading"));
         assert!(!visible_text.contains("Hidden payload"));
+    }
+
+    #[test]
+    fn table_of_contents_metadata_requires_matching_visible_links_and_a_bounded_json_array() {
+        let entry = TableOfContentsEntry {
+            level: 1,
+            text: "Visible heading".to_string(),
+            target_bookmark_id: "bm-visible".to_string(),
+        };
+        let entries = serde_json::to_string(&[&entry]).unwrap();
+        let malformed = format!("{},]", entries.trim_end_matches(']'));
+        let excessive_count =
+            serde_json::to_string(&vec![&entry; word_core::MAX_TABLE_OF_CONTENTS_ENTRIES + 1])
+                .unwrap();
+        assert!(excessive_count.len() < MAX_TOC_ENTRIES_JSON_BYTES);
+        let oversized = format!("{}{entries}", " ".repeat(MAX_TOC_ENTRIES_JSON_BYTES));
+
+        for (case, json, link, should_recognize) in [
+            ("matching split link", entries.as_str(), "#bm-visible", true),
+            ("wrong target", entries.as_str(), "#bm-different", false),
+            ("trailing comma", malformed.as_str(), "#bm-visible", false),
+            (
+                "too many entries",
+                excessive_count.as_str(),
+                "#bm-visible",
+                false,
+            ),
+            ("oversized JSON", oversized.as_str(), "#bm-visible", false),
+        ] {
+            let body = format!(
+                r#"<text:p xmlns:xlink="http://www.w3.org/1999/xlink" text:style-name="900w-toc" word900:block-type="table-of-contents" word900:toc-title="Contents" word900:toc-entries="{}">Contents<text:line-break/><text:a xlink:href="{link}">Visible<text:span> heading</text:span></text:a></text:p>"#,
+                escape_xml(json)
+            );
+            let parsed =
+                read_odt_bytes(&test_package_with_text_body(&body)).expect("package parses");
+            if should_recognize {
+                assert!(parsed.warnings.is_empty(), "{case}");
+                assert!(
+                    matches!(
+                        &parsed.sections[0].blocks[0],
+                        Block::TableOfContents(toc) if toc.entries == [entry.clone()]
+                    ),
+                    "{case}"
+                );
+                continue;
+            }
+            assert!(
+                parsed
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.code == "odt_unsupported_toc_metadata"),
+                "{case}"
+            );
+            let Block::Paragraph(paragraph) = &parsed.sections[0].blocks[0] else {
+                panic!("{case} should import as a paragraph");
+            };
+            let visible_text = paragraph
+                .inlines
+                .iter()
+                .map(|inline| inline.text.as_str())
+                .collect::<String>();
+            assert_eq!(visible_text, "Contents\nVisible heading", "{case}");
+            assert!(
+                paragraph
+                    .inlines
+                    .iter()
+                    .any(|inline| inline.link.as_deref() == Some(link)),
+                "{case}"
+            );
+        }
     }
 
     #[test]
