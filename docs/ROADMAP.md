@@ -738,4 +738,4 @@ Merged after v0.1.0. See the [hardening record](sprints/sprint-077-security-hard
 
 ## Sprint 082 — Windows runtime, file selection and keyboard access
 
-[Platform acceptance](sprints/sprint-082-windows-acceptance.md) covers Windows startup, Ctrl+P routing, print cancellation and failed saves, plus GTK file selection and native keyboard accessibility. Development continues with hosted Windows checks and repeatable Linux resource limits. Hands-on Windows testing, older physical hardware and Windows and macOS signing are deferred.
+[Platform acceptance](sprints/sprint-082-windows-acceptance.md) covers Windows startup, Ctrl+P routing, print cancellation and failed saves, plus AppKit and GTK file selection, native keyboard accessibility and a [Word save-back diagnostic](COMPATIBILITY_TESTING.md#sprint-082-word-diagnostic). Development continues with hosted Windows checks and repeatable Linux resource limits. Hands-on Windows testing, older physical hardware and Windows and macOS signing are deferred.

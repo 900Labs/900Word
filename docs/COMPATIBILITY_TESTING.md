@@ -107,4 +107,15 @@ HTML is export-only in 900Word. The default HTML conversion produced ODF Text We
 
 Microsoft Word 16.118.1 on macOS 27.3 opened a fresh generated DOCX read-only. The object model confirmed a 3 × 3 table, one footnote with the expected body, one comment with its exact text and anchor, and two revisions. The original file stayed byte-identical.
 
-Word Save As timed out without producing a verified copy. The staged input is excluded from save-back evidence. In a separate control, 900Word reopened the original DOCX and its own ODT conversion. The table, comment, note, caption, revisions and footer fields survived. The original reader incorrectly marked a plain separator as inserted. Closing a body span now ends its revision context. A fresh conversion and reopen preserved the two revisions with a plain separator and no warnings. Existing files that explicitly mark the wrong text still need review. Keep Word save-back, visual review and the full interactive matrix open.
+After the automated Save As attempt timed out, Word’s native Save As dialog wrote a separate DOCX in the updated format. The input checksum remained unchanged. The copy had a different checksum and passed ZIP integrity checks. The 900Word codecs at `3890ce72ef` reopened that copy and converted it to ODT.
+
+| Feature | What came back from Word |
+| --- | --- |
+| Structure | All three headings and bookmarks, the nested list and all nine cells in order. The contents title and three entries became ordinary text. |
+| Table and image | Cell fills and alignment, identical PNG bytes, alt text and scale survived. Column proportions changed from 250/250/500 to 129/237/634. The image lost centering and the caption became a separate paragraph. |
+| Review | The footnote, anchored comment body and state, insertion, deletion and untracked separator survived. DOCX import warned about reduced comment content and inline metadata. |
+| Footer | Word rewrote `PAGE` as a complex field. 900Word imported its cached number as text. `NUMPAGES` and `DATE` remained live. |
+
+The subsequent native ODT reopen preserved the two revisions and plain separator without further warnings. It retained the losses already present after DOCX import. This checks one generated copy. Visual layout, repair prompts, PDF output and the full interactive matrix remain open.
+
+A separate control converted the original DOCX directly to ODT. It exposed a reader bug that marked a plain separator as inserted. Closing a body span now ends its revision context. A fresh conversion and reopen preserved both revisions with a plain separator and no warnings. Existing files that explicitly mark the wrong text still need review.

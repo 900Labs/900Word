@@ -8,10 +8,10 @@
   const state = () => invoke('get_document_file_state');
   const text = 'Sample 李明';
   const times = {};
-  async function until(description, check) {
+  async function until(description, check, timeoutMs = 4500) {
     const start = performance.now();
     while (!await check()) {
-      if (performance.now() - start > 4500) throw new Error(description);
+      if (performance.now() - start > timeoutMs) throw new Error(description);
       await new Promise(resolve => setTimeout(resolve, 16));
     }
   }
@@ -95,6 +95,39 @@
     await until('redo lost after native chooser cancellation', () => idle() && editor()?.querySelector('strong,b')?.textContent === text);
     await emit('probe-result', { ok: true, canceledNativePickers: canceled, draftUnchanged: true, undoRedoPreserved: true });
   }
+  async function testNativeSelection() {
+    shortcut('s', true);
+    await until('native Save As did not persist the generated draft', async () => {
+      const file = await state();
+      return window.probeSelectedPicker === 'save' && idle() && file.has_current_path && !file.dirty;
+    }, 125000);
+    const readBlocks = async () => (await invoke('get_document_state')).sections[0].blocks;
+    const saved = JSON.stringify(await readBlocks());
+
+    editor().focus();
+    const selection = document.getSelection();
+    selection.selectAllChildren(editor().firstElementChild);
+    selection.collapseToEnd();
+    document.execCommand('insertText', false, ' pending edit');
+    await until('in-memory edit did not become dirty', async () => {
+      return editor().textContent === `${text} pending edit` && (await state()).dirty;
+    });
+
+    shortcut('o');
+    await until('native Open did not reach the draft decision', () => {
+      return window.probeSelectedPicker === 'open' && $('.draft-dialog[open]');
+    }, 125000);
+    if (editor().textContent !== `${text} pending edit`) throw new Error('Open changed the draft before its decision');
+    $('.draft-dialog button[value="discard"]').click();
+    await until('native Open did not restore the expected saved draft', async () => {
+      const file = await state();
+      return idle() && file.has_current_path && !file.dirty && editor()?.querySelector('strong,b')?.textContent === text;
+    });
+    if (editor().textContent !== text || JSON.stringify(await readBlocks()) !== saved) {
+      throw new Error('reopened document blocks differ from the saved model');
+    }
+    await emit('probe-result', { ok: true, selectedNativePickers: ['save', 'open'], draftDecision: 'discard', savedBlocksRestored: true });
+  }
   try {
     await until('initial mount', () => idle() && $('.primary-start-action') && editor());
     $('.primary-start-action').click();
@@ -121,6 +154,10 @@
     }
     if (window.probeNativeDialogs) {
       await testNativeDialogs();
+      return;
+    }
+    if (window.probeNativeSelection) {
+      await testNativeSelection();
       return;
     }
     for (const action of ['probe-close', 'probe-quit']) {

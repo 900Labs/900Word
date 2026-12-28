@@ -96,3 +96,28 @@ One debug run of `native_workflow` used `WORD_MEASURE_IDLE=1` in a Debian contai
 | 610 ms | 98 ms | 218 ms | 17 ms | 17 ms |
 
 Timings include polling and temporary chooser responses. The sample is a small generated draft. A physical-device performance budget still requires representative documents, repeated runs and a specified device per [ADR 012](adr/012-platform-performance-budget.md).
+
+## Sprint 082 cross-platform acceptance — 28 December 2026
+
+The [Sprint 082 report](sprints/sprint-082-windows-acceptance.md) describes the checks and fixes. The integrated revision was `3890ce72ef6be42a2763368c002ac94d8b30adcb`. All document checks used generated samples.
+
+| Environment | Result | Limits |
+| --- | --- | --- |
+| [Windows Server 2025 x64](https://github.com/900Labs/900Word/actions/runs/52278254506), WebView2 158.0.4370.61 | 396 Rust tests, generated editing, file protection and two visible print previews canceled with UI Automation. Both pages showed the expected text at print time and preserved the edited draft. | Hosted runner with synthetic shortcut. Physical Ctrl+P, older runtime fallback, Windows file pickers, visual layout and printer output remain open. |
+| macOS 27.3 arm64 | 414 Rust tests and 223 frontend tests. The clean candidate gate, strict all-target Clippy, native editing, Quit, chooser cancellation and both print sheets passed. Cargo Deny passed, Cargo audit reported nine permitted warnings and npm reported zero vulnerabilities. | Vite warned about the 538,858-byte JavaScript chunk within the project size budget. OS session termination remains unqualified. |
+| Debian 12 arm64, GTK 3.24.38 and WebKitGTK 2.50.6 | 413 Rust tests, 223 frontend tests, Svelte checks, TypeScript lint and a clean frontend build. Native editing, four chooser actions and repeat print cancellation passed on Xvfb. | GTK emitted a widget-realization warning during scripted Open. The isolated print run lacked a system bus. Both workflows completed with their content checks. |
+| [Word 16.118.1 for Mac](COMPATIBILITY_TESTING.md#sprint-082-word-diagnostic) | Opened a generated DOCX, saved a distinct updated copy and checked its reimport and native ODT conversion. | Documented structural and layout changes. The interactive suite matrix is still open. |
+
+The additional supervised macOS [native selection test](QUALITY_GATE.md) ran with the same frontend in a disposable app bundle. Save As and Open accepted the generated path. After discarding an intervening test edit the saved model matched and an independent decode confirmed bold text. CI runs only the cancellation case for those AppKit sheets.
+
+### Accessibility and constrained Linux runs
+
+On the same frontend at `458cc81715` the [AT-SPI check](ACCESSIBILITY.md#sprint-082-native-linux-checks) passed with AT-SPI 2.46.0. Mounted Chromium 151 and WebKit 26.5 checks used simulated IPC. Physical input methods and spoken output remain open.
+
+Three debug workflow runs used one CPU, 1 GiB RAM and no swap. Median time to ready was 727 ms, median page load was 247 ms and the median of the three idle memory medians was 326.6 MiB. The highest peak was 446.3 MiB. No out-of-memory events occurred.
+
+| Median input to dirty | Save | Reopen | PDF warning |
+| ---: | ---: | ---: | ---: |
+| 27 ms | 24 ms | 18 ms | 73 ms |
+
+Memory includes the display server, D-Bus and WebKit processes. Timings include polling and substitute picker responses on a small generated document. These checks cannot establish performance on an older physical machine. Signing for Windows and macOS, hands-on Windows checks and physical older hardware are deferred.

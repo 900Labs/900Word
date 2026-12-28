@@ -5,13 +5,13 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, WebviewWindow};
 
 #[derive(Clone, Copy)]
-enum Picker {
+pub(super) enum Picker {
     Open,
     Save,
 }
 
 impl Picker {
-    fn class_name(self) -> &'static str {
+    pub(super) fn class_name(self) -> &'static str {
         match self {
             Self::Open => "NSOpenPanel",
             Self::Save => "NSSavePanel",
@@ -56,6 +56,21 @@ fn cancel_choosers(app: &AppHandle) -> Result<(), String> {
 }
 
 fn inspect_sheet(window: &WebviewWindow, picker: Picker, cancel: bool) -> Result<bool, String> {
+    with_visible_picker(window, picker, move |panel| {
+        if cancel {
+            // SAFETY: This visible panel belongs to our test window. The nil sender
+            // invokes Cancel without selecting a file or inspecting the panel's content.
+            unsafe { panel.cancel(None) };
+        }
+    })
+    .map(|result| result.is_some())
+}
+
+pub(super) fn with_visible_picker<T: Send + 'static>(
+    window: &WebviewWindow,
+    picker: Picker,
+    action: impl FnOnce(&NSSavePanel) -> T + Send + 'static,
+) -> Result<Option<T>, String> {
     let (observed, receive) = mpsc::channel();
     window
         .with_webview(move |webview| {
@@ -69,12 +84,7 @@ fn inspect_sheet(window: &WebviewWindow, picker: Picker, cancel: bool) -> Result
                 .filter(|panel| {
                     panel.downcast_ref::<NSOpenPanel>().is_some() == matches!(picker, Picker::Open)
                 });
-            if let Some(panel) = panel.filter(|_| cancel) {
-                // SAFETY: This visible panel belongs to our test window. The nil sender
-                // invokes Cancel without selecting a file or inspecting the panel's content.
-                unsafe { panel.cancel(None) };
-            }
-            let _ = observed.send(panel.is_some());
+            let _ = observed.send(panel.map(action));
         })
         .map_err(|error| error.to_string())?;
     receive

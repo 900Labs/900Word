@@ -16,15 +16,18 @@ The [print probe](../../apps/desktop/src-tauri/examples/native_print/probe.js) v
 
 The [hosted Windows run](https://github.com/900Labs/900Word/actions/runs/52277551403) at `9d90f9200e` passed native editing, the three save cases, shortcut routing tests and two WebView2 print cancellations. The Windows Server 2025 runner reported WebView2 158.0.4370.61, the expected “Generated sheet one” and “Generated sheet two” at print time, two dismissals and a preserved dirty draft. This closes the automated dialog acceptance for F-014. The second shortcut was synthetic. A physical keyboard check, visual layout review and printer output are outside this result.
 
+The [integrated job](https://github.com/900Labs/900Word/actions/runs/52278254506) at `3890ce72ef` repeated both native workflows and passed 396 Windows workspace tests. See [the evidence ledger](../RELEASE_EVIDENCE.md) for all three platforms.
+
 ## File selection and keyboard access
 
+- The [supervised macOS check](../../apps/desktop/src-tauri/examples/native_workflow/native_selection.rs) saved and reopened one generated ODT through AppKit. After a later edit, the draft remained intact until Discard. The saved blocks matched and the ODT reader confirmed the bold text. When AppKit restored Documents instead of the temporary folder, the first attempt was canceled. The [reproduction steps](../QUALITY_GATE.md) now include verifying the exact directory.
 - The [Linux chooser test](../../scripts/check-linux-choosers.py) canceled native Save As and Open, preserved Undo and Redo and saved and reopened a bold ODT in a private folder. The Rust check also decoded the written bytes. GTK intermittently logged a widget-realization warning during scripted Open. The completed runs verified the reopened content.
 - The [accessibility check](../../scripts/check-linux-accessibility.py) found that reverse Tab could leave the draft choices and Escape could drop a collapsed caret. The corrected build passed focus, reverse and forward navigation, caret and selection checks through AT-SPI. See [accessibility](../ACCESSIBILITY.md) for reproduction.
 - The Windows and Linux automated checks exercise the platform WebViews. Their synthetic keyboard events cannot establish physical keyboard or input method behavior. A live screen-reader session remains separate from the AT-SPI checks.
 
 ## ODT review boundaries
 
-A [generated compatibility check](../COMPATIBILITY_TESTING.md#sprint-082-word-diagnostic) found that plain text after an ODT body span could inherit an insertion or deletion. The reader now closes the corresponding revision with the span. The regression test checks both an unmarked separator and an unmarked suffix. A fresh DOCX → ODT → reopen control retained the two expected revisions without including the space. Word save-back remains unverified.
+A [generated compatibility check](../COMPATIBILITY_TESTING.md#sprint-082-word-diagnostic) found that plain text after an ODT body span could inherit an insertion or deletion. The reader now closes the corresponding revision with the span. The regression test checks both an unmarked separator and an unmarked suffix. A fresh DOCX → ODT → reopen control retained the two expected revisions without including the space. The [Word Save As copy](../COMPATIBILITY_TESTING.md#sprint-082-word-diagnostic) also retained both changes, the comment, note, PNG and all nine cells. The contents and caption became ordinary text, the image alignment and column widths changed, and the page number became static.
 
 ## Follow-up
 

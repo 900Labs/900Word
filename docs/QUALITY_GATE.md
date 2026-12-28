@@ -59,6 +59,12 @@ The example embeds the current frontend, substitutes temporary chooser results, 
 
 On macOS, append `-- --quit-test` to the Cargo command for two isolated AppKit termination cases. Append `-- --dialogs-test` separately to cancel the real Open and Save As sheets. Both use generated drafts. The earlier `-- --preview` diagnostic checks only the initial print request.
 
+For a supervised macOS check, append `-- --selection-test` instead. It refuses to run when `CI` is set. Allow up to two minutes per sheet and wait for the terminal to show the generated folder before responding.
+
+1. In Save As, verify the displayed folder matches the temporary `native-chooser` directory. AppKit can restore a previous folder. Use Shift+Command+G with the printed path if needed. Leave `Untitled Document.odt` unchanged and click Save.
+2. In Open, verify the same directory and select the file just created. Cancel on any unexpected prompt or location. The test only accepts this generated file.
+3. The probe adds an unsaved edit between the two actions, verifies the draft decision and discards only that test edit. Require `savedBlocksRestored` and the independent ODT decoding check for bold text.
+
 For a diagnostic pause at the blank editor, set `WORD_MEASURE_IDLE=1` when running the standard workflow. The native process prints the beginning and end of a two-second interval for external memory sampling. Its elapsed times measure the test harness and include polling.
 
 ### Native print cancellation
