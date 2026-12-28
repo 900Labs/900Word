@@ -715,3 +715,57 @@ Status: complete.
 - Finalize the `v0.1.0` source-release notes for GitHub release use while keeping binary installers, notarization, package provenance, automatic updates, broad office-suite compatibility claims, cloud sync, collaboration, plugin runtime, telemetry, accounts, and full encryption out of scope.
 - Correct the release evidence flow so tagged source files contain validation boundaries and templates, while concrete commit SHA, tag target, CI run, release workflow run, source archive checksum, and SBOM artifact evidence live in GitHub release notes or a later evidence update after those values exist.
 - Keep the sprint docs/process-only with no app code, workflow code, generated artifacts, private paths, local machine names, personal names, screenshots, or binary-package claims.
+
+## Sprint 077 — Security hardening
+
+Merged after v0.1.0. See the [hardening record](sprints/sprint-077-security-hardening-audit.md) for archive limits, export sanitization and editor synchronization.
+
+## Sprint 078 — Writing workflow
+
+[Implementation and local checks](sprints/sprint-078-writing-workflow.md) cover editor startup, draft protection, save limits, recovery status and dependencies. Sprint 081 extends this guard to normal AppKit termination.
+
+## Sprint 079 — Document integrity
+
+[Implementation and local checks](sprints/sprint-079-document-integrity.md) cover atomic editing, original text ranges, bounded format preservation and image import. Keep external conversion limits visible.
+
+## Sprint 080 — Output and source qualification
+
+[Output checks](sprints/sprint-080-output-qualification.md) cover constrained PDF layout, export warnings, printing and accessibility. Hosted checks, manual application and device coverage and publication are distinct milestones. See the [evidence ledger](RELEASE_EVIDENCE.md).
+
+## Sprint 081 — Native quit, printing and cross-platform acceptance
+
+[Implementation and local checks](sprints/sprint-081-native-acceptance.md) extend the draft guard to AppKit termination, release print previews on cancellation, and test fresh output from the menu and shortcut. The native editing workflow now has macOS, Linux and Windows CI jobs. The [evidence ledger](RELEASE_EVIDENCE.md) distinguishes actual dialog runs, target checks and remaining device work.
+
+## Sprint 082 — Windows runtime, file selection and keyboard access
+
+[Platform acceptance](sprints/sprint-082-windows-acceptance.md) covers Windows startup, Ctrl+P routing, print cancellation and failed saves, plus AppKit and GTK file selection, native keyboard accessibility and a [Word save-back diagnostic](COMPATIBILITY_TESTING.md#sprint-082-word-diagnostic). Development continues with hosted Windows checks and repeatable Linux resource limits. Hands-on Windows testing, older physical hardware and Windows and macOS signing are deferred.
+
+## Sprint 083 — Document compatibility and round-trip fidelity
+
+[DOCX round trips](sprints/sprint-083-document-fidelity.md) cover live page fields, generated contents, picture captions and alignment, and explicit column proportions after an office application saves a copy. [The sample checks](COMPATIBILITY_TESTING.md#sprint-083-docx-save-back) also cover conversion to native ODT and back to DOCX. Sprint 084 follows up on visible nested numbering and formatted dates.
+
+## Sprint 084 — Nested numbering, formatted dates and image proportions
+
+[The illustrated and photographic reports](sprints/sprint-084-numbering-dates-images.md) exercise two levels of numbering, four numeric date formats and proportional inline images. [Word and Writer checks](COMPATIBILITY_TESTING.md#sprint-084-visual-check) cover both the rendered page and a native conversion of the saved copies. Sprint 085 follows the same reports through Writer’s ODT save path.
+
+## Sprint 085 — Multi-page reports and LibreOffice Writer
+
+[Multi-page reports](sprints/sprint-085-multipage-writer.md) keep distinct first, even and regular headers and footers, explicit breaks and custom paper dimensions. [Writer and Word checks](COMPATIBILITY_TESTING.md#sprint-085-multi-page-check) compare generated originals with saved copies and 900Word re-exports. Sprint 086 follows up on the picture, table and note losses observed in these copies.
+
+## Sprint 086 — Writer ODT fidelity and everyday editing
+
+[The illustrated survey](sprints/sprint-086-writer-usability.md) combines two pictures, a table with unequal columns, a footnote and an endnote. [Writer checks](COMPATIBILITY_TESTING.md#sprint-086-writer-odt-check) compare visible pages and editable content. Desktop checks cover first launch, common file actions, typing, formatting, finding text, adding and revising notes, inserting and removing page breaks, and the minimum window size.
+
+Next, prioritize the parts of a document that can look correct while losing editing behavior. Start with Writer contents links and review history. Test edited copies and a second save before extending support to other layouts.
+
+## Sprint 087 — Editing, contents and revision history
+
+[Contents and history](sprints/sprint-087-editing-writer.md) make a heading index editable and an earlier in-session draft restorable. The [Writer matrix](COMPATIBILITY_TESTING.md#sprint-087-contents-and-review) now checks whether a recipient can follow the same links and independently accept or reject a proposed text edit. The editor restores focus for the next keystroke after Undo, Redo and review.
+
+## Sprint 088 — Recorded transfers and Writer Update Index
+
+[Recorded transfers](sprints/sprint-088-review-index.md) keep pasted paragraph breaks reviewable across native saves, distinguish text moves from copies, and expose plain-text preview in Edit and Home. Writer’s recalculated links can reopen as editable entries. Next candidates are richer standard ODF revision exchange, longer multilingual input sessions, and Writer’s page numbers and review rendering.
+
+## Sprint 089 — Source release readiness
+
+The [v0.2.0 candidate](sprints/sprint-089-release-readiness.md) aligns the visible version, tests the source archive and records the [release checks](RELEASE_EVIDENCE.md#sprint-089-source-candidate). Review the Linux dependency risks before tagging. Follow up on desktop framework updates, richer revision exchange and physical input testing. Binary distribution remains a separate decision.

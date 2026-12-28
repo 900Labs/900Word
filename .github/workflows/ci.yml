@@ -16,6 +16,80 @@ permissions:
   contents: read
 
 jobs:
+  windows:
+    uses: ./.github/workflows/windows-acceptance.yml
+
+  native-workflow:
+    name: Native editing workflow / ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macOS
+            # The Arm pool timed out without a runner. Keep the same native checks on Intel.
+            runner: macos-15-intel
+          - platform: Linux
+            runner: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux dependencies for Tauri and Xvfb
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            at-spi2-core \
+            gir1.2-atspi-2.0 \
+            python3-gi \
+            libglib2.0-bin \
+            dbus \
+            xauth \
+            xdotool \
+            xvfb
+      - run: npm ci
+      - run: npm run build
+      - name: Edit, protect, save and reopen generated documents
+        if: runner.os != 'Linux'
+        run: cargo run --locked -p nine-hundred-word --features tauri/custom-protocol --example native_workflow
+      - name: Edit, protect, save and reopen generated documents under Xvfb
+        if: runner.os == 'Linux'
+        run: dbus-run-session -- xvfb-run -a cargo run --locked -p nine-hundred-word --features tauri/custom-protocol --example native_workflow
+      - name: Verify the macOS termination callback signature and duplicate guard
+        if: runner.os == 'macOS'
+        run: cargo test --locked -p nine-hundred-word --features tauri/custom-protocol --lib macos_termination
+      - name: Protect drafts during AppKit termination
+        if: runner.os == 'macOS'
+        run: cargo run --locked -p nine-hundred-word --features tauri/custom-protocol --example native_workflow -- --quit-test
+      - name: Check and cancel native print sheets
+        if: runner.os == 'macOS'
+        run: cargo run --locked -p nine-hundred-word --features tauri/custom-protocol --example native_print
+      - name: Cancel native Open and Save As sheets
+        if: runner.os == 'macOS'
+        run: cargo run --locked -p nine-hundred-word --features tauri/custom-protocol --example native_workflow -- --dialogs-test
+      - name: Check and cancel GTK print dialogs
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked -p nine-hundred-word --features tauri/custom-protocol --example native_print
+          python3 scripts/check-linux-print.py target/debug/examples/native_print
+      - name: Check native GTK file selection and keyboard focus through AT-SPI
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked -p nine-hundred-word --features tauri/custom-protocol --example native_choosers --bin nine-hundred-word
+          python3 scripts/check-linux-choosers.py target/debug/examples/native_choosers
+          /usr/bin/python3 scripts/check-linux-accessibility.py target/debug/nine-hundred-word
+
   quality-gate:
     name: Quality Gate
     runs-on: ubuntu-22.04
@@ -76,6 +150,9 @@ jobs:
       - name: Generate SBOM
         run: npm run sbom
 
+      - name: Check release tags and dependency inventory
+        run: node --test scripts/release.test.mjs
+
       - name: Performance smoke
         run: npm run smoke:performance
 
@@ -83,13 +160,13 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Rust check
-        run: cargo check --workspace
+        run: cargo check --workspace --locked
 
       - name: Rust tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Rust clippy
-        run: cargo clippy --workspace -- -D warnings
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
 
       - name: Install cargo security tools
         run: cargo install cargo-audit cargo-deny --locked
@@ -105,6 +182,12 @@ jobs:
 
       - name: Public release source scan
         run: ./scripts/verify-public-release.sh
+
+      - name: Check committed source archive and both checksums
+        run: |
+          version=$(node -p "require('./package.json').version")
+          bash scripts/build-source-release.sh "v$version" "$RUNNER_TEMP/900word-source-check"
+          cmp target/sbom/900word-sbom.json "$RUNNER_TEMP/900word-source-check/900word-sbom.json"
 
   frontend:
     name: Frontend / Node ${{ matrix.node }}
@@ -166,4 +249,4 @@ jobs:
             librsvg2-dev
 
       - name: Rust check on minimum supported Rust version
-        run: cargo check --workspace
+        run: cargo check --workspace --locked

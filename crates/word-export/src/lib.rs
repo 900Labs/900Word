@@ -3,11 +3,13 @@ use thiserror::Error;
 use word_core::{
     collect_ordered_note_references, sanitize_table_cell_background_color,
     sanitize_table_column_widths, validate_note_reference, AssetRef, Block, Document, Heading,
-    ImageAlignment, ImageBlock, Inline, InlineMark, NoteKind, PageField, PageRegion,
-    PageRegionBlock, PageSetup, Paragraph, ParagraphAlignment, ParagraphFormat, Section, Style,
-    StyleKind, TableCellBorder, TableCellPresentation, TableOfContents,
+    ImageAlignment, ImageBlock, Inline, InlineMark, ListBlock, ListItem, NoteKind, PageField,
+    PageRegion, PageRegionBlock, PageSetup, Paragraph, ParagraphAlignment, ParagraphFormat,
+    Section, Style, StyleKind, TableCellBorder, TableCellPresentation, TableOfContents,
 };
 
+// DOCX can import nine levels. Native ODT and the editor support eight.
+const MAX_EXPORTED_LIST_LEVEL: u8 = 9;
 const POINTS_PER_MM: f32 = 72.0 / 25.4;
 const PDF_FONT_SIZE: f32 = 11.0;
 const PDF_REGION_FONT_SIZE: f32 = 9.0;
@@ -26,7 +28,7 @@ const PDF_FIGURE_BASE_HEIGHT: f32 = 72.0;
 const PDF_FIGURE_MIN_HEIGHT: f32 = 48.0;
 const PDF_FIGURE_GAP_POINTS: f32 = 4.0;
 const PDF_FIGURE_IMAGE_TEXT_GAP_POINTS: f32 = 4.0;
-const PDF_TEXT_WIDTH_FACTOR: f32 = 0.52;
+const PDF_MAX_ENCODING_WARNING_EXAMPLES: usize = 16;
 const PDF_MAX_LINK_ANNOTATIONS_PER_DOCUMENT: usize = 512;
 const PDF_MAX_LINK_ANNOTATIONS_PER_PAGE: usize = 64;
 const PDF_MAX_URI_BYTES: usize = 2048;
@@ -36,9 +38,6 @@ const PDF_MAX_JPEG_DIMENSION: u32 = 8192;
 const PDF_MAX_JPEG_PIXELS: u64 = 20_000_000;
 const HTML_MAX_EMBEDDED_IMAGES_PER_DOCUMENT: usize = 32;
 const HTML_MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
-const PDF_PAGE_NUMBER_TOKEN: &str = "\u{e000}page-number\u{e001}";
-const PDF_PAGE_COUNT_TOKEN: &str = "\u{e000}page-count\u{e001}";
-const PDF_DATE_TOKEN: &str = "\u{e000}date\u{e001}";
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ExportError {
@@ -46,6 +45,11 @@ pub enum ExportError {
     EmptyDocument,
     #[error("PDF page range is invalid")]
     InvalidPdfPageRange,
+    #[error("PDF {element} does not fit in section {section}. Enlarge the page, reduce its margins or shorten the content.")]
+    PdfLayout {
+        section: usize,
+        element: &'static str,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -57,6 +61,19 @@ pub struct PdfExportOptions {
 pub struct PdfPageRange {
     pub start: usize,
     pub end: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PdfEncodingWarning {
+    pub example: char,
+    pub count: usize,
+}
+
+#[derive(Debug)]
+pub struct PdfExportResult {
+    pub bytes: Vec<u8>,
+    pub encoding_warnings: Vec<PdfEncodingWarning>,
+    pub encoding_replacement_count: usize,
 }
 
 pub fn export_txt(document: &Document) -> Result<String, ExportError> {
@@ -86,13 +103,13 @@ pub fn export_print_html(document: &Document) -> Result<String, ExportError> {
 }
 
 pub fn export_basic_pdf(document: &Document) -> Result<Vec<u8>, ExportError> {
-    export_pdf_with_options(document, PdfExportOptions::default())
+    export_pdf_with_options(document, PdfExportOptions::default()).map(|result| result.bytes)
 }
 
 pub fn export_pdf_with_options(
     document: &Document,
     options: PdfExportOptions,
-) -> Result<Vec<u8>, ExportError> {
+) -> Result<PdfExportResult, ExportError> {
     if document.sections.is_empty() {
         return Err(ExportError::EmptyDocument);
     }
@@ -123,6 +140,7 @@ struct PdfLinkedText {
 #[derive(Debug, Clone)]
 struct PdfLinkedRun {
     text: String,
+    page_field: Option<PageField>,
     target: Option<PdfLinkTarget>,
     destinations: Vec<PdfDestinationId>,
 }
@@ -130,6 +148,7 @@ struct PdfLinkedRun {
 #[derive(Debug, Clone)]
 struct PdfLinkedLine {
     text: String,
+    page_fields: Vec<(usize, PageField)>,
     links: Vec<PdfLineLink>,
     destinations: Vec<PdfLineDestination>,
 }
@@ -150,6 +169,7 @@ struct PdfLineDestination {
 #[derive(Debug, Clone)]
 struct PdfLinkedChar {
     ch: char,
+    page_field: Option<PageField>,
     target: Option<PdfLinkTarget>,
     destinations: Vec<PdfDestinationId>,
 }
@@ -241,10 +261,6 @@ impl PdfLinkedText {
         self.push_run(text, None);
     }
 
-    fn push_uri(&mut self, text: &str, uri: &str) {
-        self.push_link(text, PdfLinkTarget::Uri(uri.to_string()));
-    }
-
     fn push_destination_link(&mut self, text: &str, destination_id: PdfDestinationId) {
         self.push_link(text, PdfLinkTarget::Destination(destination_id));
     }
@@ -265,6 +281,7 @@ impl PdfLinkedText {
         for run in &other.runs {
             self.push_run_with_destinations(
                 &run.text,
+                run.page_field,
                 run.target.clone(),
                 run.destinations.clone(),
             );
@@ -280,6 +297,7 @@ impl PdfLinkedText {
     fn push_run_with_destinations(
         &mut self,
         text: &str,
+        page_field: Option<PageField>,
         target: Option<PdfLinkTarget>,
         mut destinations: Vec<PdfDestinationId>,
     ) {
@@ -289,16 +307,18 @@ impl PdfLinkedText {
         }
         let mut pending = self.take_pending_destinations();
         pending.append(&mut destinations);
-        if let Some(last) = self
-            .runs
-            .last_mut()
-            .filter(|run| run.target == target && pending.is_empty())
-        {
+        if let Some(last) = self.runs.last_mut().filter(|run| {
+            run.target == target
+                && pending.is_empty()
+                && run.page_field.is_none()
+                && page_field.is_none()
+        }) {
             last.text.push_str(text);
             return;
         }
         self.runs.push(PdfLinkedRun {
             text: text.to_string(),
+            page_field,
             target,
             destinations: pending,
         });
@@ -374,23 +394,12 @@ impl PdfLinkedText {
     }
 
     fn push_run(&mut self, text: &str, target: Option<PdfLinkTarget>) {
-        if text.is_empty() {
-            return;
-        }
-        let pending = self.take_pending_destinations();
-        if let Some(last) = self
-            .runs
-            .last_mut()
-            .filter(|run| run.target == target && pending.is_empty())
-        {
-            last.text.push_str(text);
-            return;
-        }
-        self.runs.push(PdfLinkedRun {
-            text: text.to_string(),
-            target,
-            destinations: pending,
-        });
+        self.push_run_with_destinations(text, None, target, Vec::new());
+    }
+
+    fn push_page_field(&mut self, field: PageField, target: Option<PdfLinkTarget>) {
+        // Store a single proportional digit as a placeholder and carry the field separately.
+        self.push_run_with_destinations("0", Some(field), target, Vec::new());
     }
 
     fn to_chars(&self) -> Vec<PdfLinkedChar> {
@@ -399,6 +408,7 @@ impl PdfLinkedText {
             for (index, ch) in run.text.chars().enumerate() {
                 chars.push(PdfLinkedChar {
                     ch,
+                    page_field: run.page_field,
                     target: run.target.clone(),
                     destinations: if index == 0 {
                         run.destinations.clone()
@@ -416,7 +426,12 @@ impl PdfLinkedText {
         for linked_char in chars {
             let mut text = String::new();
             text.push(linked_char.ch);
-            linked.push_run_with_destinations(&text, linked_char.target, linked_char.destinations);
+            linked.push_run_with_destinations(
+                &text,
+                linked_char.page_field,
+                linked_char.target,
+                linked_char.destinations,
+            );
         }
         linked
     }
@@ -469,6 +484,14 @@ enum PdfPageBodyItem {
 }
 
 impl PdfPageBodyItem {
+    fn element(&self) -> &'static str {
+        match self {
+            Self::TextLine(_) => "body text",
+            Self::TableRow(_) => "table row",
+            Self::Figure(_) => "figure",
+        }
+    }
+
     fn height(&self) -> f32 {
         match self {
             PdfPageBodyItem::TextLine(_) => PDF_LEADING,
@@ -523,7 +546,6 @@ struct PdfPageRenderContext<'a> {
 }
 
 struct PdfDestinationCollectionContext<'a> {
-    document: &'a Document,
     page: &'a PdfPage,
     total_pages: usize,
     margin_left: f32,
@@ -534,189 +556,222 @@ struct PdfDestinationCollectionContext<'a> {
 struct PdfPage {
     page_number: usize,
     section_index: usize,
-    section_page_number: usize,
     page_setup: PageSetup,
+    body_top: f32,
+    body_bottom: f32,
+    header_lines: Vec<PdfLinkedLine>,
+    footer_lines: Vec<PdfLinkedLine>,
     body_items: Vec<PdfPageBodyItem>,
 }
 
 fn paginate_pdf(document: &Document) -> Result<Vec<PdfPage>, ExportError> {
-    if document.sections.is_empty() {
-        return Err(ExportError::EmptyDocument);
-    }
-
     let flow = pdf_flow_items(document)?;
-    let mut pages: Vec<PdfPage> = Vec::new();
-    let mut current_section_index = 0;
-    let mut current_body_items = Vec::new();
-    let mut current_body_height = 0.0;
+    let mut page_field_digits = 1;
+    loop {
+        let pages = paginate_pdf_flow(document, &flow, page_field_digits)?;
+        let actual_digits = pages.len().to_string().len();
+        if actual_digits <= page_field_digits {
+            return Ok(pages);
+        }
+        // Number and count fields are indivisible and reserve enough space for every digit.
+        page_field_digits = actual_digits;
+    }
+}
 
+fn paginate_pdf_flow(
+    document: &Document,
+    flow: &[PdfFlowItem],
+    page_field_digits: usize,
+) -> Result<Vec<PdfPage>, ExportError> {
+    let mut paginator = PdfPaginator {
+        document,
+        page_field_digits,
+        pages: Vec::new(),
+        current: None,
+        body_height: 0.0,
+    };
     for item in flow {
+        let section_index = match item {
+            PdfFlowItem::Text(text) => text.section_index,
+            PdfFlowItem::TableRow(row) => row.section_index,
+            PdfFlowItem::Figure(figure) => figure.section_index,
+            PdfFlowItem::PageBreak { section_index } => *section_index,
+        };
+        if paginator
+            .current
+            .as_ref()
+            .is_some_and(|page| page.section_index != section_index)
+        {
+            paginator.finish_page();
+        }
+        paginator.start_page(section_index)?;
+        let content_width = pdf_content_width(&document.sections[section_index].page);
         match item {
             PdfFlowItem::Text(text) => {
-                flush_pdf_page_if_section_changes(
-                    document,
-                    &mut pages,
-                    &mut current_section_index,
-                    &mut current_body_items,
-                    &mut current_body_height,
-                    text.section_index,
-                );
-                let page_setup = &document.sections[text.section_index].page;
-                let max_chars = pdf_wrap_char_limit(page_setup);
-                for wrapped in wrap_pdf_linked_line(&text.text, max_chars) {
-                    push_pdf_body_item(
-                        document,
-                        &mut pages,
-                        current_section_index,
-                        &mut current_body_items,
-                        &mut current_body_height,
-                        PdfPageBodyItem::TextLine(wrapped),
-                    );
+                let width = PdfTextWidth::new(content_width, PDF_FONT_SIZE, page_field_digits);
+                let lines = wrap_pdf_linked_line(&text.text, width)
+                    .ok_or_else(|| pdf_layout_error(section_index, "body text"))?;
+                for line in lines {
+                    paginator.push_body_item(section_index, PdfPageBodyItem::TextLine(line))?;
                 }
             }
             PdfFlowItem::TableRow(row) => {
-                flush_pdf_page_if_section_changes(
-                    document,
-                    &mut pages,
-                    &mut current_section_index,
-                    &mut current_body_items,
-                    &mut current_body_height,
-                    row.section_index,
-                );
-                let content_width = pdf_content_width(&document.sections[row.section_index].page);
-                let layout = layout_pdf_table_row(&row, content_width);
-                push_pdf_body_item(
-                    document,
-                    &mut pages,
-                    current_section_index,
-                    &mut current_body_items,
-                    &mut current_body_height,
-                    PdfPageBodyItem::TableRow(layout),
-                );
+                let row = layout_pdf_table_row(row, content_width, page_field_digits)
+                    .ok_or_else(|| pdf_layout_error(section_index, "table cell text"))?;
+                paginator.push_body_item(section_index, PdfPageBodyItem::TableRow(row))?;
             }
             PdfFlowItem::Figure(figure) => {
-                flush_pdf_page_if_section_changes(
-                    document,
-                    &mut pages,
-                    &mut current_section_index,
-                    &mut current_body_items,
-                    &mut current_body_height,
-                    figure.section_index,
-                );
-                let content_width =
-                    pdf_content_width(&document.sections[figure.section_index].page);
-                let layout = layout_pdf_figure(&figure, content_width);
-                push_pdf_body_item(
-                    document,
-                    &mut pages,
-                    current_section_index,
-                    &mut current_body_items,
-                    &mut current_body_height,
-                    PdfPageBodyItem::Figure(layout),
-                );
+                let figure = layout_pdf_figure(figure, content_width)
+                    .ok_or_else(|| pdf_layout_error(section_index, "figure"))?;
+                paginator.push_body_item(section_index, PdfPageBodyItem::Figure(figure))?;
             }
-            PdfFlowItem::PageBreak { section_index } => {
-                current_section_index = section_index;
-                push_pdf_page(
-                    document,
-                    &mut pages,
-                    current_section_index,
-                    std::mem::take(&mut current_body_items),
-                );
-                current_body_height = 0.0;
-            }
+            PdfFlowItem::PageBreak { .. } => paginator.finish_page(),
         }
     }
-
-    if pages.is_empty() || !current_body_items.is_empty() {
-        push_pdf_page(
-            document,
-            &mut pages,
-            current_section_index,
-            current_body_items,
-        );
-    }
-
-    Ok(pages)
+    paginator.finish_page();
+    Ok(paginator.pages)
 }
 
-fn flush_pdf_page_if_section_changes(
-    document: &Document,
-    pages: &mut Vec<PdfPage>,
-    current_section_index: &mut usize,
-    current_body_items: &mut Vec<PdfPageBodyItem>,
-    current_body_height: &mut f32,
-    next_section_index: usize,
-) {
-    if !current_body_items.is_empty() && next_section_index != *current_section_index {
-        push_pdf_page(
-            document,
-            pages,
-            *current_section_index,
-            std::mem::take(current_body_items),
-        );
-        *current_body_height = 0.0;
-    }
-    *current_section_index = next_section_index;
+struct PdfPaginator<'a> {
+    document: &'a Document,
+    page_field_digits: usize,
+    pages: Vec<PdfPage>,
+    current: Option<PdfPage>,
+    body_height: f32,
 }
 
-fn push_pdf_body_item(
-    document: &Document,
-    pages: &mut Vec<PdfPage>,
-    section_index: usize,
-    current_body_items: &mut Vec<PdfPageBodyItem>,
-    current_body_height: &mut f32,
-    item: PdfPageBodyItem,
-) {
-    let section_page_number = pages
-        .iter()
-        .filter(|page| page.section_index == section_index)
-        .count()
-        + 1;
-    let body_height = pdf_body_height_points(
-        document,
-        section_index,
-        section_page_number,
-        pages.len() + 1,
-    );
-    if item.height() > body_height {
-        for chunk in split_oversized_pdf_body_item(item, body_height) {
-            push_pdf_body_item(
-                document,
-                pages,
+impl PdfPaginator<'_> {
+    fn start_page(&mut self, section_index: usize) -> Result<&mut PdfPage, ExportError> {
+        if self.current.is_none() {
+            let page_number = self.pages.len() + 1;
+            let first_in_section = self
+                .pages
+                .last()
+                .is_none_or(|page| page.section_index != section_index);
+            let page = layout_pdf_page(
+                self.document,
                 section_index,
-                current_body_items,
-                current_body_height,
-                chunk,
-            );
+                page_number,
+                first_in_section,
+                self.page_field_digits,
+            )?;
+            return Ok(self.current.insert(page));
         }
-        return;
+        Ok(self.current.as_mut().expect("there is an open PDF page"))
     }
-    let item_height = item.height();
-    if !current_body_items.is_empty() && *current_body_height + item_height > body_height {
-        push_pdf_page(
-            document,
-            pages,
-            section_index,
-            std::mem::take(current_body_items),
-        );
-        *current_body_height = 0.0;
+
+    fn finish_page(&mut self) {
+        if let Some(page) = self.current.take() {
+            self.pages.push(page);
+            self.body_height = 0.0;
+        }
     }
-    *current_body_height += item_height;
-    current_body_items.push(item);
+
+    fn push_body_item(
+        &mut self,
+        section_index: usize,
+        item: PdfPageBodyItem,
+    ) -> Result<(), ExportError> {
+        let mut pending = vec![item];
+        while let Some(item) = pending.pop() {
+            let used_height = self.body_height;
+            let page = self.start_page(section_index)?;
+            let available_height = page.body_top - page.body_bottom;
+            let item_height = item.height();
+            if used_height + item_height <= available_height {
+                page.body_items.push(item);
+                self.body_height += item_height;
+                continue;
+            }
+            if used_height > 0.0 {
+                // The next page may have different header and footer sizes. Check its own bounds.
+                self.finish_page();
+                pending.push(item);
+                continue;
+            }
+
+            let element = item.element();
+            let mut chunks = match item {
+                PdfPageBodyItem::TableRow(row) => {
+                    split_oversized_pdf_table_row(row, available_height)
+                        .into_iter()
+                        .map(PdfPageBodyItem::TableRow)
+                        .collect::<Vec<_>>()
+                }
+                PdfPageBodyItem::Figure(figure) => {
+                    split_oversized_pdf_figure(figure, available_height)
+                        .into_iter()
+                        .map(PdfPageBodyItem::Figure)
+                        .collect()
+                }
+                PdfPageBodyItem::TextLine(_) => {
+                    return Err(pdf_layout_error(section_index, element))
+                }
+            }
+            .into_iter();
+            // Commit a fitting chunk before revisiting any remainder. An unsplittable item returns
+            // an error here rather than retrying forever on an unchanged page.
+            let first = chunks
+                .next()
+                .filter(|chunk| chunk.height() <= available_height)
+                .ok_or_else(|| pdf_layout_error(section_index, element))?;
+            let first_height = first.height();
+            page.body_items.push(first);
+            self.body_height = first_height;
+            pending.extend(chunks.rev());
+        }
+        Ok(())
+    }
 }
 
-fn split_oversized_pdf_body_item(item: PdfPageBodyItem, body_height: f32) -> Vec<PdfPageBodyItem> {
-    match item {
-        PdfPageBodyItem::TableRow(row) => split_oversized_pdf_table_row(row, body_height)
-            .into_iter()
-            .map(PdfPageBodyItem::TableRow)
-            .collect(),
-        PdfPageBodyItem::Figure(figure) => split_oversized_pdf_figure(figure, body_height)
-            .into_iter()
-            .map(PdfPageBodyItem::Figure)
-            .collect(),
-        PdfPageBodyItem::TextLine(line) => vec![PdfPageBodyItem::TextLine(line)],
+fn layout_pdf_page(
+    document: &Document,
+    section_index: usize,
+    page_number: usize,
+    first_in_section: bool,
+    page_field_digits: usize,
+) -> Result<PdfPage, ExportError> {
+    let section = &document.sections[section_index];
+    let setup = &section.page;
+    let content_width = pdf_content_width(setup);
+    if content_width <= 0.0 {
+        return Err(pdf_layout_error(section_index, "page width"));
+    }
+    let (header, footer) = section
+        .page_regions
+        .for_page_in_section(page_number, first_in_section);
+    let width = PdfTextWidth::new(content_width, PDF_REGION_FONT_SIZE, page_field_digits);
+    let header_lines = pdf_region_lines(header, document, width)
+        .ok_or_else(|| pdf_layout_error(section_index, "header text"))?;
+    let footer_lines = pdf_region_lines(footer, document, width)
+        .ok_or_else(|| pdf_layout_error(section_index, "footer text"))?;
+    let margin_top = mm_to_points(setup.margin_top_mm).max(PDF_MIN_MARGIN_POINTS);
+    let margin_bottom = mm_to_points(setup.margin_bottom_mm).max(PDF_MIN_MARGIN_POINTS);
+    let body_top = mm_to_points(setup.height_mm)
+        - margin_top
+        - pdf_region_height(header_lines.len())
+        - pdf_region_gap(header_lines.len());
+    let body_bottom =
+        margin_bottom + pdf_region_height(footer_lines.len()) + pdf_region_gap(footer_lines.len());
+    if body_top < body_bottom {
+        return Err(pdf_layout_error(section_index, "header, footer or margins"));
+    }
+    Ok(PdfPage {
+        page_number,
+        section_index,
+        page_setup: setup.clone(),
+        body_top,
+        body_bottom,
+        header_lines,
+        footer_lines,
+        body_items: Vec::new(),
+    })
+}
+
+fn pdf_layout_error(section_index: usize, element: &'static str) -> ExportError {
+    ExportError::PdfLayout {
+        section: section_index + 1,
+        element,
     }
 }
 
@@ -724,10 +779,11 @@ fn split_oversized_pdf_table_row(
     row: PdfTableRowLayout,
     body_height: f32,
 ) -> Vec<PdfTableRowLayout> {
-    let usable_text_height =
-        (body_height - PDF_TABLE_ROW_GAP_POINTS - PDF_TABLE_CELL_PADDING * 2.0)
-            .max(PDF_TABLE_LEADING);
-    let max_lines = (usable_text_height / PDF_TABLE_LEADING).floor().max(1.0) as usize;
+    let usable_text_height = body_height - PDF_TABLE_ROW_GAP_POINTS - PDF_TABLE_CELL_PADDING * 2.0;
+    let max_lines = (usable_text_height / PDF_TABLE_LEADING).floor() as usize;
+    if max_lines == 0 {
+        return Vec::new();
+    }
     let total_lines = row
         .cells
         .iter()
@@ -774,12 +830,12 @@ fn split_oversized_pdf_figure(
     mut figure: PdfFigureLayout,
     body_height: f32,
 ) -> Vec<PdfFigureLayout> {
-    let max_box_height = (body_height - PDF_FIGURE_GAP_POINTS).max(PDF_FIGURE_MIN_HEIGHT);
-    let usable_text_height = (max_box_height - PDF_FIGURE_PADDING * 2.0).max(PDF_FIGURE_LEADING);
-    let max_lines = (usable_text_height / PDF_FIGURE_LEADING).floor().max(1.0) as usize;
-    if figure.lines.len() <= max_lines && figure.box_height <= max_box_height {
-        return vec![figure];
+    let max_box_height = body_height - PDF_FIGURE_GAP_POINTS;
+    if max_box_height < PDF_FIGURE_MIN_HEIGHT {
+        return Vec::new();
     }
+    let usable_text_height = max_box_height - PDF_FIGURE_PADDING * 2.0;
+    let max_lines = (usable_text_height / PDF_FIGURE_LEADING).floor() as usize;
     if let Some(image) = figure.image.take() {
         return split_oversized_pdf_image_figure(figure, image, max_box_height);
     }
@@ -800,17 +856,6 @@ fn split_oversized_pdf_figure(
             image: None,
         });
         start = end;
-    }
-    if chunks.is_empty() {
-        let box_height = figure.box_height.min(max_box_height);
-        chunks.push(PdfFigureLayout {
-            lines: vec![String::new()],
-            alignment: figure.alignment,
-            width: figure.width,
-            box_height,
-            block_height: box_height + PDF_FIGURE_GAP_POINTS,
-            image: None,
-        });
     }
     chunks
 }
@@ -884,26 +929,6 @@ fn split_oversized_pdf_image_figure(
     chunks
 }
 
-fn push_pdf_page(
-    document: &Document,
-    pages: &mut Vec<PdfPage>,
-    section_index: usize,
-    body_items: Vec<PdfPageBodyItem>,
-) {
-    let section_page_number = pages
-        .iter()
-        .filter(|page| page.section_index == section_index)
-        .count()
-        + 1;
-    pages.push(PdfPage {
-        page_number: pages.len() + 1,
-        section_index,
-        section_page_number,
-        page_setup: document.sections[section_index].page.clone(),
-        body_items,
-    });
-}
-
 fn select_pdf_pages(
     pages: &[PdfPage],
     range: Option<PdfPageRange>,
@@ -967,12 +992,8 @@ fn push_block_pdf_items(
             for row in &table.rows {
                 let mut cells = Vec::new();
                 for cell in &row.cells {
-                    let mut cell_text = PdfLinkedText::default();
-                    for block in &cell.blocks {
-                        cell_text.append(&pdf_block_linked_text(block, document, state));
-                    }
                     cells.push(PdfProjectedTableCell {
-                        text: cell_text.trimmed(),
+                        text: pdf_table_cell_linked_text(&cell.blocks, document, state),
                         presentation: cell.presentation.clone(),
                     });
                 }
@@ -1028,6 +1049,24 @@ fn push_block_pdf_items(
     }
 }
 
+fn pdf_table_cell_linked_text(
+    blocks: &[Block],
+    document: &Document,
+    state: &mut PdfProjectionState<'_>,
+) -> PdfLinkedText {
+    let mut text = PdfLinkedText::default();
+    for (index, block) in blocks.iter().enumerate() {
+        if index > 0 {
+            // Destinations waiting for visible text must survive the separator.
+            let destinations = text.take_pending_destinations();
+            text.push_plain("\n");
+            text.pending_destinations = destinations;
+        }
+        text.append(&pdf_block_linked_text(block, document, state).trimmed());
+    }
+    text.trimmed()
+}
+
 fn pdf_block_linked_text(
     block: &Block,
     document: &Document,
@@ -1047,22 +1086,19 @@ fn pdf_block_linked_text(
             push_table_of_contents_pdf_linked_text(table_of_contents, &mut output);
         }
         Block::List(list) => {
-            let ordered = document
-                .lists
-                .get(&list.definition_id)
-                .map(|definition| definition.ordered)
-                .unwrap_or(false);
-            for (index, item) in list.items.iter().enumerate() {
-                for _ in 0..item.level {
-                    output.push_plain("  ");
+            for (item, depth, marker) in list_item_markers(list, document) {
+                // The PDF wrapper retains nonbreaking spaces and measures their glyph advances.
+                let indent = "\u{a0}\u{a0}".repeat(depth);
+                output.push_plain(&indent);
+                output.push_plain(&marker);
+                if item.blocks.is_empty() {
+                    output.push_plain("\n");
                 }
-                if ordered {
-                    output.push_plain(&(index + 1).to_string());
-                    output.push_plain(". ");
-                } else {
-                    output.push_plain("- ");
-                }
-                for block in &item.blocks {
+                for (index, block) in item.blocks.iter().enumerate() {
+                    if index > 0 {
+                        output.push_plain(&indent);
+                        output.push_plain(&"\u{a0}".repeat(marker.len()));
+                    }
                     output.append(&pdf_block_linked_text(block, document, state));
                     output.push_plain("\n");
                 }
@@ -1076,11 +1112,7 @@ fn pdf_block_linked_text(
                         output.push_plain("    ");
                     }
                     first_cell = false;
-                    let mut cell_text = PdfLinkedText::default();
-                    for block in &cell.blocks {
-                        cell_text.append(&pdf_block_linked_text(block, document, state));
-                    }
-                    output.append(&cell_text.trimmed());
+                    output.append(&pdf_table_cell_linked_text(&cell.blocks, document, state));
                 }
                 output.push_plain("\n");
             }
@@ -1108,12 +1140,6 @@ fn pdf_block_linked_text(
         Block::PageBreak => {}
     }
     output
-}
-
-fn push_inlines_pdf_text(inlines: &[Inline], document: &Document, output: &mut String) {
-    for inline in inlines {
-        output.push_str(&inline_pdf_text(inline, document));
-    }
 }
 
 fn push_inlines_pdf_linked_text(
@@ -1149,94 +1175,35 @@ fn push_inlines_pdf_linked_text(
                 continue;
             }
         }
-        let text = inline_pdf_text(inline, document);
-        match inline.link.as_deref().and_then(sanitize_pdf_link_target) {
-            Some(PdfLinkTarget::Uri(uri)) => output.push_uri(&text, &uri),
-            Some(PdfLinkTarget::Destination(destination_id)) => {
-                output.push_destination_link(&text, destination_id)
-            }
-            None => output.push_plain(&text),
-        }
+        let target = inline.link.as_deref().and_then(sanitize_pdf_link_target);
+        push_inline_pdf_text(inline, document, target, output);
     }
 }
 
-fn inline_pdf_text(inline: &Inline, document: &Document) -> String {
+fn push_inline_pdf_text(
+    inline: &Inline,
+    document: &Document,
+    target: Option<PdfLinkTarget>,
+    output: &mut PdfLinkedText,
+) {
     if let Some(reference) = inline.note_reference.as_ref() {
-        return reference.label.clone();
+        output.push_run(&reference.label, target);
+        return;
     }
     match inline.field {
-        Some(PageField::PageNumber) => PDF_PAGE_NUMBER_TOKEN.to_string(),
-        Some(PageField::PageCount) => PDF_PAGE_COUNT_TOKEN.to_string(),
-        Some(PageField::Date) => document.meta.modified_at.format("%Y-%m-%d").to_string(),
-        None => inline.text.clone(),
+        Some(field @ (PageField::PageNumber | PageField::PageCount)) => {
+            output.push_page_field(field, target);
+        }
+        Some(field) => output.push_run(&field.display_text(document.meta.modified_date()), target),
+        None => output.push_run(&inline.text, target),
     }
-}
-
-fn pdf_body_height_points(
-    document: &Document,
-    section_index: usize,
-    section_page_number: usize,
-    next_global_page_number: usize,
-) -> f32 {
-    let (top, bottom) = pdf_body_vertical_bounds(
-        document,
-        section_index,
-        section_page_number,
-        next_global_page_number,
-        1,
-    );
-    (top - bottom).max(PDF_LEADING)
-}
-
-fn pdf_body_vertical_bounds(
-    document: &Document,
-    section_index: usize,
-    section_page_number: usize,
-    page_number: usize,
-    total_pages: usize,
-) -> (f32, f32) {
-    let page_setup = &document.sections[section_index].page;
-    let page_height = mm_to_points(page_setup.height_mm);
-    let margin_top = mm_to_points(page_setup.margin_top_mm).max(PDF_MIN_MARGIN_POINTS);
-    let margin_bottom = mm_to_points(page_setup.margin_bottom_mm).max(PDF_MIN_MARGIN_POINTS);
-    let header_lines = pdf_header_lines(
-        document,
-        section_index,
-        section_page_number,
-        page_number,
-        total_pages,
-    )
-    .len();
-    let footer_lines = pdf_footer_lines(
-        document,
-        section_index,
-        section_page_number,
-        page_number,
-        total_pages,
-    )
-    .len();
-    let header_height = pdf_region_height(header_lines);
-    let footer_height = pdf_region_height(footer_lines);
-    let top = page_height - margin_top - header_height - pdf_region_gap(header_lines);
-    let bottom = margin_bottom + footer_height + pdf_region_gap(footer_lines);
-    (top, bottom)
 }
 
 fn pdf_content_width(page_setup: &PageSetup) -> f32 {
     let page_width = mm_to_points(page_setup.width_mm);
     let margin_left = mm_to_points(page_setup.margin_left_mm).max(PDF_MIN_MARGIN_POINTS);
     let margin_right = mm_to_points(page_setup.margin_right_mm).max(PDF_MIN_MARGIN_POINTS);
-    (page_width - margin_left - margin_right).max(PDF_FONT_SIZE * 20.0)
-}
-
-fn pdf_wrap_char_limit(page_setup: &PageSetup) -> usize {
-    pdf_wrap_char_limit_for_width(pdf_content_width(page_setup), PDF_FONT_SIZE, 20)
-}
-
-fn pdf_wrap_char_limit_for_width(width: f32, font_size: f32, minimum: usize) -> usize {
-    (width / (font_size * PDF_TEXT_WIDTH_FACTOR))
-        .floor()
-        .max(minimum as f32) as usize
+    page_width - margin_left - margin_right
 }
 
 fn pdf_region_height(line_count: usize) -> f32 {
@@ -1300,25 +1267,22 @@ fn push_section_regions_text(
     before_body: bool,
     output: &mut String,
 ) {
+    let regions = &section.page_regions;
     if before_body {
-        if section.page_regions.different_first_page {
-            push_region_text(
-                "First page header",
-                &section.page_regions.first_header,
-                document,
-                output,
-            );
+        if regions.different_first_page {
+            push_region_text("First page header", &regions.first_header, document, output);
         }
-        push_region_text("Header", &section.page_regions.header, document, output);
+        push_region_text("Header", &regions.header, document, output);
+        if regions.different_even_pages {
+            push_region_text("Even page header", &regions.even_header, document, output);
+        }
     } else {
-        push_region_text("Footer", &section.page_regions.footer, document, output);
-        if section.page_regions.different_first_page {
-            push_region_text(
-                "First page footer",
-                &section.page_regions.first_footer,
-                document,
-                output,
-            );
+        if regions.different_even_pages {
+            push_region_text("Even page footer", &regions.even_footer, document, output);
+        }
+        push_region_text("Footer", &regions.footer, document, output);
+        if regions.different_first_page {
+            push_region_text("First page footer", &regions.first_footer, document, output);
         }
     }
 }
@@ -1346,6 +1310,46 @@ fn push_page_region_block_text(block: &PageRegionBlock, document: &Document, out
     }
 }
 
+fn list_is_ordered(list: &ListBlock, document: &Document) -> bool {
+    document
+        .lists
+        .get(&list.definition_id)
+        .is_some_and(|definition| definition.ordered)
+}
+
+fn list_items_with_depth(items: &[ListItem]) -> impl Iterator<Item = (&ListItem, usize)> {
+    let mut ancestors = Vec::new();
+    items.iter().map(move |item| {
+        let level = item.level.clamp(1, MAX_EXPORTED_LIST_LEVEL);
+        while ancestors.last().is_some_and(|&ancestor| ancestor > level) {
+            ancestors.pop();
+        }
+        // Attach gaps to the closest real ancestor and keep all orphan items visible.
+        if ancestors.last() != Some(&level) {
+            ancestors.push(level);
+        }
+        (item, ancestors.len() - 1)
+    })
+}
+
+fn list_item_markers<'a>(
+    list: &'a ListBlock,
+    document: &Document,
+) -> impl Iterator<Item = (&'a ListItem, usize, String)> {
+    let ordered = list_is_ordered(list, document);
+    let mut counts = [0; MAX_EXPORTED_LIST_LEVEL as usize];
+    list_items_with_depth(&list.items).map(move |(item, depth)| {
+        let marker = if ordered {
+            counts[depth] += 1;
+            counts[depth + 1..].fill(0);
+            format!("{}. ", counts[depth])
+        } else {
+            "- ".to_string()
+        };
+        (item, depth, marker)
+    })
+}
+
 fn push_block_text(block: &Block, document: &Document, output: &mut String) {
     match block {
         Block::Paragraph(paragraph) => push_paragraph_text(paragraph, document, output),
@@ -1354,8 +1358,18 @@ fn push_block_text(block: &Block, document: &Document, output: &mut String) {
             push_table_of_contents_text(table_of_contents, output)
         }
         Block::List(list) => {
-            for item in &list.items {
-                for block in &item.blocks {
+            for (item, depth, marker) in list_item_markers(list, document) {
+                let indent = "  ".repeat(depth);
+                output.push_str(&indent);
+                output.push_str(&marker);
+                if item.blocks.is_empty() {
+                    output.push('\n');
+                }
+                for (index, block) in item.blocks.iter().enumerate() {
+                    if index > 0 {
+                        output.push_str(&indent);
+                        output.push_str(&" ".repeat(marker.len()));
+                    }
                     push_block_text(block, document, output);
                     output.push('\n');
                 }
@@ -1722,25 +1736,22 @@ fn push_section_regions_html(
     before_body: bool,
     output: &mut String,
 ) {
+    let regions = &section.page_regions;
     if before_body {
-        if section.page_regions.different_first_page {
-            push_region_html(
-                "first-header",
-                &section.page_regions.first_header,
-                document,
-                output,
-            );
+        if regions.different_first_page {
+            push_region_html("first-header", &regions.first_header, document, output);
         }
-        push_region_html("header", &section.page_regions.header, document, output);
+        push_region_html("header", &regions.header, document, output);
+        if regions.different_even_pages {
+            push_region_html("even-header", &regions.even_header, document, output);
+        }
     } else {
-        push_region_html("footer", &section.page_regions.footer, document, output);
-        if section.page_regions.different_first_page {
-            push_region_html(
-                "first-footer",
-                &section.page_regions.first_footer,
-                document,
-                output,
-            );
+        if regions.different_even_pages {
+            push_region_html("even-footer", &regions.even_footer, document, output);
+        }
+        push_region_html("footer", &regions.footer, document, output);
+        if regions.different_first_page {
+            push_region_html("first-footer", &regions.first_footer, document, output);
         }
     }
 }
@@ -1798,31 +1809,7 @@ fn push_block_html(
         Block::TableOfContents(table_of_contents) => {
             push_table_of_contents_html(table_of_contents, output);
         }
-        Block::List(list) => {
-            let tag = if document
-                .lists
-                .get(&list.definition_id)
-                .map(|definition| definition.ordered)
-                .unwrap_or(false)
-            {
-                "ol"
-            } else {
-                "ul"
-            };
-            output.push('<');
-            output.push_str(tag);
-            output.push('>');
-            for item in &list.items {
-                output.push_str("<li>");
-                for block in &item.blocks {
-                    push_block_html(block, document, output, embedded_image_count);
-                }
-                output.push_str("</li>");
-            }
-            output.push_str("</");
-            output.push_str(tag);
-            output.push('>');
-        }
+        Block::List(list) => push_list_html(list, document, output, embedded_image_count),
         Block::Table(table) => {
             output.push_str("<table");
             output.push_str(&table_column_widths_html_attr(table));
@@ -1879,6 +1866,47 @@ fn push_block_html(
         }
         Block::PageBreak => output.push_str("<hr data-page-break=\"true\">"),
     }
+}
+
+fn push_list_html(
+    list: &ListBlock,
+    document: &Document,
+    output: &mut String,
+    embedded_image_count: &mut usize,
+) {
+    let (open, close) = if list_is_ordered(list, document) {
+        ("<ol>", "</ol>")
+    } else {
+        ("<ul>", "</ul>")
+    };
+    output.push_str(open);
+    let mut previous_depth = None;
+    for (item, depth) in list_items_with_depth(&list.items) {
+        if let Some(previous) = previous_depth {
+            if depth > previous {
+                output.push_str(open);
+            } else {
+                for _ in depth..previous {
+                    output.push_str("</li>");
+                    output.push_str(close);
+                }
+                output.push_str("</li>");
+            }
+        }
+        output.push_str("<li>");
+        for block in &item.blocks {
+            push_block_html(block, document, output, embedded_image_count);
+        }
+        previous_depth = Some(depth);
+    }
+    if let Some(depth) = previous_depth {
+        for _ in 0..depth {
+            output.push_str("</li>");
+            output.push_str(close);
+        }
+        output.push_str("</li>");
+    }
+    output.push_str(close);
 }
 
 fn push_table_of_contents_html(table_of_contents: &TableOfContents, output: &mut String) {
@@ -2342,9 +2370,7 @@ fn inline_export_text(inline: &Inline, document: &Document) -> String {
         return reference.label.clone();
     }
     match inline.field {
-        Some(PageField::PageNumber) => "1".to_string(),
-        Some(PageField::PageCount) => "1".to_string(),
-        Some(PageField::Date) => document.meta.modified_at.format("%Y-%m-%d").to_string(),
+        Some(field) => field.display_text(document.meta.modified_date()),
         None => inline.text.clone(),
     }
 }
@@ -2419,6 +2445,10 @@ fn page_field_name(field: PageField) -> &'static str {
         PageField::PageNumber => "page-number",
         PageField::PageCount => "page-count",
         PageField::Date => "date",
+        PageField::DateMdyShort => "date-mdy-short",
+        PageField::DateMdy => "date-mdy",
+        PageField::DateDmy => "date-dmy",
+        PageField::DateIso => "date-iso",
     }
 }
 
@@ -2659,55 +2689,38 @@ fn push_export_css(document: &Document, options: HtmlExportOptions, output: &mut
     output.push_str("</style>");
 }
 
-fn wrap_pdf_line(line: &str, limit: usize) -> Vec<String> {
-    let mut chunks = Vec::new();
-    if line.trim().is_empty() {
-        chunks.push(String::new());
-        return chunks;
-    }
-    let mut current = String::new();
-    for word in line.split_whitespace() {
-        let word_len = word.chars().count();
-        if word_len > limit {
-            if !current.is_empty() {
-                chunks.push(current);
-                current = String::new();
-            }
-            let mut word_chunk = String::new();
-            for ch in word.chars() {
-                if word_chunk.chars().count() >= limit {
-                    chunks.push(word_chunk);
-                    word_chunk = String::new();
-                }
-                word_chunk.push(ch);
-            }
-            if !word_chunk.is_empty() {
-                current = word_chunk;
-            }
-        } else if current.is_empty() {
-            current.push_str(word);
-        } else if current.chars().count() + 1 + word_len <= limit {
-            current.push(' ');
-            current.push_str(word);
-        } else {
-            chunks.push(current);
-            current = word.to_string();
-        }
-    }
-    if !current.is_empty() {
-        chunks.push(current);
-    }
-    chunks
+#[derive(Clone, Copy)]
+struct PdfTextWidth {
+    available: usize,
+    page_field_digits: usize,
 }
 
-fn wrap_pdf_linked_line(line: &PdfLinkedText, limit: usize) -> Vec<PdfLinkedLine> {
-    let limit = limit.max(1);
+impl PdfTextWidth {
+    fn new(points: f32, font_size: f32, page_field_digits: usize) -> Self {
+        // Leave room for Helvetica's right side bearing overhang and rounding of text origins.
+        let available = (((points - 0.6) / font_size) * 1000.0).floor() as usize;
+        Self {
+            available,
+            page_field_digits,
+        }
+    }
+
+    fn advance(self, glyph: &PdfLinkedChar) -> usize {
+        if glyph.page_field.is_some() {
+            self.page_field_digits * pdf_glyph_advance('0')
+        } else {
+            pdf_glyph_advance(glyph.ch)
+        }
+    }
+}
+
+fn wrap_pdf_linked_line(line: &PdfLinkedText, width: PdfTextWidth) -> Option<Vec<PdfLinkedLine>> {
     let mut words: Vec<Vec<PdfLinkedChar>> = Vec::new();
     let mut current_word = Vec::new();
     let mut pending_destinations = line.pending_destinations.clone();
 
     for mut linked_char in line.to_chars() {
-        if linked_char.ch.is_whitespace() {
+        if linked_char.ch.is_whitespace() && linked_char.ch != '\u{a0}' {
             pending_destinations.extend(linked_char.destinations);
             if !current_word.is_empty() {
                 words.push(current_word);
@@ -2726,87 +2739,95 @@ fn wrap_pdf_linked_line(line: &PdfLinkedText, limit: usize) -> Vec<PdfLinkedLine
         words.push(current_word);
     }
     if words.is_empty() {
-        return vec![PdfLinkedLine {
+        return Some(vec![PdfLinkedLine {
             text: String::new(),
+            page_fields: Vec::new(),
             links: Vec::new(),
             destinations: pending_destinations
                 .into_iter()
                 .map(|id| PdfLineDestination { offset: 0, id })
                 .collect(),
-        }];
+        }]);
     }
 
     let mut lines = Vec::new();
-    let mut current = Vec::new();
+    let mut current: Vec<PdfLinkedChar> = Vec::new();
+    let mut current_width = 0;
+    let space_width = pdf_glyph_advance(' ');
     for word in words {
-        let word_len = word.len();
-        if word_len > limit {
-            if !current.is_empty() {
-                lines.push(pdf_linked_line_from_chars(current));
-                current = Vec::new();
-            }
+        let word_width = word.iter().map(|glyph| width.advance(glyph)).sum::<usize>();
+        let separator_width = if current.is_empty() { 0 } else { space_width };
+        if !current.is_empty() && current_width + separator_width + word_width > width.available {
+            lines.push(pdf_linked_line_from_chars(std::mem::take(&mut current)));
+            current_width = 0;
+        }
 
-            let mut start = 0;
-            while start < word.len() {
-                let end = (start + limit).min(word.len());
-                let chunk = word[start..end].to_vec();
-                if end == word.len() {
-                    current = chunk;
-                } else {
-                    lines.push(pdf_linked_line_from_chars(chunk));
+        if word_width > width.available {
+            for glyph in word {
+                let advance = width.advance(&glyph);
+                if advance > width.available {
+                    return None;
                 }
-                start = end;
+                if current_width + advance > width.available {
+                    lines.push(pdf_linked_line_from_chars(std::mem::take(&mut current)));
+                    current_width = 0;
+                }
+                current.push(glyph);
+                current_width += advance;
             }
-        } else if current.is_empty() {
-            current = word;
-        } else if current.len() + 1 + word_len <= limit {
-            let space_target = {
-                let last_target = current
-                    .last()
-                    .and_then(|linked_char| linked_char.target.as_ref());
-                let first_target = word
-                    .first()
-                    .and_then(|linked_char| linked_char.target.as_ref());
-                if last_target.is_some() && last_target == first_target {
-                    last_target.cloned()
-                } else {
-                    None
-                }
-            };
+            continue;
+        }
+
+        if !current.is_empty() {
+            let last_target = current.last().and_then(|glyph| glyph.target.as_ref());
+            let first_target = word.first().and_then(|glyph| glyph.target.as_ref());
+            let target = last_target.filter(|_| last_target == first_target).cloned();
             current.push(PdfLinkedChar {
                 ch: ' ',
-                target: space_target,
+                page_field: None,
+                target,
                 destinations: Vec::new(),
             });
-            current.extend(word);
-        } else {
-            lines.push(pdf_linked_line_from_chars(current));
-            current = word;
+            current_width += space_width;
         }
+        current.extend(word);
+        current_width += word_width;
     }
     if !current.is_empty() {
-        lines.push(pdf_linked_line_from_chars(current));
+        let mut last_line = pdf_linked_line_from_chars(current);
+        last_line
+            .destinations
+            .extend(
+                pending_destinations
+                    .into_iter()
+                    .map(|id| PdfLineDestination {
+                        offset: last_line.text.chars().count(),
+                        id,
+                    }),
+            );
+        lines.push(last_line);
     }
-    if lines.is_empty() {
-        lines.push(empty_pdf_linked_line());
-    }
-    lines
+    Some(lines)
 }
 
-fn wrap_pdf_linked_text_lines(text: &PdfLinkedText, limit: usize) -> Vec<PdfLinkedLine> {
+fn wrap_pdf_linked_text_lines(
+    text: &PdfLinkedText,
+    width: PdfTextWidth,
+) -> Option<Vec<PdfLinkedLine>> {
     let mut lines = Vec::new();
     for line in text.split_lines() {
-        lines.extend(wrap_pdf_linked_line(&line, limit));
+        lines.extend(wrap_pdf_linked_line(&line, width)?);
     }
     if lines.is_empty() {
         lines.push(empty_pdf_linked_line());
     }
-    lines
+    Some(lines)
 }
 
 fn empty_pdf_linked_line() -> PdfLinkedLine {
     PdfLinkedLine {
         text: String::new(),
+        page_fields: Vec::new(),
         links: Vec::new(),
         destinations: Vec::new(),
     }
@@ -2814,12 +2835,16 @@ fn empty_pdf_linked_line() -> PdfLinkedLine {
 
 fn pdf_linked_line_from_chars(chars: Vec<PdfLinkedChar>) -> PdfLinkedLine {
     let mut text = String::new();
+    let mut page_fields = Vec::new();
     let mut links = Vec::new();
     let mut destinations = Vec::new();
     let mut active_target: Option<PdfLinkTarget> = None;
     let mut active_start = 0;
 
     for (index, linked_char) in chars.iter().enumerate() {
+        if let Some(field) = linked_char.page_field {
+            page_fields.push((index, field));
+        }
         for id in &linked_char.destinations {
             destinations.push(PdfLineDestination {
                 offset: index,
@@ -2852,53 +2877,50 @@ fn pdf_linked_line_from_chars(chars: Vec<PdfLinkedChar>) -> PdfLinkedLine {
 
     PdfLinkedLine {
         text,
+        page_fields,
         links,
         destinations,
     }
 }
 
-fn wrap_pdf_text_lines(text: &str, limit: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    for line in text.lines() {
-        lines.extend(wrap_pdf_line(line, limit));
-    }
-    if lines.is_empty() {
-        lines.push(String::new());
-    }
-    lines
+fn wrap_pdf_text_lines(text: &str, width: PdfTextWidth) -> Option<Vec<String>> {
+    wrap_pdf_linked_text_lines(&PdfLinkedText::from_plain(text), width)
+        .map(|lines| lines.into_iter().map(|line| line.text).collect())
 }
 
-fn layout_pdf_table_row(row: &PdfProjectedTableRow, content_width: f32) -> PdfTableRowLayout {
+fn layout_pdf_table_row(
+    row: &PdfProjectedTableRow,
+    content_width: f32,
+    page_field_digits: usize,
+) -> Option<PdfTableRowLayout> {
     let cell_count = row.cells.len().max(1);
     let cell_widths = pdf_table_cell_widths(&row.column_widths, cell_count, content_width);
-    let cells = if row.cells.is_empty() {
-        vec![PdfTableCellLayout {
+    let mut cells = Vec::with_capacity(cell_count);
+    for (cell, cell_width) in row.cells.iter().zip(&cell_widths) {
+        let text_width = PdfTextWidth::new(
+            cell_width - PDF_TABLE_CELL_PADDING * 2.0,
+            PDF_TABLE_FONT_SIZE,
+            page_field_digits,
+        );
+        cells.push(PdfTableCellLayout {
+            lines: wrap_pdf_linked_text_lines(&cell.text, text_width)?,
+            presentation: cell.presentation.clone(),
+        });
+    }
+    if cells.is_empty() {
+        cells.push(PdfTableCellLayout {
             lines: vec![empty_pdf_linked_line()],
             presentation: Default::default(),
-        }]
-    } else {
-        row.cells
-            .iter()
-            .enumerate()
-            .map(|(index, cell)| {
-                let text_width = (cell_widths[index] - PDF_TABLE_CELL_PADDING * 2.0)
-                    .max(PDF_TABLE_FONT_SIZE * 4.0);
-                let max_chars = pdf_wrap_char_limit_for_width(text_width, PDF_TABLE_FONT_SIZE, 6);
-                PdfTableCellLayout {
-                    lines: wrap_pdf_linked_text_lines(&cell.text, max_chars),
-                    presentation: cell.presentation.clone(),
-                }
-            })
-            .collect()
-    };
+        });
+    }
     let max_lines = cells.iter().map(|cell| cell.lines.len()).max().unwrap_or(1);
     let row_height = max_lines as f32 * PDF_TABLE_LEADING + PDF_TABLE_CELL_PADDING * 2.0;
-    PdfTableRowLayout {
+    Some(PdfTableRowLayout {
         cells,
         cell_widths,
         row_height,
         block_height: row_height + PDF_TABLE_ROW_GAP_POINTS,
-    }
+    })
 }
 
 fn pdf_table_cell_widths(widths: &[u16], cell_count: usize, content_width: f32) -> Vec<f32> {
@@ -2915,22 +2937,25 @@ fn pdf_table_cell_widths(widths: &[u16], cell_count: usize, content_width: f32) 
     vec![content_width / cell_count as f32; cell_count]
 }
 
-fn layout_pdf_figure(figure: &PdfProjectedFigure, content_width: f32) -> PdfFigureLayout {
+fn layout_pdf_figure(figure: &PdfProjectedFigure, content_width: f32) -> Option<PdfFigureLayout> {
     let scale = figure.scale_percent.clamp(25, 200);
     let width_ratio = (scale as f32 / 100.0).min(1.0);
     let width = (content_width * width_ratio).clamp(content_width * 0.25, content_width);
-    let text_width = (width - PDF_FIGURE_PADDING * 2.0).max(PDF_FIGURE_FONT_SIZE * 6.0);
-    let max_chars = pdf_wrap_char_limit_for_width(text_width, PDF_FIGURE_FONT_SIZE, 8);
+    let inner_width = width - PDF_FIGURE_PADDING * 2.0;
+    if inner_width < 1.0 {
+        return None;
+    }
+    let text_width = PdfTextWidth::new(inner_width, PDF_FIGURE_FONT_SIZE, 1);
     let mut lines = Vec::new();
     if let Some(alt_text) = figure.alt_text.as_deref() {
-        lines.extend(wrap_pdf_text_lines(alt_text, max_chars));
+        lines.extend(wrap_pdf_text_lines(alt_text, text_width)?);
     }
     if let Some(caption) = figure.caption.as_deref() {
-        lines.extend(wrap_pdf_text_lines(caption, max_chars));
+        lines.extend(wrap_pdf_text_lines(caption, text_width)?);
     }
 
     let image = figure.jpeg.as_ref().map(|jpeg| {
-        let image_width = (width - PDF_FIGURE_PADDING * 2.0).max(1.0);
+        let image_width = inner_width;
         let image_height = (image_width * jpeg.height_px as f32 / jpeg.width_px as f32).max(1.0);
         PdfFigureImageLayout {
             asset_id: jpeg.asset_id.clone(),
@@ -2942,8 +2967,14 @@ fn layout_pdf_figure(figure: &PdfProjectedFigure, content_width: f32) -> PdfFigu
         }
     });
 
-    if lines.is_empty() && image.is_none() {
-        lines.push("Image".to_string());
+    if lines.is_empty() {
+        // The text remains available when the image cannot be embedded on the selected pages.
+        // An embedded image with no alt text or caption has no printed caption.
+        if image.is_none() {
+            lines.extend(wrap_pdf_text_lines("Image", text_width)?);
+        } else if pdf_text_width("Image".chars(), PDF_FIGURE_FONT_SIZE) > inner_width {
+            return None;
+        }
     }
     let box_height = if let Some(image) = image.as_ref() {
         let text_height = if lines.is_empty() {
@@ -2958,112 +2989,148 @@ fn layout_pdf_figure(figure: &PdfProjectedFigure, content_width: f32) -> PdfFigu
         let text_height = lines.len() as f32 * PDF_FIGURE_LEADING + PDF_FIGURE_PADDING * 2.0;
         scaled_height.max(text_height)
     };
-    PdfFigureLayout {
+    Some(PdfFigureLayout {
         lines,
         alignment: figure.alignment,
         width,
         box_height,
         block_height: box_height + PDF_FIGURE_GAP_POINTS,
         image,
-    }
-}
-
-fn pdf_header_lines(
-    document: &Document,
-    section_index: usize,
-    section_page_number: usize,
-    field_page_number: usize,
-    total_pages: usize,
-) -> Vec<String> {
-    let section = &document.sections[section_index];
-    let region = if section.page_regions.different_first_page && section_page_number == 1 {
-        &section.page_regions.first_header
-    } else {
-        &section.page_regions.header
-    };
-    pdf_region_lines(region, document, field_page_number, total_pages)
-}
-
-fn pdf_footer_lines(
-    document: &Document,
-    section_index: usize,
-    section_page_number: usize,
-    field_page_number: usize,
-    total_pages: usize,
-) -> Vec<String> {
-    let section = &document.sections[section_index];
-    let region = if section.page_regions.different_first_page && section_page_number == 1 {
-        &section.page_regions.first_footer
-    } else {
-        &section.page_regions.footer
-    };
-    pdf_region_lines(region, document, field_page_number, total_pages)
+    })
 }
 
 fn pdf_region_lines(
     region: &PageRegion,
     document: &Document,
-    page_number: usize,
-    total_pages: usize,
-) -> Vec<String> {
+    width: PdfTextWidth,
+) -> Option<Vec<PdfLinkedLine>> {
     let mut lines = Vec::new();
     for block in &region.blocks {
         match block {
             PageRegionBlock::Paragraph(paragraph) => {
-                let mut line = String::new();
-                push_inlines_pdf_text(&paragraph.inlines, document, &mut line);
-                lines.push(resolve_pdf_page_fields(
-                    &line,
-                    page_number,
-                    total_pages,
-                    document,
-                ));
+                let mut paragraph_text = PdfLinkedText::default();
+                for inline in &paragraph.inlines {
+                    push_inline_pdf_text(inline, document, None, &mut paragraph_text);
+                }
+                lines.extend(wrap_pdf_linked_text_lines(&paragraph_text, width)?);
             }
         }
     }
-    lines
+    Some(lines)
 }
 
-fn resolve_pdf_page_fields(
-    text: &str,
-    page_number: usize,
-    total_pages: usize,
-    document: &Document,
-) -> String {
-    text.replace(PDF_PAGE_NUMBER_TOKEN, &page_number.to_string())
-        .replace(PDF_PAGE_COUNT_TOKEN, &total_pages.to_string())
-        .replace(
-            PDF_DATE_TOKEN,
-            &document.meta.modified_at.format("%Y-%m-%d").to_string(),
-        )
+const WINANSI_HIGH_CHARS: [char; 32] = [
+    '\u{20AC}', '\u{0}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{0}', '\u{017D}', '\u{0}',
+    '\u{0}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{0}', '\u{017E}', '\u{0178}',
+];
+
+fn unicode_to_winansi_byte(ch: char) -> Option<u8> {
+    let code = ch as u32;
+    if (0x20..=0x7E).contains(&code) || (0xA0..=0xFF).contains(&code) {
+        return Some(code as u8);
+    }
+    if ch == '\u{0}' {
+        return None;
+    }
+    WINANSI_HIGH_CHARS
+        .iter()
+        .position(|&mapped| mapped == ch)
+        .map(|index| 0x80 + index as u8)
 }
 
-fn escape_pdf_text(input: &str) -> String {
-    let mut output = String::new();
-    for ch in input.chars() {
-        match ch {
-            '\\' => output.push_str("\\\\"),
-            '(' => output.push_str("\\("),
-            ')' => output.push_str("\\)"),
-            '\t' => output.push_str("    "),
-            ch if ch.is_ascii_graphic() || ch == ' ' => output.push(ch),
-            _ => output.push('?'),
+// Standard Helvetica advances for WinAnsi bytes 0x20 through 0xFF, in 1/1000 em.
+const HELVETICA_WINANSI_ADVANCES: [u16; 224] = [
+    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556,
+    556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667,
+    611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667,
+    667, 611, 278, 278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500,
+    222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
+    350, 556, 350, 222, 556, 333, 1000, 556, 556, 333, 1000, 667, 333, 1000, 350, 611, 350, 350,
+    222, 222, 333, 333, 350, 556, 1000, 333, 1000, 500, 333, 944, 350, 500, 667, 278, 333, 556,
+    556, 556, 556, 260, 556, 333, 737, 370, 556, 584, 333, 737, 333, 400, 584, 333, 333, 333, 556,
+    537, 278, 333, 333, 365, 556, 834, 834, 834, 611, 667, 667, 667, 667, 667, 667, 1000, 722, 667,
+    667, 667, 667, 278, 278, 278, 278, 722, 722, 778, 778, 778, 778, 778, 584, 778, 722, 722, 722,
+    722, 667, 667, 611, 556, 556, 556, 556, 556, 556, 889, 500, 556, 556, 556, 556, 278, 278, 278,
+    278, 556, 556, 556, 556, 556, 556, 556, 584, 611, 556, 556, 556, 556, 500, 556, 500,
+];
+
+fn pdf_glyph_advance(ch: char) -> usize {
+    let byte = unicode_to_winansi_byte(ch).unwrap_or(b'?');
+    usize::from(HELVETICA_WINANSI_ADVANCES[(byte - b' ') as usize])
+}
+
+fn pdf_text_width(chars: impl Iterator<Item = char>, font_size: f32) -> f32 {
+    chars.map(pdf_glyph_advance).sum::<usize>() as f32 * font_size / 1000.0
+}
+
+#[derive(Default)]
+struct PdfEncodingWarnings {
+    count: usize,
+    examples: BTreeMap<char, usize>,
+}
+
+impl PdfEncodingWarnings {
+    fn record(&mut self, ch: char) {
+        self.count += 1;
+        if let Some(count) = self.examples.get_mut(&ch) {
+            *count += 1;
+        } else if self.examples.len() < PDF_MAX_ENCODING_WARNING_EXAMPLES {
+            self.examples.insert(ch, 1);
         }
     }
-    output
 }
 
-fn build_pdf(document: &Document, pages: &[PdfPage], total_pages: usize) -> Vec<u8> {
+struct PdfPageStream<'a> {
+    content: String,
+    warnings: &'a mut PdfEncodingWarnings,
+}
+
+impl PdfPageStream<'_> {
+    fn push_text(&mut self, text: &str) {
+        self.content.push('(');
+        for ch in text.chars() {
+            match ch {
+                '\\' => self.content.push_str("\\\\"),
+                '(' => self.content.push_str("\\("),
+                ')' => self.content.push_str("\\)"),
+                ch => {
+                    if let Some(byte) = unicode_to_winansi_byte(ch) {
+                        self.content.push(byte as char);
+                    } else {
+                        self.content.push('?');
+                        self.warnings.record(ch);
+                    }
+                }
+            }
+        }
+        self.content.push_str(") Tj T*\n");
+    }
+}
+
+fn pdf_stream_bytes(stream: &str) -> Vec<u8> {
+    stream
+        .chars()
+        .map(|ch| u8::try_from(ch).unwrap_or(b'?'))
+        .collect()
+}
+
+fn build_pdf(document: &Document, pages: &[PdfPage], total_pages: usize) -> PdfExportResult {
+    let mut warnings = PdfEncodingWarnings::default();
     let mut objects: Vec<Vec<u8>> = Vec::new();
     let font_object_number = 3;
     let mut remaining_document_annotations = PDF_MAX_LINK_ANNOTATIONS_PER_DOCUMENT;
     let mut remaining_document_images = PDF_MAX_EMBEDDED_IMAGES_PER_DOCUMENT;
-    let destinations = collect_pdf_destinations(document, pages, total_pages);
+    let destinations = collect_pdf_destinations(pages, total_pages);
     let mut rendered_pages = Vec::new();
 
     objects.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
     objects.push(Vec::new());
-    objects.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec());
+    objects.push(
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+            .to_vec(),
+    );
 
     for page in pages {
         let page_annotation_limit =
@@ -3075,6 +3142,7 @@ fn build_pdf(document: &Document, pages: &[PdfPage], total_pages: usize) -> Vec<
             page_annotation_limit,
             remaining_document_images,
             &destinations,
+            &mut warnings,
         );
         remaining_document_annotations =
             remaining_document_annotations.saturating_sub(rendered.annotations.len());
@@ -3125,14 +3193,12 @@ fn build_pdf(document: &Document, pages: &[PdfPage], total_pages: usize) -> Vec<
             )
             .into_bytes(),
         );
-        objects.push(
-            format!(
-                "<< /Length {} >>\nstream\n{}\nendstream",
-                rendered.stream.len(),
-                rendered.stream
-            )
-            .into_bytes(),
-        );
+        let content_stream = pdf_stream_bytes(&rendered.stream);
+        let mut content_object =
+            format!("<< /Length {} >>\nstream\n", content_stream.len()).into_bytes();
+        content_object.extend_from_slice(&content_stream);
+        content_object.extend_from_slice(b"\nendstream");
+        objects.push(content_object);
         for annotation in rendered.annotations {
             objects.push(
                 pdf_link_annotation_object(&annotation, &destinations, &page_object_numbers)
@@ -3173,7 +3239,15 @@ fn build_pdf(document: &Document, pages: &[PdfPage], total_pages: usize) -> Vec<
         )
         .as_bytes(),
     );
-    pdf
+    PdfExportResult {
+        bytes: pdf,
+        encoding_replacement_count: warnings.count,
+        encoding_warnings: warnings
+            .examples
+            .into_iter()
+            .map(|(example, count)| PdfEncodingWarning { example, count })
+            .collect(),
+    }
 }
 
 fn pdf_page_object_numbers(
@@ -3190,29 +3264,15 @@ fn pdf_page_object_numbers(
 }
 
 fn collect_pdf_destinations(
-    document: &Document,
     pages: &[PdfPage],
     total_pages: usize,
 ) -> BTreeMap<PdfDestinationId, PdfDestination> {
     let mut candidates: BTreeMap<PdfDestinationId, Option<PdfDestination>> = BTreeMap::new();
     for page in pages {
-        let page_width = mm_to_points(page.page_setup.width_mm);
-        if page_width <= 0.0 {
-            continue;
-        }
         let margin_left = mm_to_points(page.page_setup.margin_left_mm).max(PDF_MIN_MARGIN_POINTS);
-        let margin_right = mm_to_points(page.page_setup.margin_right_mm).max(PDF_MIN_MARGIN_POINTS);
-        let content_width = (page_width - margin_left - margin_right).max(PDF_FONT_SIZE * 20.0);
-        let (body_start_y, body_bottom_y) = pdf_body_vertical_bounds(
-            document,
-            page.section_index,
-            page.section_page_number,
-            page.page_number,
-            total_pages,
-        );
-        let mut cursor_y = body_start_y.max(body_bottom_y + PDF_LEADING);
+        let content_width = pdf_content_width(&page.page_setup);
+        let mut cursor_y = page.body_top;
         let context = PdfDestinationCollectionContext {
-            document,
             page,
             total_pages,
             margin_left,
@@ -3236,24 +3296,20 @@ fn collect_pdf_body_item_destinations(
 ) {
     match item {
         PdfPageBodyItem::TextLine(line) => {
-            let resolved = resolve_pdf_linked_line(
-                line,
-                context.page.page_number,
-                context.total_pages,
-                context.document,
-            );
+            let resolved =
+                resolve_pdf_linked_line(line, context.page.page_number, context.total_pages);
             collect_pdf_line_destinations(
                 &resolved,
                 PDF_FONT_SIZE,
                 context.margin_left,
-                *cursor_y,
+                *cursor_y - PDF_FONT_SIZE,
                 context.page.page_number,
                 candidates,
             );
             *cursor_y -= PDF_LEADING;
         }
         PdfPageBodyItem::TableRow(row) => {
-            let top_y = *cursor_y + PDF_TABLE_CELL_PADDING;
+            let top_y = *cursor_y;
             let mut x = context.margin_left;
             for (cell_index, cell) in row.cells.iter().enumerate() {
                 let cell_width = row
@@ -3265,7 +3321,6 @@ fn collect_pdf_body_item_destinations(
                     &cell.lines,
                     context.page.page_number,
                     context.total_pages,
-                    context.document,
                 );
                 for (line_index, line) in lines.iter().enumerate() {
                     let line_x = pdf_table_cell_line_x(
@@ -3305,9 +3360,8 @@ fn collect_pdf_line_destinations(
     page_number: usize,
     candidates: &mut BTreeMap<PdfDestinationId, Option<PdfDestination>>,
 ) {
-    let char_width = font_size * PDF_TEXT_WIDTH_FACTOR;
     for destination in &line.destinations {
-        let left = x + destination.offset as f32 * char_width;
+        let left = x + pdf_text_width(line.text.chars().take(destination.offset), font_size);
         push_pdf_destination_candidate(
             candidates,
             destination.id.clone(),
@@ -3340,56 +3394,38 @@ fn render_pdf_page(
     annotation_limit: usize,
     image_limit: usize,
     destinations: &BTreeMap<PdfDestinationId, PdfDestination>,
+    warnings: &mut PdfEncodingWarnings,
 ) -> PdfRenderedPage {
-    let page_width = mm_to_points(page.page_setup.width_mm);
     let page_height = mm_to_points(page.page_setup.height_mm);
     let margin_left = mm_to_points(page.page_setup.margin_left_mm).max(PDF_MIN_MARGIN_POINTS);
     let margin_top = mm_to_points(page.page_setup.margin_top_mm).max(PDF_MIN_MARGIN_POINTS);
     let margin_bottom = mm_to_points(page.page_setup.margin_bottom_mm).max(PDF_MIN_MARGIN_POINTS);
-    let margin_right = mm_to_points(page.page_setup.margin_right_mm).max(PDF_MIN_MARGIN_POINTS);
-    let content_width = (page_width - margin_left - margin_right).max(PDF_FONT_SIZE * 20.0);
-    let header_lines = pdf_header_lines(
-        document,
-        page.section_index,
-        page.section_page_number,
-        page.page_number,
-        total_pages,
-    );
-    let footer_lines = pdf_footer_lines(
-        document,
-        page.section_index,
-        page.section_page_number,
-        page.page_number,
-        total_pages,
-    );
-    let footer_height = pdf_region_height(footer_lines.len());
-    let (body_start_y, body_bottom_y) = pdf_body_vertical_bounds(
-        document,
-        page.section_index,
-        page.section_page_number,
-        page.page_number,
-        total_pages,
-    );
-    let footer_start_y =
-        (margin_bottom + footer_height - PDF_REGION_LEADING).max(PDF_MIN_MARGIN_POINTS / 2.0);
+    let content_width = pdf_content_width(&page.page_setup);
+    let footer_height = pdf_region_height(page.footer_lines.len());
+    let footer_start_y = margin_bottom + footer_height - PDF_REGION_FONT_SIZE;
 
-    let mut stream = String::new();
+    let mut stream = PdfPageStream {
+        content: String::new(),
+        warnings,
+    };
     let mut annotations = Vec::new();
     let mut images = Vec::new();
     let mut remaining_annotations = annotation_limit;
     let mut remaining_images = image_limit;
-    if !header_lines.is_empty() {
+    if !page.header_lines.is_empty() {
+        let header_lines =
+            resolve_pdf_linked_lines(&page.header_lines, page.page_number, total_pages);
         push_pdf_text_block(
             &mut stream,
             PDF_REGION_FONT_SIZE,
             PDF_REGION_LEADING,
             margin_left,
-            page_height - margin_top,
-            &header_lines,
+            page_height - margin_top - PDF_REGION_FONT_SIZE,
+            header_lines.iter().map(|line| line.text.as_str()),
         );
     }
 
-    let mut cursor_y = body_start_y.max(body_bottom_y + PDF_LEADING);
+    let mut cursor_y = page.body_top;
     let render_context = PdfPageRenderContext {
         document,
         page,
@@ -3409,52 +3445,42 @@ fn render_pdf_page(
         push_pdf_body_item_stream(&mut stream, &render_context, item, &mut render_state);
     }
 
-    if !footer_lines.is_empty() {
+    if !page.footer_lines.is_empty() {
+        let footer_lines =
+            resolve_pdf_linked_lines(&page.footer_lines, page.page_number, total_pages);
         push_pdf_text_block(
             &mut stream,
             PDF_REGION_FONT_SIZE,
             PDF_REGION_LEADING,
             margin_left,
             footer_start_y,
-            &footer_lines,
+            footer_lines.iter().map(|line| line.text.as_str()),
         );
     }
 
-    if page_width > 0.0 {
-        PdfRenderedPage {
-            stream,
-            annotations,
-            images,
-        }
-    } else {
-        PdfRenderedPage {
-            stream: String::new(),
-            annotations: Vec::new(),
-            images: Vec::new(),
-        }
+    PdfRenderedPage {
+        stream: stream.content,
+        annotations,
+        images,
     }
 }
 
 fn push_pdf_body_item_stream(
-    stream: &mut String,
+    stream: &mut PdfPageStream<'_>,
     context: &PdfPageRenderContext<'_>,
     item: &PdfPageBodyItem,
     state: &mut PdfPageRenderState<'_>,
 ) {
     match item {
         PdfPageBodyItem::TextLine(line) => {
-            let resolved = resolve_pdf_linked_line(
-                line,
-                context.page.page_number,
-                context.total_pages,
-                context.document,
-            );
+            let resolved =
+                resolve_pdf_linked_line(line, context.page.page_number, context.total_pages);
             push_pdf_linked_text_block(
                 stream,
                 PDF_FONT_SIZE,
                 PDF_LEADING,
                 context.margin_left,
-                *state.cursor_y,
+                *state.cursor_y - PDF_FONT_SIZE,
                 &[resolved],
                 &mut PdfAnnotationCollector {
                     annotations: state.annotations,
@@ -3465,7 +3491,7 @@ fn push_pdf_body_item_stream(
             *state.cursor_y -= PDF_LEADING;
         }
         PdfPageBodyItem::TableRow(row) => {
-            let top_y = *state.cursor_y + PDF_TABLE_CELL_PADDING;
+            let top_y = *state.cursor_y;
             let bottom_y = top_y - row.row_height;
             let mut x = context.margin_left;
             for (cell_index, cell) in row.cells.iter().enumerate() {
@@ -3481,14 +3507,14 @@ fn push_pdf_body_item_stream(
                     .and_then(sanitize_table_cell_background_color)
                 {
                     let (red, green, blue) = pdf_table_cell_background_rgb(&background_color);
-                    stream.push_str(&format!(
+                    stream.content.push_str(&format!(
                         "q {red:.3} {green:.3} {blue:.3} rg {x:.1} {bottom_y:.1} {cell_width:.1} {:.1} re f Q\n",
                         row.row_height
                     ));
                 }
                 x += cell_width;
             }
-            stream.push_str("q 0.6 w 0.45 G\n");
+            stream.content.push_str("q 0.6 w 0.45 G\n");
             let mut x = context.margin_left;
             for (cell_index, cell) in row.cells.iter().enumerate() {
                 let cell_width = row
@@ -3500,13 +3526,13 @@ fn push_pdf_body_item_stream(
                     x += cell_width;
                     continue;
                 }
-                stream.push_str(&format!(
+                stream.content.push_str(&format!(
                     "{x:.1} {bottom_y:.1} {cell_width:.1} {:.1} re S\n",
                     row.row_height
                 ));
                 x += cell_width;
             }
-            stream.push_str("Q\n");
+            stream.content.push_str("Q\n");
             let mut x = context.margin_left;
             for (cell_index, cell) in row.cells.iter().enumerate() {
                 let cell_width = row
@@ -3518,7 +3544,6 @@ fn push_pdf_body_item_stream(
                     &cell.lines,
                     context.page.page_number,
                     context.total_pages,
-                    context.document,
                 );
                 for (line_index, line) in lines.iter().enumerate() {
                     let x = pdf_table_cell_line_x(
@@ -3550,7 +3575,7 @@ fn push_pdf_body_item_stream(
             *state.cursor_y -= row.block_height;
         }
         PdfPageBodyItem::Figure(figure) => {
-            let top_y = *state.cursor_y + PDF_FIGURE_PADDING / 2.0;
+            let top_y = *state.cursor_y;
             let bottom_y = top_y - figure.box_height;
             let x = pdf_aligned_x(
                 context.margin_left,
@@ -3558,7 +3583,7 @@ fn push_pdf_body_item_stream(
                 figure.width,
                 figure.alignment,
             );
-            stream.push_str(&format!(
+            stream.content.push_str(&format!(
                 "q 0.7 w 0.35 G {x:.1} {bottom_y:.1} {:.1} {:.1} re S Q\n",
                 figure.width, figure.box_height
             ));
@@ -3575,79 +3600,56 @@ fn push_pdf_body_item_stream(
                     let image_x =
                         x + PDF_FIGURE_PADDING + (inner_width - image.width).max(0.0) / 2.0;
                     let image_y = top_y - PDF_FIGURE_PADDING - image.height;
-                    stream.push_str(&format!(
-                        "q {:.1} 0 0 {:.1} {image_x:.1} {image_y:.1} cm /{image_name} Do Q\n",
+                    stream.content.push_str(&format!(
+                        "q {:.3} 0 0 {:.3} {image_x:.3} {image_y:.3} cm /{image_name} Do Q\n",
                         image.width, image.height
                     ));
                     let y = image_y - PDF_FIGURE_IMAGE_TEXT_GAP_POINTS - PDF_FIGURE_FONT_SIZE;
-                    push_pdf_figure_text(stream, context, figure, x, y);
+                    push_pdf_figure_text(stream, figure, x, y);
                 } else {
                     let y = top_y - PDF_FIGURE_PADDING - PDF_FIGURE_FONT_SIZE;
-                    push_pdf_figure_placeholder_text(stream, context, figure, x, y);
+                    push_pdf_figure_placeholder_text(stream, figure, x, y);
                 }
             } else {
                 let y = top_y - PDF_FIGURE_PADDING - PDF_FIGURE_FONT_SIZE;
-                push_pdf_figure_placeholder_text(stream, context, figure, x, y);
+                push_pdf_figure_placeholder_text(stream, figure, x, y);
             }
             *state.cursor_y -= figure.block_height;
         }
     }
 }
 
-fn push_pdf_figure_text(
-    stream: &mut String,
-    context: &PdfPageRenderContext<'_>,
+fn push_pdf_figure_text(stream: &mut PdfPageStream<'_>, figure: &PdfFigureLayout, x: f32, y: f32) {
+    if !figure.lines.is_empty() {
+        push_pdf_text_block(
+            stream,
+            PDF_FIGURE_FONT_SIZE,
+            PDF_FIGURE_LEADING,
+            x + PDF_FIGURE_PADDING,
+            y,
+            figure.lines.iter().map(String::as_str),
+        );
+    }
+}
+
+fn push_pdf_figure_placeholder_text(
+    stream: &mut PdfPageStream<'_>,
     figure: &PdfFigureLayout,
     x: f32,
     y: f32,
 ) {
     if figure.lines.is_empty() {
-        return;
-    }
-    let lines = resolve_pdf_text_lines(
-        &figure.lines,
-        context.page.page_number,
-        context.total_pages,
-        context.document,
-    );
-    push_pdf_text_block(
-        stream,
-        PDF_FIGURE_FONT_SIZE,
-        PDF_FIGURE_LEADING,
-        x + PDF_FIGURE_PADDING,
-        y,
-        &lines,
-    );
-}
-
-fn push_pdf_figure_placeholder_text(
-    stream: &mut String,
-    context: &PdfPageRenderContext<'_>,
-    figure: &PdfFigureLayout,
-    x: f32,
-    y: f32,
-) {
-    let fallback_lines;
-    let lines = if figure.lines.is_empty() {
-        fallback_lines = vec!["Image".to_string()];
-        &fallback_lines
+        push_pdf_text_block(
+            stream,
+            PDF_FIGURE_FONT_SIZE,
+            PDF_FIGURE_LEADING,
+            x + PDF_FIGURE_PADDING,
+            y,
+            std::iter::once("Image"),
+        );
     } else {
-        &figure.lines
-    };
-    let resolved = resolve_pdf_text_lines(
-        lines,
-        context.page.page_number,
-        context.total_pages,
-        context.document,
-    );
-    push_pdf_text_block(
-        stream,
-        PDF_FIGURE_FONT_SIZE,
-        PDF_FIGURE_LEADING,
-        x + PDF_FIGURE_PADDING,
-        y,
-        &resolved,
-    );
+        push_pdf_figure_text(stream, figure, x, y);
+    }
 }
 
 fn register_pdf_image(
@@ -3678,27 +3680,14 @@ fn register_pdf_image(
     Some(name)
 }
 
-fn resolve_pdf_text_lines(
-    lines: &[String],
-    page_number: usize,
-    total_pages: usize,
-    document: &Document,
-) -> Vec<String> {
-    lines
-        .iter()
-        .map(|line| resolve_pdf_page_fields(line, page_number, total_pages, document))
-        .collect()
-}
-
 fn resolve_pdf_linked_lines(
     lines: &[PdfLinkedLine],
     page_number: usize,
     total_pages: usize,
-    document: &Document,
 ) -> Vec<PdfLinkedLine> {
     lines
         .iter()
-        .map(|line| resolve_pdf_linked_line(line, page_number, total_pages, document))
+        .map(|line| resolve_pdf_linked_line(line, page_number, total_pages))
         .collect()
 }
 
@@ -3706,18 +3695,46 @@ fn resolve_pdf_linked_line(
     line: &PdfLinkedLine,
     page_number: usize,
     total_pages: usize,
-    document: &Document,
 ) -> PdfLinkedLine {
-    let resolved = resolve_pdf_page_fields(&line.text, page_number, total_pages, document);
-    let links = if resolved == line.text {
-        line.links.clone()
-    } else {
-        Vec::new()
-    };
+    if line.page_fields.is_empty() {
+        return line.clone();
+    }
+    let page_number = page_number.to_string();
+    let total_pages = total_pages.to_string();
+    let mut fields = line.page_fields.iter().peekable();
+    let mut offsets = Vec::new();
+    let mut text = String::new();
+    let mut offset = 0;
+    for (index, ch) in line.text.chars().enumerate() {
+        offsets.push(offset);
+        if let Some((_, field)) = fields.next_if(|(position, _)| *position == index) {
+            let digits = match field {
+                PageField::PageNumber => &page_number,
+                PageField::PageCount => &total_pages,
+                _ => unreachable!("date fields are resolved during projection"),
+            };
+            text.push_str(digits);
+            offset += digits.len();
+        } else {
+            text.push(ch);
+            offset += 1;
+        }
+    }
+    offsets.push(offset);
+    let mut links = line.links.clone();
+    for link in &mut links {
+        link.start = offsets[link.start];
+        link.end = offsets[link.end];
+    }
+    let mut destinations = line.destinations.clone();
+    for destination in &mut destinations {
+        destination.offset = offsets[destination.offset];
+    }
     PdfLinkedLine {
-        text: resolved,
+        text,
+        page_fields: Vec::new(),
         links,
-        destinations: line.destinations.clone(),
+        destinations,
     }
 }
 
@@ -3741,17 +3758,13 @@ fn pdf_table_cell_line_x(
     alignment: Option<ParagraphAlignment>,
 ) -> f32 {
     let content_width = (cell_width - PDF_TABLE_CELL_PADDING * 2.0).max(0.0);
-    let text_width = approximate_pdf_text_width(&line.text, PDF_TABLE_FONT_SIZE).min(content_width);
+    let text_width = pdf_text_width(line.text.chars(), PDF_TABLE_FONT_SIZE);
     let offset = match alignment {
         Some(ParagraphAlignment::Center) => (content_width - text_width).max(0.0) / 2.0,
         Some(ParagraphAlignment::Right) => (content_width - text_width).max(0.0),
         Some(ParagraphAlignment::Left | ParagraphAlignment::Justify) | None => 0.0,
     };
     cell_left + PDF_TABLE_CELL_PADDING + offset
-}
-
-fn approximate_pdf_text_width(text: &str, font_size: f32) -> f32 {
-    text.chars().count() as f32 * font_size * PDF_TEXT_WIDTH_FACTOR
 }
 
 fn pdf_table_cell_background_rgb(background_color: &str) -> (f32, f32, f32) {
@@ -3764,27 +3777,25 @@ fn pdf_table_cell_background_rgb(background_color: &str) -> (f32, f32, f32) {
     }
 }
 
-fn push_pdf_text_block(
-    stream: &mut String,
+fn push_pdf_text_block<'a>(
+    stream: &mut PdfPageStream<'_>,
     font_size: f32,
     leading: f32,
     x: f32,
     y: f32,
-    lines: &[String],
+    lines: impl Iterator<Item = &'a str>,
 ) {
-    stream.push_str(&format!(
+    stream.content.push_str(&format!(
         "BT /F1 {font_size:.1} Tf {x:.1} {y:.1} Td {leading:.1} TL\n"
     ));
     for line in lines {
-        stream.push('(');
-        stream.push_str(&escape_pdf_text(line));
-        stream.push_str(") Tj T*\n");
+        stream.push_text(line);
     }
-    stream.push_str("ET\n");
+    stream.content.push_str("ET\n");
 }
 
 fn push_pdf_linked_text_block(
-    stream: &mut String,
+    stream: &mut PdfPageStream<'_>,
     font_size: f32,
     leading: f32,
     x: f32,
@@ -3792,7 +3803,7 @@ fn push_pdf_linked_text_block(
     lines: &[PdfLinkedLine],
     annotation_collector: &mut PdfAnnotationCollector<'_>,
 ) {
-    stream.push_str(&format!(
+    stream.content.push_str(&format!(
         "BT /F1 {font_size:.1} Tf {x:.1} {y:.1} Td {leading:.1} TL\n"
     ));
     for (line_index, line) in lines.iter().enumerate() {
@@ -3806,11 +3817,9 @@ fn push_pdf_linked_text_block(
             annotation_collector.remaining,
             annotation_collector.destinations,
         );
-        stream.push('(');
-        stream.push_str(&escape_pdf_text(&line.text));
-        stream.push_str(") Tj T*\n");
+        stream.push_text(&line.text);
     }
-    stream.push_str("ET\n");
+    stream.content.push_str("ET\n");
 }
 
 fn push_pdf_line_annotations(
@@ -3825,7 +3834,9 @@ fn push_pdf_line_annotations(
     if *remaining_annotations == 0 {
         return;
     }
-    let char_width = font_size * PDF_TEXT_WIDTH_FACTOR;
+    let mut glyphs = line.text.chars();
+    let mut glyph_index = 0;
+    let mut glyph_x = x;
     for link in &line.links {
         if *remaining_annotations == 0 {
             break;
@@ -3833,8 +3844,11 @@ fn push_pdf_line_annotations(
         if link.start >= link.end {
             continue;
         }
-        let left = x + link.start as f32 * char_width;
-        let right = (x + link.end as f32 * char_width).max(left + font_size * 0.5);
+        let left =
+            glyph_x + pdf_text_width(glyphs.by_ref().take(link.start - glyph_index), font_size);
+        let right = left + pdf_text_width(glyphs.by_ref().take(link.end - link.start), font_size);
+        glyph_index = link.end;
+        glyph_x = right;
         let target = match &link.target {
             PdfLinkTarget::Uri(uri) => PdfAnnotationTarget::Uri(uri.clone()),
             PdfLinkTarget::Destination(destination_id) => {
@@ -3864,7 +3878,11 @@ fn pdf_link_annotation_object(
 ) -> String {
     let action = match &annotation.target {
         PdfAnnotationTarget::Uri(uri) => {
-            format!("/A << /S /URI /URI ({}) >>", escape_pdf_text(uri))
+            let escaped = uri
+                .replace('\\', "\\\\")
+                .replace('(', "\\(")
+                .replace(')', "\\)");
+            format!("/A << /S /URI /URI ({escaped}) >>")
         }
         PdfAnnotationTarget::Destination(destination_id) => {
             let destination = destinations
@@ -3944,9 +3962,9 @@ fn safe_css_font_family(value: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
     use word_core::{
-        ImageAlignment, ImageBlock, ImagePresentation, InlineNoteReference, ListBlock,
-        ListDefinition, ListItem, Note, NoteKind, PageRegionParagraph, Table, TableCell,
-        TableOfContents, TableOfContentsEntry, TableRow,
+        ImageAlignment, ImageBlock, ImagePresentation, InlineNoteReference, ListDefinition, Note,
+        NoteKind, PageRegionParagraph, Table, TableCell, TableOfContents, TableOfContentsEntry,
+        TableRow,
     };
 
     #[test]
@@ -4028,6 +4046,143 @@ mod tests {
         assert!(pdf
             .windows("Header 1/1".len())
             .any(|window| window == b"Header 1/1"));
+    }
+
+    #[test]
+    fn non_paginated_exports_include_only_enabled_alternate_page_regions() {
+        let mut document = Document::new_untitled();
+        let regions = &mut document.sections[0].page_regions;
+        regions.first_header = page_region(vec![Inline::text("First heading")]);
+        regions.first_footer = page_region(vec![Inline::text("First signature")]);
+        regions.even_header = page_region(vec![
+            Inline::text("Even heading "),
+            Inline::field(PageField::PageNumber),
+        ]);
+        regions.even_footer = page_region(vec![
+            Inline::text("Even signature "),
+            Inline::field(PageField::PageCount),
+        ]);
+
+        for (different_first_page, different_even_pages) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let regions = &mut document.sections[0].page_regions;
+            regions.different_first_page = different_first_page;
+            regions.different_even_pages = different_even_pages;
+
+            let text = export_txt(&document).unwrap();
+            let html_exports = [
+                export_html(&document).unwrap(),
+                export_print_html(&document).unwrap(),
+            ];
+            for (label, kind, content, enabled) in [
+                (
+                    "First page header",
+                    "first-header",
+                    "First heading",
+                    different_first_page,
+                ),
+                (
+                    "First page footer",
+                    "first-footer",
+                    "First signature",
+                    different_first_page,
+                ),
+                (
+                    "Even page header",
+                    "even-header",
+                    "Even heading",
+                    different_even_pages,
+                ),
+                (
+                    "Even page footer",
+                    "even-footer",
+                    "Even signature",
+                    different_even_pages,
+                ),
+            ] {
+                assert_eq!(text.contains(&format!("[{label}]\n{content}")), enabled);
+                assert_eq!(text.contains(content), enabled);
+                for html in &html_exports {
+                    assert_eq!(
+                        html.contains(&format!("data-page-region=\"{kind}\"")),
+                        enabled
+                    );
+                    assert_eq!(html.contains(content), enabled, "{content}");
+                }
+            }
+            assert_eq!(text.contains("Even heading 1"), different_even_pages);
+            assert_eq!(text.contains("Even signature 1"), different_even_pages);
+            for html in html_exports {
+                assert_eq!(
+                    html.contains("Even heading <span data-page-field=\"page-number\">1</span>"),
+                    different_even_pages
+                );
+                assert_eq!(
+                    html.contains("Even signature <span data-page-field=\"page-count\">1</span>"),
+                    different_even_pages
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exports_render_date_formats_from_the_utc_modified_date() {
+        let mut document = Document::new_untitled();
+        document.meta.modified_at = "2005-06-02T23:15:00-03:00".parse().unwrap();
+        let formats = [
+            (PageField::DateMdyShort, "date-mdy-short", "6/3/05"),
+            (PageField::DateMdy, "date-mdy", "06/03/2005"),
+            (PageField::DateDmy, "date-dmy", "03/06/2005"),
+            (PageField::DateIso, "date-iso", "2005-06-03"),
+            (PageField::Date, "date", "2005-06-03"),
+        ];
+        let fields = |label| {
+            let mut inlines = vec![Inline::text(format!("{label} "))];
+            for (index, (field, _, _)) in formats.iter().enumerate() {
+                if index > 0 {
+                    inlines.push(Inline::text(" | "));
+                }
+                inlines.push(Inline::field(*field));
+            }
+            inlines
+        };
+        let section = &mut document.sections[0];
+        section.page_regions.header.blocks =
+            vec![PageRegionBlock::Paragraph(PageRegionParagraph {
+                inlines: fields("Header"),
+            })];
+        section.page_regions.footer.blocks =
+            vec![PageRegionBlock::Paragraph(PageRegionParagraph {
+                inlines: fields("Footer"),
+            })];
+        let Block::Paragraph(body) = &mut section.blocks[0] else {
+            panic!("expected a blank paragraph")
+        };
+        body.inlines = fields("Body");
+
+        let text = export_txt(&document).unwrap();
+        let html = export_html(&document).unwrap();
+        let print_html = export_print_html(&document).unwrap();
+        let pdf = export_pdf_with_options(&document, PdfExportOptions::default()).unwrap();
+        assert_eq!(pdf.encoding_replacement_count, 0);
+        let expected = formats.map(|(_, _, literal)| literal).join(" | ");
+        let expected_html = formats
+            .map(|(_, name, literal)| format!("<span data-page-field=\"{name}\">{literal}</span>"))
+            .join(" | ");
+        for label in ["Header", "Body", "Footer"] {
+            let expected_text = format!("{label} {expected}");
+            assert!(text.contains(&expected_text), "TXT: {label}");
+            assert!(pdf_contains(&pdf.bytes, &expected_text), "PDF: {label}");
+            assert!(
+                html.contains(&format!("{label} {expected_html}")),
+                "HTML: {label}"
+            );
+            assert!(
+                print_html.contains(&format!("{label} {expected_html}")),
+                "print HTML: {label}"
+            );
+        }
     }
 
     #[test]
@@ -4243,7 +4398,8 @@ mod tests {
                 page_range: Some(PdfPageRange { start: 1, end: 1 }),
             },
         )
-        .expect("valid page range should export");
+        .expect("valid page range should export")
+        .bytes;
         let pdf_text = String::from_utf8_lossy(&pdf);
 
         assert_eq!(pdf_page_object_count(&pdf_text), 1);
@@ -4290,7 +4446,8 @@ mod tests {
                 page_range: Some(PdfPageRange { start: 2, end: 2 }),
             },
         )
-        .expect("valid page range should export");
+        .expect("valid page range should export")
+        .bytes;
         let pdf_text = String::from_utf8_lossy(&pdf);
 
         assert_eq!(pdf_page_object_count(&pdf_text), 1);
@@ -4540,6 +4697,112 @@ mod tests {
         let html = export_html(&document).expect("html export should succeed");
 
         assert!(html.contains("<ol><li><p data-style=\"body\">First</p></li></ol>"));
+    }
+
+    #[test]
+    fn nested_ordered_lists_render_hierarchy_and_restart_per_parent_in_all_exports() {
+        let mut document = Document::new_untitled();
+        document.lists.insert(
+            "numbers".into(),
+            ListDefinition {
+                ordered: true,
+                marker: None,
+            },
+        );
+        document.sections[0].blocks = vec![Block::List(ListBlock {
+            definition_id: "numbers".into(),
+            items: [
+                (1, "First parent"),
+                (2, "First child"),
+                (2, "Second child"),
+                (1, "Second parent"),
+                (2, "Restarted child"),
+                (1, "Third parent"),
+            ]
+            .into_iter()
+            .map(|(level, text)| ListItem {
+                level,
+                blocks: vec![paragraph_block(text)],
+            })
+            .collect(),
+        })];
+
+        let generated_list = concat!(
+            "<ol><li><p data-style=\"body\">First parent</p><ol>",
+            "<li><p data-style=\"body\">First child</p></li>",
+            "<li><p data-style=\"body\">Second child</p></li></ol></li>",
+            "<li><p data-style=\"body\">Second parent</p><ol>",
+            "<li><p data-style=\"body\">Restarted child</p></li></ol></li>",
+            "<li><p data-style=\"body\">Third parent</p></li></ol>",
+        );
+        assert!(export_html(&document).unwrap().contains(generated_list));
+        assert!(export_print_html(&document)
+            .unwrap()
+            .contains(generated_list));
+        assert_eq!(
+            export_txt(&document).unwrap(),
+            concat!(
+                "1. First parent\n  1. First child\n  2. Second child\n",
+                "2. Second parent\n  1. Restarted child\n3. Third parent",
+            )
+        );
+
+        let pdf = export_pdf_with_options(&document, PdfExportOptions::default()).unwrap();
+        assert_eq!(pdf.encoding_replacement_count, 0);
+        assert!(pdf_contains(&pdf.bytes, "(1. First parent) Tj"));
+        assert!(pdf_contains_bytes(
+            &pdf.bytes,
+            b"(\xA0\xA01. First child) Tj"
+        ));
+        assert!(pdf_contains_bytes(
+            &pdf.bytes,
+            b"(\xA0\xA02. Second child) Tj"
+        ));
+        assert!(pdf_contains(&pdf.bytes, "(2. Second parent) Tj"));
+        assert!(pdf_contains_bytes(
+            &pdf.bytes,
+            b"(\xA0\xA01. Restarted child) Tj"
+        ));
+        assert!(pdf_contains(&pdf.bytes, "(3. Third parent) Tj"));
+    }
+
+    #[test]
+    fn irregular_list_levels_keep_all_items_without_inventing_parents() {
+        let mut document = Document::new_untitled();
+        document.sections[0].blocks = vec![Block::List(ListBlock {
+            definition_id: "unrecognized".into(),
+            items: [
+                (3, "Orphan"),
+                (0, "Legacy root"),
+                (4, "Skipped child"),
+                (4, "Same level"),
+                (u8::MAX, "Oversize level"),
+                (1, "Return to root"),
+            ]
+            .into_iter()
+            .map(|(level, text)| ListItem {
+                level,
+                blocks: vec![paragraph_block(text)],
+            })
+            .collect(),
+        })];
+        let html = export_html(&document).unwrap();
+        assert_eq!(html.matches("<ul>").count(), 3);
+        assert_eq!(html.matches("<li>").count(), 6);
+        assert_eq!(html.matches("</li>").count(), 6);
+        assert_eq!(
+            export_txt(&document).unwrap(),
+            concat!(
+                "- Orphan\n- Legacy root\n  - Skipped child\n  - Same level\n",
+                "    - Oversize level\n- Return to root",
+            )
+        );
+        let pdf = export_pdf_with_options(&document, PdfExportOptions::default()).unwrap();
+        assert_eq!(pdf.encoding_replacement_count, 0);
+        assert!(pdf_contains_bytes(
+            &pdf.bytes,
+            b"(\xA0\xA0\xA0\xA0- Oversize level) Tj"
+        ));
     }
 
     #[test]
@@ -5079,7 +5342,8 @@ mod tests {
                 page_range: Some(PdfPageRange { start: 1, end: 1 }),
             },
         )
-        .expect("valid page range should export");
+        .expect("valid page range should export")
+        .bytes;
         let text = String::from_utf8_lossy(&pdf);
 
         assert_eq!(pdf_page_object_count(&text), 1);
@@ -5400,7 +5664,8 @@ mod tests {
                 page_range: Some(PdfPageRange { start: 2, end: 2 }),
             },
         )
-        .expect("valid range should export");
+        .expect("valid range should export")
+        .bytes;
         let text = String::from_utf8_lossy(&pdf);
 
         assert_eq!(pdf_page_object_count(&text), 1);
@@ -5481,6 +5746,33 @@ mod tests {
     }
 
     #[test]
+    fn pdf_export_keeps_table_cell_paragraphs_distinct_across_inline_marks() {
+        let mut document = Document::new_untitled();
+        let mut marked = Inline::text("ject amount");
+        marked.marks.push(InlineMark::Bold);
+        let marked_paragraph = Block::Paragraph(Paragraph {
+            bookmark_id: None,
+            style: "body".into(),
+            format: Default::default(),
+            inlines: vec![Inline::text("Pro"), marked],
+        });
+        document.sections[0].blocks = vec![Block::Table(Table {
+            rows: vec![TableRow {
+                cells: vec![TableCell {
+                    blocks: vec![marked_paragraph, paragraph_block("Cell outside")],
+                    presentation: Default::default(),
+                }],
+            }],
+            column_widths: Vec::new(),
+        })];
+
+        let pdf = export_basic_pdf(&document).expect("pdf export should succeed");
+        assert!(pdf_contains(&pdf, "(Project amount) Tj"));
+        assert!(pdf_contains(&pdf, "(Cell outside) Tj"));
+        assert!(!pdf_contains(&pdf, "amountCell"));
+    }
+
+    #[test]
     fn table_cell_styling_exports_to_html_print_html_and_pdf_projection() {
         let mut document = Document::new_untitled();
         document.sections[0].blocks = vec![Block::Table(Table {
@@ -5551,7 +5843,9 @@ mod tests {
                 ],
             },
             400.0,
-        );
+            1,
+        )
+        .expect("table should fit");
 
         assert!(html.contains("data-column-widths=\"250,750\""));
         assert!(html.contains("<col style=\"width:25%\">"));
@@ -5804,7 +6098,7 @@ mod tests {
         let pdf = export_basic_pdf(&document).expect("pdf export should succeed");
         let text = String::from_utf8_lossy(&pdf);
         let page_count = pdf_page_object_count(&text);
-        let expected_date = document.meta.modified_at.format("%Y-%m-%d").to_string();
+        let expected_date = document.meta.modified_date().to_string();
 
         assert!(page_count > 1);
         assert!(pdf_contains(&pdf, &format!("Page 1 of {page_count}")));
@@ -5813,6 +6107,167 @@ mod tests {
             &format!("Page {page_count} of {page_count}")
         ));
         assert!(pdf_contains(&pdf, &format!("Updated {expected_date}")));
+    }
+
+    #[test]
+    fn pdf_page_ranges_preserve_original_region_parity_and_fields() {
+        let mut document = Document::new_untitled();
+        document.meta.modified_at = "2024-06-03T19:00:00Z".parse().unwrap();
+        let section = &mut document.sections[0];
+        section.blocks = vec![
+            paragraph_block("Sheet A"),
+            Block::PageBreak,
+            paragraph_block("Sheet B"),
+            Block::PageBreak,
+            paragraph_block("Sheet C"),
+            Block::PageBreak,
+            paragraph_block("Sheet D"),
+        ];
+        let numbered_header = |label| {
+            page_region(vec![
+                Inline::text(label),
+                Inline::field(PageField::PageNumber),
+                Inline::text("/"),
+                Inline::field(PageField::PageCount),
+            ])
+        };
+        let regions = &mut section.page_regions;
+        regions.different_first_page = true;
+        regions.different_even_pages = true;
+        regions.first_header = numbered_header("First heading ");
+        regions.header = numbered_header("Odd heading ");
+        regions.even_header = numbered_header("Even heading ");
+        regions.first_footer = page_region(vec![Inline::text("First signature")]);
+        regions.footer = page_region(vec![Inline::text("Odd signature")]);
+        regions.even_footer = page_region(vec![
+            Inline::text("Even signature "),
+            Inline::field(PageField::DateDmy),
+        ]);
+
+        assert_eq!(paginate_pdf(&document).unwrap().len(), 4);
+        for (page, heading, signature, body) in [
+            (1, "First heading", "First signature", "Sheet A"),
+            (2, "Even heading", "Even signature 03/06/2024", "Sheet B"),
+            (3, "Odd heading", "Odd signature", "Sheet C"),
+            (4, "Even heading", "Even signature 03/06/2024", "Sheet D"),
+        ] {
+            let result = export_pdf_with_options(
+                &document,
+                PdfExportOptions {
+                    page_range: Some(PdfPageRange {
+                        start: page,
+                        end: page,
+                    }),
+                },
+            )
+            .unwrap();
+            let bytes = result.bytes;
+            assert_eq!(pdf_page_object_count(&String::from_utf8_lossy(&bytes)), 1);
+            assert!(pdf_contains(&bytes, &format!("({heading} {page}/4)")));
+            assert!(pdf_contains(&bytes, &format!("({signature})")));
+            assert!(pdf_contains(&bytes, &format!("({body})")));
+            for other in ["First heading", "Odd heading", "Even heading"] {
+                assert_eq!(pdf_contains(&bytes, other), other == heading);
+            }
+            for other in ["First signature", "Odd signature", "Even signature"] {
+                assert_eq!(pdf_contains(&bytes, other), signature.starts_with(other));
+            }
+        }
+    }
+
+    #[test]
+    fn pdf_auto_break_rechecks_the_alternate_region_height() {
+        let mut document = Document::new_untitled();
+        let section = &mut document.sections[0];
+        section.page = compact_test_page();
+        // Each paragraph projects a body line and its blank separator.
+        section.blocks = (1..=11)
+            .map(|index| paragraph_block(format!("Body line {index}")))
+            .collect();
+        let regions = &mut section.page_regions;
+        regions.different_even_pages = true;
+        let heading = PageRegionBlock::Paragraph(PageRegionParagraph {
+            inlines: vec![Inline::text("Even heading")],
+        });
+        regions.even_header.blocks = vec![heading; 3];
+        regions.even_footer = page_region(vec![Inline::text("Even signature")]);
+
+        let pages = paginate_pdf(&document).unwrap();
+        let body_counts: Vec<_> = pages.iter().map(|page| page.body_items.len()).collect();
+        assert_eq!(body_counts, [12, 7, 3]);
+        for page in [&pages[0], &pages[2]] {
+            assert!(page.header_lines.is_empty());
+            assert!(page.footer_lines.is_empty());
+        }
+        assert_eq!(pages[1].header_lines.len(), 3);
+        assert_eq!(pages[1].footer_lines.len(), 1);
+    }
+
+    #[test]
+    fn pdf_first_override_is_section_local_and_odd_even_parity_is_physical() {
+        let mut document = Document::new_untitled();
+        document.sections[0].blocks = vec![paragraph_block("Prior section")];
+        let mut second_section = document.sections[0].clone();
+        second_section.blocks = vec![
+            paragraph_block("New section"),
+            Block::PageBreak,
+            paragraph_block("Next page"),
+            Block::PageBreak,
+            paragraph_block("Last page"),
+        ];
+        let regions = &mut second_section.page_regions;
+        regions.different_first_page = true;
+        regions.different_even_pages = true;
+        regions.first_header = page_region(vec![Inline::text("Section first heading")]);
+        regions.header = page_region(vec![Inline::text("Section odd heading")]);
+        regions.even_header = page_region(vec![Inline::text("Section even heading")]);
+        document.sections.push(second_section);
+
+        let pages = paginate_pdf(&document).unwrap();
+        assert_eq!(pages.len(), 4);
+        assert_eq!(pages[1].header_lines[0].text, "Section first heading");
+        assert_eq!(pages[2].header_lines[0].text, "Section odd heading");
+        assert_eq!(pages[3].header_lines[0].text, "Section even heading");
+
+        document.sections[1].page_regions.different_first_page = false;
+        let pages = paginate_pdf(&document).unwrap();
+        assert_eq!(pages[1].header_lines[0].text, "Section even heading");
+    }
+
+    #[test]
+    fn pdf_empty_overrides_suppress_defaults_and_disabled_regions_are_omitted() {
+        let mut document = Document::new_untitled();
+        let section = &mut document.sections[0];
+        section.blocks = vec![
+            paragraph_block("First body"),
+            Block::PageBreak,
+            paragraph_block("Second body"),
+        ];
+        let regions = &mut section.page_regions;
+        regions.header = page_region(vec![Inline::text("Default heading")]);
+        regions.footer = page_region(vec![Inline::text("Default signature")]);
+        regions.different_first_page = true;
+        regions.different_even_pages = true;
+
+        let pdf = export_basic_pdf(&document).unwrap();
+        assert!(!pdf_contains(&pdf, "Default heading"));
+        assert!(!pdf_contains(&pdf, "Default signature"));
+        assert!(pdf_contains(&pdf, "First body"));
+        assert!(pdf_contains(&pdf, "Second body"));
+
+        let regions = &mut document.sections[0].page_regions;
+        regions.different_first_page = false;
+        regions.different_even_pages = false;
+        regions.first_header = page_region(vec![Inline::text("Disabled first heading 漢")]);
+        regions.first_footer = page_region(vec![Inline::text("Disabled first signature 漢")]);
+        regions.even_header = page_region(vec![Inline::text("Disabled even heading 漢")]);
+        regions.even_footer = page_region(vec![Inline::text("Disabled even signature 漢")]);
+        let result = export_pdf_with_options(&document, PdfExportOptions::default()).unwrap();
+        assert!(pdf_contains(&result.bytes, "Default heading"));
+        assert!(pdf_contains(&result.bytes, "Default signature"));
+        assert!(!pdf_contains(&result.bytes, "Disabled"));
+        assert!(result.encoding_warnings.is_empty());
+        assert_eq!(result.encoding_replacement_count, 0);
     }
 
     #[test]
@@ -5840,7 +6295,8 @@ mod tests {
                 page_range: Some(PdfPageRange { start: 2, end: 2 }),
             },
         )
-        .expect("valid range should export");
+        .expect("valid range should export")
+        .bytes;
         let text = String::from_utf8_lossy(&one_page);
         assert_eq!(pdf_page_object_count(&text), 1);
         assert!(!pdf_contains(&one_page, "Page one"));
@@ -6172,7 +6628,8 @@ mod tests {
                 page_range: Some(PdfPageRange { start: 2, end: 2 }),
             },
         )
-        .expect("valid page range should export");
+        .expect("valid page range should export")
+        .bytes;
         let text = String::from_utf8_lossy(&pdf);
 
         assert_eq!(pdf_page_object_count(&text), 1);
@@ -6253,6 +6710,354 @@ mod tests {
             .any(|window| window == b"Start writing..."));
     }
 
+    #[test]
+    fn pdf_export_encodes_winansi_text_and_declares_font_encoding() {
+        let mut document = Document::new_untitled();
+        document.sections[0].page = compact_test_page();
+        document.sections[0].blocks = vec![paragraph_block("Café “naïve” — señor")];
+
+        let result = export_pdf_with_options(&document, PdfExportOptions::default())
+            .expect("pdf export should succeed");
+        let pdf = result.bytes;
+
+        assert!(pdf_contains_bytes(
+            &pdf,
+            b"Caf\xE9 \x93na\xEFve\x94 \x97 se\xF1or"
+        ));
+        assert!(pdf_contains_bytes(
+            &pdf,
+            b"/BaseFont /Helvetica /Encoding /WinAnsiEncoding"
+        ));
+        assert!(result.encoding_warnings.is_empty());
+        assert_pdf_xref_offsets_are_valid(&pdf);
+        assert_pdf_stream_lengths_match(&pdf);
+    }
+
+    #[test]
+    fn pdf_export_replaces_non_winansi_text_and_records_warning() {
+        let mut document = Document::new_untitled();
+        document.sections[0].page = compact_test_page();
+        document.sections[0].blocks = vec![paragraph_block("漢字 text")];
+
+        let result = export_pdf_with_options(&document, PdfExportOptions::default())
+            .expect("pdf export should succeed");
+        let pdf = result.bytes;
+
+        assert!(pdf_contains_bytes(&pdf, b"?? text"));
+        assert_eq!(
+            result.encoding_warnings,
+            vec![
+                PdfEncodingWarning {
+                    example: '字',
+                    count: 1
+                },
+                PdfEncodingWarning {
+                    example: '漢',
+                    count: 1
+                },
+            ]
+        );
+        assert_pdf_xref_offsets_are_valid(&pdf);
+        assert_pdf_stream_lengths_match(&pdf);
+
+        let mut ascii_document = Document::new_untitled();
+        ascii_document.sections[0].blocks = vec![paragraph_block("Plain")];
+        let clean = export_pdf_with_options(&ascii_document, PdfExportOptions::default())
+            .expect("pdf export should succeed");
+        assert_eq!(clean.encoding_replacement_count, 0);
+        assert!(clean.encoding_warnings.is_empty());
+    }
+
+    #[test]
+    fn pdf_export_returns_a_layout_error_for_a_row_on_the_audit_page() {
+        let mut document = Document::new_untitled();
+        let section = &mut document.sections[0];
+        section.page = PageSetup {
+            width_mm: 100,
+            height_mm: 100,
+            margin_top_mm: 48,
+            margin_right_mm: 10,
+            margin_bottom_mm: 47,
+            margin_left_mm: 10,
+        };
+        assert!(section.page.validate().is_ok());
+        section.blocks = vec![Block::Table(Table {
+            column_widths: Vec::new(),
+            rows: vec![TableRow {
+                cells: vec![TableCell {
+                    blocks: vec![paragraph_block("Customer name")],
+                    presentation: Default::default(),
+                }],
+            }],
+        })];
+        assert_eq!(
+            export_basic_pdf(&document).unwrap_err(),
+            ExportError::PdfLayout {
+                section: 1,
+                element: "table row"
+            }
+        );
+    }
+
+    #[test]
+    fn pdf_export_returns_layout_errors_for_constrained_figures_and_glyphs() {
+        let mut document = Document::new_untitled();
+        let section = &mut document.sections[0];
+        section.page = PageSetup {
+            width_mm: 100,
+            height_mm: 100,
+            margin_top_mm: 48,
+            margin_right_mm: 10,
+            margin_bottom_mm: 47,
+            margin_left_mm: 10,
+        };
+        section.blocks = vec![Block::Image(ImageBlock {
+            asset_id: "missing".into(),
+            presentation: Default::default(),
+            alt_text: Some("Caption".into()),
+        })];
+        assert_eq!(
+            export_basic_pdf(&document).unwrap_err(),
+            ExportError::PdfLayout {
+                section: 1,
+                element: "figure"
+            }
+        );
+
+        let section = &mut document.sections[0];
+        section.page.margin_left_mm = 49;
+        section.page.margin_right_mm = 49;
+        section.blocks = vec![paragraph_block("W")];
+        assert!(section.page.validate().is_ok());
+        assert_eq!(
+            export_basic_pdf(&document).unwrap_err(),
+            ExportError::PdfLayout {
+                section: 1,
+                element: "body text"
+            }
+        );
+    }
+
+    #[test]
+    fn pdf_figure_fits_a_tall_image_and_keeps_all_caption_lines() {
+        let caption = "Caption line ".repeat(36);
+        let figure = layout_pdf_figure(
+            &PdfProjectedFigure {
+                section_index: 0,
+                alt_text: None,
+                caption: Some(caption.clone()),
+                alignment: ImageAlignment::Center,
+                scale_percent: 100,
+                jpeg: Some(PdfJpegImageCandidate {
+                    asset_id: "portrait.jpg".into(),
+                    width_px: 1,
+                    height_px: 8192,
+                    components: 3,
+                }),
+            },
+            100.0,
+        )
+        .expect("the figure should fit horizontally");
+        let body_height = 55.0;
+        let chunks = split_oversized_pdf_figure(figure, body_height);
+        assert!(chunks.len() > 1);
+        let image = chunks[0]
+            .image
+            .as_ref()
+            .expect("the first chunk has the image");
+        assert!(image.width > 0.001 && image.width < 0.05);
+        assert!(chunks.iter().all(|chunk| chunk.block_height <= body_height));
+        assert!(chunks.iter().skip(1).all(|chunk| chunk.image.is_none()));
+        let rendered_caption = chunks
+            .into_iter()
+            .flat_map(|chunk| chunk.lines)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(rendered_caption, caption.trim_end());
+    }
+
+    #[test]
+    fn pdf_export_checks_body_space_again_after_different_first_page() {
+        let mut document = Document::new_untitled();
+        let section = &mut document.sections[0];
+        section.page = compact_test_page();
+        section.page_regions.different_first_page = true;
+        let region_paragraph = PageRegionBlock::Paragraph(PageRegionParagraph {
+            inlines: vec![Inline::text("Page region")],
+        });
+        section.page_regions.header.blocks = vec![region_paragraph.clone(); 5];
+        section.page_regions.footer.blocks = vec![region_paragraph; 6];
+        section.blocks = vec![Block::Table(Table {
+            column_widths: Vec::new(),
+            rows: vec![TableRow {
+                cells: vec![TableCell {
+                    blocks: vec![paragraph_block("Wide cell text ".repeat(80))],
+                    presentation: Default::default(),
+                }],
+            }],
+        })];
+        assert_eq!(
+            export_basic_pdf(&document).unwrap_err(),
+            ExportError::PdfLayout {
+                section: 1,
+                element: "table row"
+            }
+        );
+
+        document.sections[0].page_regions.footer.blocks.pop();
+        let pages =
+            paginate_pdf(&document).expect("smaller second-page footer makes room for rows");
+        assert!(pages.len() > 2);
+        assert!(pages.iter().all(|page| {
+            page.body_items
+                .iter()
+                .map(|item| item.height())
+                .sum::<f32>()
+                <= page.body_top - page.body_bottom
+        }));
+    }
+
+    #[test]
+    fn pdf_text_wraps_wide_glyphs_to_body_cell_figure_and_region_bounds() {
+        let mut document = Document::new_untitled();
+        let groups = "WWW ".repeat(20);
+        let section = &mut document.sections[0];
+        section.page_regions.header.blocks =
+            vec![PageRegionBlock::Paragraph(PageRegionParagraph {
+                inlines: vec![Inline::text(groups.clone())],
+            })];
+        section.blocks = vec![
+            paragraph_block(format!("{groups}END")),
+            Block::Table(Table {
+                column_widths: vec![150, 850],
+                rows: vec![TableRow {
+                    cells: vec![
+                        TableCell {
+                            blocks: vec![paragraph_block("W".repeat(32))],
+                            presentation: Default::default(),
+                        },
+                        TableCell {
+                            blocks: Vec::new(),
+                            presentation: Default::default(),
+                        },
+                    ],
+                }],
+            }),
+            Block::Image(ImageBlock {
+                asset_id: "missing".into(),
+                presentation: ImagePresentation {
+                    scale_percent: 25,
+                    ..Default::default()
+                },
+                alt_text: Some("W".repeat(32)),
+            }),
+        ];
+        let pages = paginate_pdf(&document).expect("the content should wrap");
+        let mut body_group_count = 0;
+        let mut table_w_count = 0;
+        let mut figure_w_count = 0;
+        for page in &pages {
+            let page_width = pdf_content_width(&page.page_setup);
+            assert!(page.header_lines.len() > 1);
+            for line in &page.header_lines {
+                assert!(pdf_text_width(line.text.chars(), PDF_REGION_FONT_SIZE) <= page_width);
+            }
+            for item in &page.body_items {
+                match item {
+                    PdfPageBodyItem::TextLine(line) => {
+                        body_group_count += line.text.matches("WWW").count();
+                        assert!(pdf_text_width(line.text.chars(), PDF_FONT_SIZE) <= page_width);
+                    }
+                    PdfPageBodyItem::TableRow(row) => {
+                        let width = row.cell_widths[0] - 2.0 * PDF_TABLE_CELL_PADDING;
+                        for line in &row.cells[0].lines {
+                            table_w_count += line.text.matches('W').count();
+                            assert!(
+                                pdf_text_width(line.text.chars(), PDF_TABLE_FONT_SIZE) <= width
+                            );
+                        }
+                    }
+                    PdfPageBodyItem::Figure(figure) => {
+                        let width = figure.width - 2.0 * PDF_FIGURE_PADDING;
+                        for line in &figure.lines {
+                            figure_w_count += line.matches('W').count();
+                            assert!(pdf_text_width(line.chars(), PDF_FIGURE_FONT_SIZE) <= width);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            (body_group_count, table_w_count, figure_w_count),
+            (20, 32, 32)
+        );
+        assert!(pdf_contains(&export_basic_pdf(&document).unwrap(), "END"));
+    }
+
+    #[test]
+    fn pdf_page_field_widths_allow_multiple_digits_without_splitting_fields() {
+        let mut document = Document::new_untitled();
+        let section = &mut document.sections[0];
+        section.page = compact_test_page();
+        section.page_regions.header.blocks =
+            vec![PageRegionBlock::Paragraph(PageRegionParagraph {
+                inlines: vec![
+                    Inline::text("W".repeat(19)),
+                    Inline::field(PageField::PageNumber),
+                    Inline::text(" of "),
+                    Inline::field(PageField::PageCount),
+                ],
+            })];
+        section.blocks = (0..9).map(|_| Block::PageBreak).collect();
+        section.blocks.push(paragraph_block("Last page"));
+        let result = export_pdf_with_options(
+            &document,
+            PdfExportOptions {
+                page_range: Some(PdfPageRange { start: 10, end: 10 }),
+            },
+        )
+        .unwrap();
+        assert!(pdf_contains(&result.bytes, "(10 of 10)"));
+        assert!(result.encoding_warnings.is_empty());
+    }
+
+    #[test]
+    fn pdf_export_only_counts_written_pages_and_bounds_warning_examples() {
+        let mut document = Document::new_untitled();
+        let section = &mut document.sections[0];
+        section.page_regions.different_first_page = true;
+        section.page_regions.first_header.blocks =
+            vec![PageRegionBlock::Paragraph(PageRegionParagraph {
+                inlines: vec![Inline::text("李李")],
+            })];
+        let unsupported: String = (0x4e00..0x4e20).filter_map(char::from_u32).collect();
+        section.blocks = vec![
+            paragraph_block(unsupported),
+            Block::PageBreak,
+            paragraph_block("Café"),
+        ];
+        let all = export_pdf_with_options(&document, PdfExportOptions::default()).unwrap();
+        assert_eq!(all.encoding_replacement_count, 34);
+        assert_eq!(
+            all.encoding_warnings.len(),
+            PDF_MAX_ENCODING_WARNING_EXAMPLES
+        );
+        assert!(all.encoding_warnings.contains(&PdfEncodingWarning {
+            example: '李',
+            count: 2
+        }));
+        let clean = export_pdf_with_options(
+            &document,
+            PdfExportOptions {
+                page_range: Some(PdfPageRange { start: 2, end: 2 }),
+            },
+        )
+        .unwrap();
+        assert_eq!(clean.encoding_replacement_count, 0);
+        assert!(clean.encoding_warnings.is_empty());
+        assert!(pdf_contains_bytes(&clean.bytes, b"Caf\xE9"));
+    }
+
     fn compact_test_page() -> PageSetup {
         PageSetup {
             width_mm: 80,
@@ -6271,6 +7076,13 @@ mod tests {
             format: Default::default(),
             inlines: vec![Inline::text(text)],
         })
+    }
+
+    fn page_region(inlines: Vec<Inline>) -> PageRegion {
+        PageRegion {
+            blocks: vec![PageRegionBlock::Paragraph(PageRegionParagraph { inlines })],
+            ..PageRegion::default()
+        }
     }
 
     fn linked_inline(text: impl Into<String>, href: impl Into<String>) -> Inline {
@@ -6344,6 +7156,77 @@ mod tests {
     fn pdf_contains(pdf: &[u8], needle: &str) -> bool {
         pdf.windows(needle.len())
             .any(|window| window == needle.as_bytes())
+    }
+
+    fn pdf_contains_bytes(pdf: &[u8], needle: &[u8]) -> bool {
+        pdf.windows(needle.len()).any(|window| window == needle)
+    }
+
+    fn assert_pdf_xref_offsets_are_valid(pdf: &[u8]) {
+        let tail = String::from_utf8_lossy(&pdf[pdf.len().saturating_sub(64)..]);
+        let startxref = tail
+            .find("startxref\n")
+            .and_then(|index| {
+                tail[index + "startxref\n".len()..]
+                    .split_whitespace()
+                    .next()
+                    .and_then(|value| value.parse::<usize>().ok())
+            })
+            .expect("PDF trailer should expose a startxref offset");
+        let xref = String::from_utf8_lossy(&pdf[startxref..]);
+        let mut lines = xref.split('\n');
+        assert_eq!(lines.next(), Some("xref"));
+        let count = lines
+            .next()
+            .and_then(|header| header.split_whitespace().nth(1))
+            .and_then(|declared| declared.parse::<usize>().ok())
+            .expect("xref subsection should declare an entry count");
+        for (index, entry) in lines.take(count).enumerate() {
+            let offset = entry
+                .get(..10)
+                .and_then(|digits| digits.parse::<usize>().ok())
+                .unwrap_or_else(|| panic!("xref entry {index} should start with offset digits"));
+            if index == 0 {
+                assert_eq!(offset, 0);
+                continue;
+            }
+            let object_header = format!("{index} 0 obj");
+            assert!(
+                pdf[offset..].starts_with(object_header.as_bytes()),
+                "xref offset for object {index} should point at its header"
+            );
+        }
+    }
+
+    fn assert_pdf_stream_lengths_match(pdf: &[u8]) {
+        let mut remaining: &[u8] = pdf;
+        while let Some(marker) = remaining
+            .windows(b"\nstream\n".len())
+            .position(|window| window == b"\nstream\n")
+        {
+            let header = &remaining[..marker];
+            let length_start = header
+                .windows(b"/Length ".len())
+                .rposition(|window| window == b"/Length ")
+                .map(|index| index + b"/Length ".len())
+                .expect("stream should declare a /Length");
+            let length_end = remaining[length_start..]
+                .iter()
+                .position(|&byte| byte == b' ')
+                .expect("/Length value should be delimited by a space");
+            let length =
+                String::from_utf8_lossy(&remaining[length_start..length_start + length_end])
+                    .parse::<usize>()
+                    .expect("/Length should be numeric");
+            let stream_start = marker + b"\nstream\n".len();
+            let stream_end = stream_start + length;
+            assert_eq!(
+                &remaining[stream_end..stream_end + b"\nendstream".len()],
+                b"\nendstream",
+                "declared /Length {length} should match the encoded stream bytes"
+            );
+            remaining = &remaining[stream_end..];
+        }
     }
 
     fn synthetic_jpeg(width_px: u16, height_px: u16, components: u8) -> Vec<u8> {

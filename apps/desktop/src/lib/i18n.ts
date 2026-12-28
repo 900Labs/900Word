@@ -1,6 +1,58 @@
 export type UiLocaleTag = 'en-US' | 'es-ES' | 'ar';
 
 export type UiStringKey =
+  | 'pastePlainText'
+  | 'pasteTitle'
+  | 'pasteLabel'
+  | 'pasteHint'
+  | 'pasteRecording'
+  | 'reviewPasteLimit'
+  | 'reviewDropLimit'
+  | 'reviewBoundaryLimit'
+  | 'writerIndexHint'
+  | 'reviewDeleteLimit'
+  | 'editContents'
+  | 'refreshContents'
+  | 'contentsTitle'
+  | 'removeContents'
+  | 'contentsRemoved'
+  | 'contentsEdited'
+  | 'contentsHint'
+  | 'refreshHint'
+  | 'contentsEmpty'
+  | 'contentsLimit'
+  | 'contentsTarget'
+  | 'entryLabel'
+  | 'entryLevel'
+  | 'entryIndent'
+  | 'entryUp'
+  | 'entryDown'
+  | 'removeEntry'
+  | 'missingTarget'
+  | 'contentsError'
+  | 'revisionHistory'
+  | 'historyHint'
+  | 'historyEmpty'
+  | 'restoreRevision'
+  | 'historyRestored'
+  | 'historyStats'
+  | 'historyExcerpt'
+  | 'historyBlank'
+  | 'historySteps'
+  | 'previousEdit'
+  | 'headingLevel'
+  | 'normalParagraph'
+  | 'pageBreak'
+  | 'breakUnavailable'
+  | 'breakInserted'
+  | 'resumeDocument'
+  | 'columnsLabel'
+  | 'rowsLabel'
+  | 'changesPending'
+  | 'manageTemplates'
+  | 'newFile'
+  | 'writingTools'
+  | 'warningDetails'
   | 'about'
   | 'about900Word'
   | 'accept'
@@ -62,6 +114,8 @@ export type UiStringKey =
   | 'custom'
   | 'created'
   | 'dateField'
+  | 'dateFieldFormat'
+  | 'dateFieldDefault'
   | 'decreaseIndent'
   | 'deleteColumn'
   | 'deleteComment'
@@ -103,8 +157,10 @@ export type UiStringKey =
   | 'dictionarySourceUserFolder'
   | 'dictionaryUnavailable'
   | 'dictionaryUnavailableOption'
+  | 'differentEvenPages'
   | 'differentFirstPage'
   | 'documentActions'
+  | 'documentEditor'
   | 'documentFormat'
   | 'documentInspector'
   | 'documentNavigation'
@@ -117,12 +173,21 @@ export type UiStringKey =
   | 'dirty'
   | 'discard'
   | 'deletion'
+  | 'draftDecisionCancel'
+  | 'draftDecisionDescription'
+  | 'draftDecisionTitle'
   | 'draftView'
   | 'edit'
   | 'editor'
   | 'editorReadOnly'
+  | 'recoveryListUnavailable'
+  | 'sourceOverwriteProtected'
   | 'editingToolbar'
   | 'emptyChangeText'
+  | 'evenFooter'
+  | 'evenFooterFields'
+  | 'evenHeader'
+  | 'evenHeaderFields'
   | 'export'
   | 'externalLink'
   | 'exportHtml'
@@ -203,7 +268,6 @@ export type UiStringKey =
   | 'insertImage'
   | 'insertFootnote'
   | 'insertEndnote'
-  | 'insertOrUpdateTableOfContents'
   | 'insertTable'
   | 'insertTableShort'
   | 'installedDictionaries'
@@ -271,6 +335,8 @@ export type UiStringKey =
   | 'noRecentDocuments'
   | 'noRecoveryDrafts'
   | 'noteBodyRequired'
+  | 'editNote'
+  | 'noteUpdated'
   | 'noteBodyTooLong'
   | 'noteInsertionUnavailable'
   | 'footnoteInserted'
@@ -331,6 +397,18 @@ export type UiStringKey =
   | 'printDescription'
   | 'printFrame'
   | 'printPrepared'
+  | 'pdfReview'
+  | 'pdfReplacements'
+  | 'shareReview'
+  | 'pendingDeletions'
+  | 'docxShareReview'
+  | 'pendingDocxParagraphBreaks'
+  | 'pendingDocxParagraphBreaksAndDeletions'
+  | 'continueDocxExport'
+  | 'cancelShare'
+  | 'shareAnyway'
+  | 'printUnavailable'
+  | 'closePrintPreview'
   | 'properties'
   | 'privacyWarnings'
   | 'projection'
@@ -435,7 +513,6 @@ export type UiStringKey =
   | 'tableDeleted'
   | 'tableInserted'
   | 'tableOfContents'
-  | 'tableOfContentsUpdated'
   | 'tableRows'
   | 'tableUpdated'
   | 'tables'
@@ -486,6 +563,58 @@ export interface UiLocaleInfo {
 }
 
 const english: UiStrings = {
+  pastePlainText: 'Paste as plain text…',
+  pasteTitle: 'Paste as plain text',
+  pasteLabel: 'Text to insert',
+  pasteHint: 'Press {shortcut} here to preview the text. To keep formatting, paste directly into the document.',
+  pasteRecording: 'Recording is on. Review paragraph breaks in 900Word before sharing.',
+  reviewPasteLimit: 'Paste text in one body paragraph. Avoid pending changes, tables and objects.',
+  reviewDropLimit: 'Cannot drop here. Drag plain, unchanged text into a body paragraph or use Paste as plain text.',
+  reviewBoundaryLimit: 'Accept or reject the pasted paragraphs before changing their structure.',
+  writerIndexHint: 'Update Index in LibreOffice Writer keeps your title but replaces custom entries with the document outline.',
+  reviewDeleteLimit: 'While recording, select the words to remove and press Backspace or Delete.',
+  editContents: 'Edit contents',
+  refreshContents: 'Refresh contents',
+  contentsTitle: 'Title',
+  removeContents: 'Remove contents',
+  contentsRemoved: 'Table of contents removed',
+  contentsEdited: 'Table of contents updated',
+  contentsHint: 'Edit labels here without changing the headings in your document.',
+  refreshHint: 'Apply to replace custom labels and order with Headings 1–3. Your title stays.',
+  contentsEmpty: 'Apply Heading 1, 2 or 3 to text in the document, then refresh the contents.',
+  contentsLimit: 'A table of contents can include up to 512 headings.',
+  contentsTarget: 'Add a heading…',
+  entryLabel: 'Entry {n}',
+  entryLevel: 'Level for entry {n}',
+  entryIndent: 'Level {n}',
+  entryUp: 'Move entry {n} up',
+  entryDown: 'Move entry {n} down',
+  removeEntry: 'Remove entry {n}',
+  missingTarget: 'Heading missing or repeated. Remove this entry or refresh the contents.',
+  contentsError: 'Use 1–120 characters for the title and 1–240 for each label.',
+  revisionHistory: 'Revision history',
+  historyHint: 'Up to 100 earlier edits in this session. Restore changes the draft and can be undone. Save to keep the result.',
+  historyEmpty: 'No earlier edits in this session yet.',
+  restoreRevision: 'Restore',
+  historyRestored: 'Earlier draft restored',
+  historyStats: '{words} words · {blocks} blocks',
+  historyExcerpt: 'Draft excerpt',
+  historyBlank: 'No text to preview',
+  historySteps: '{n} edits ago',
+  previousEdit: 'Previous edit',
+  headingLevel: 'Heading {level}',
+  normalParagraph: 'Normal paragraph',
+  pageBreak: 'Page break',
+  breakUnavailable: 'Place the cursor in a paragraph or heading to insert a page break.',
+  breakInserted: 'Page break inserted',
+  resumeDocument: 'Continue editing',
+  columnsLabel: 'Columns',
+  rowsLabel: 'Rows',
+  changesPending: 'Unsaved changes',
+  manageTemplates: 'Manage templates',
+  newFile: 'New document',
+  writingTools: 'Editing tools',
+  warningDetails: 'Import warnings',
   about: 'About',
   about900Word: 'About 900Word',
   accept: 'Accept',
@@ -547,6 +676,8 @@ const english: UiStrings = {
   custom: 'Custom',
   created: 'Created',
   dateField: 'Date',
+  dateFieldFormat: 'Date format',
+  dateFieldDefault: 'Default',
   decreaseIndent: 'Decrease indent',
   deleteColumn: 'Delete column',
   deleteComment: 'Delete comment',
@@ -589,6 +720,7 @@ const english: UiStrings = {
   dictionaryUnavailable:
     'The selected dictionary is not installed. Spell checks fall back to the bundled English bootstrap dictionary when needed.',
   dictionaryUnavailableOption: 'Unavailable ({languageTag})',
+  differentEvenPages: 'Different even pages',
   differentFirstPage: 'Different first page',
   documentActions: 'Document actions',
   documentFormat: 'Document format',
@@ -607,8 +739,18 @@ const english: UiStrings = {
   edit: 'Edit',
   editor: 'Editor',
   editorReadOnly: 'Editor is read-only',
+  documentEditor: 'Document editor',
+  draftDecisionCancel: 'Cancel',
+  draftDecisionDescription: 'Save your changes before leaving this document?',
+  draftDecisionTitle: 'Unsaved changes',
+  recoveryListUnavailable: 'The recovery list is unavailable. You can still save documents.',
+  sourceOverwriteProtected: 'Some content could not be imported. Use Save As to keep the original file safe.',
   editingToolbar: 'Editing toolbar',
   emptyChangeText: 'Empty text change',
+  evenFooter: 'Even-page footer',
+  evenFooterFields: 'Even-page footer fields',
+  evenHeader: 'Even-page header',
+  evenHeaderFields: 'Even-page header fields',
   export: 'Export',
   externalLink: 'External link',
   exportHtml: 'Export HTML',
@@ -689,7 +831,6 @@ const english: UiStrings = {
   insertFootnote: 'Footnote',
   insertEndnote: 'Endnote',
   insertImage: 'Insert image',
-  insertOrUpdateTableOfContents: 'Insert/update contents',
   insertTable: 'Insert table',
   insertTableShort: 'Insert',
   installedDictionaries: 'Installed dictionaries',
@@ -754,7 +895,9 @@ const english: UiStrings = {
   noRecentDocuments: 'No recent documents',
   noRecoveryDrafts: 'No recovery drafts',
   noteBodyRequired: 'Enter note text before inserting it.',
-  noteBodyTooLong: 'Note is too long. Keep it under {max} characters.',
+  editNote: 'Edit note {label}',
+  noteUpdated: 'Note updated',
+  noteBodyTooLong: 'Use at most {max} characters.',
   noteInsertionUnavailable: 'Place the cursor in editable text before inserting a note.',
   footnoteInserted: 'Footnote inserted',
   footnotePrompt: 'Footnote text',
@@ -813,10 +956,22 @@ const english: UiStrings = {
   previousChange: 'Previous change',
   previousComment: 'Previous comment',
   previousIssue: 'Previous issue',
-  print: 'Prepare print',
+  print: 'Print',
   printDescription: 'Sanitized WebView/browser print prep',
   printFrame: 'Sanitized print view',
-  printPrepared: 'Sanitized print view prepared',
+  printPrepared: 'Print requested',
+  pdfReview: 'Check the exported PDF',
+  pdfReplacements: 'The PDF was saved. Unsupported characters ({examples}) were replaced with “?” in {count} places. Check the file before sharing or use Print to preserve the text.',
+  shareReview: 'Include pending deletions?',
+  pendingDeletions: 'Readers may see text marked for deletion. Cancel and accept the deletions first to remove that text from the copy.',
+  docxShareReview: 'Export DOCX with unreviewed paragraph breaks?',
+  pendingDocxParagraphBreaks: 'Inserted paragraph breaks lose their review markers in the DOCX copy. Readers can no longer reject those breaks to restore the previous layout. Cancel to review them in 900Word or save them in an ODT file.',
+  pendingDocxParagraphBreaksAndDeletions: 'Inserted paragraph breaks lose their review markers in the DOCX copy. Readers can no longer reject those breaks and may see text marked for deletion. Cancel to review the breaks and accept pending deletions in 900Word before exporting.',
+  continueDocxExport: 'Continue with DOCX export',
+  cancelShare: 'Cancel',
+  shareAnyway: 'Continue with deletions',
+  printUnavailable: 'Print could not start. Try again or export a copy.',
+  closePrintPreview: 'Close the previous print preview before printing again.',
   properties: 'Properties',
   privacyWarnings: 'Privacy warnings',
   projection: 'Projection',
@@ -892,10 +1047,10 @@ const english: UiStrings = {
   spacingAfter: 'Spacing after',
   spacingBefore: 'Spacing before',
   strikethrough: 'Strike',
-  subscript: 'Sub',
-  superscript: 'Sup',
+  subscript: 'Subscript',
+  superscript: 'Superscript',
   telemetry: 'Telemetry',
-  trackChangesPrivacyWarning: 'Tracked changes can reveal edit history and deleted text in saved files.',
+  trackChangesPrivacyWarning: 'Other apps may lose revisions and show deleted text. Resolve changes and check the contents here before sharing.',
   trackChangesRecordingOff: 'Track changes recording off',
   trackChangesRecordingOn: 'Track changes recording on',
   trackChangesStatus: 'Track changes status',
@@ -921,7 +1076,6 @@ const english: UiStrings = {
   tableDeleted: 'Table deleted',
   tableInserted: 'Table inserted',
   tableOfContents: 'Table of contents',
-  tableOfContentsUpdated: 'Contents updated from Heading 1-3',
   tableRows: 'Table rows',
   tableUpdated: 'Table updated',
   tables: 'Tables',
@@ -965,6 +1119,94 @@ const english: UiStrings = {
 };
 
 const spanish: Partial<UiStrings> = {
+  pastePlainText: 'Pegar como texto sin formato…',
+  pasteTitle: 'Pegar como texto sin formato',
+  pasteLabel: 'Texto que se insertará',
+  pasteHint: 'Pulsa {shortcut} aquí para ver el texto. Para conservar el formato, pega directamente en el documento.',
+  pasteRecording: 'La grabación está activa. Revisa los saltos de párrafo en 900Word antes de compartir.',
+  reviewPasteLimit: 'Pega texto en un solo párrafo del cuerpo. Evita los cambios pendientes, las tablas y los objetos.',
+  reviewDropLimit: 'No se puede soltar aquí. Arrastra texto sin cambios a un párrafo o usa Pegar como texto sin formato.',
+  reviewBoundaryLimit: 'Acepta o rechaza los párrafos pegados antes de cambiar su estructura.',
+  writerIndexHint: 'Actualizar índice en LibreOffice Writer conserva el título y sustituye las entradas personalizadas por el esquema del documento.',
+  all: 'Todos',
+  accept: 'Aceptar',
+  reject: 'Rechazar',
+  acceptAll: 'Aceptar todo',
+  rejectAll: 'Rechazar todo',
+  insertion: 'Inserción',
+  deletion: 'Eliminación',
+  noTrackedChanges: 'No hay cambios registrados',
+  reviewChanges: 'Revisar cambios',
+  recordChanges: 'Grabar cambios',
+  trackedChanges: 'Control de cambios',
+  recording: 'Grabando',
+  notRecording: 'Sin grabar',
+  comments: 'Comentarios',
+  unresolvedComments: 'Pendientes',
+  footnotes: 'Notas al pie',
+  endnotes: 'Notas finales',
+  trackChangesRecordingOn: 'Grabación de cambios activada',
+  trackChangesRecordingOff: 'Grabación de cambios desactivada',
+  reviewDeleteLimit: 'Al grabar cambios, selecciona las palabras y pulsa Retroceso o Suprimir.',
+  editContents: 'Editar índice',
+  refreshContents: 'Actualizar índice',
+  contentsTitle: 'Título',
+  removeContents: 'Quitar índice',
+  contentsRemoved: 'Índice eliminado',
+  contentsEdited: 'Índice actualizado',
+  contentsHint: 'Edita las etiquetas sin cambiar los títulos del documento.',
+  refreshHint: 'Aplica para reemplazar las etiquetas y el orden con los títulos 1–3. Se conserva el título del índice.',
+  contentsEmpty: 'Usa Título 1, 2 o 3 en el documento y actualiza el índice.',
+  contentsLimit: 'El índice admite hasta 512 títulos.',
+  contentsTarget: 'Añadir título…',
+  entryLabel: 'Entrada {n}',
+  entryLevel: 'Nivel de la entrada {n}',
+  entryIndent: 'Nivel {n}',
+  entryUp: 'Subir entrada {n}',
+  entryDown: 'Bajar entrada {n}',
+  removeEntry: 'Quitar entrada {n}',
+  missingTarget: 'Título ausente o repetido. Quita la entrada o actualiza el índice.',
+  contentsError: 'Usa entre 1 y 120 caracteres en el título y entre 1 y 240 en cada etiqueta.',
+  revisionHistory: 'Historial de versiones',
+  historyHint: 'Hasta 100 ediciones anteriores en esta sesión. Puedes deshacer la restauración del borrador. Guarda para conservar el resultado.',
+  historyEmpty: 'Todavía no hay ediciones anteriores en esta sesión.',
+  restoreRevision: 'Restaurar',
+  historyRestored: 'Borrador anterior restaurado',
+  historyStats: '{words} palabras · {blocks} bloques',
+  historyExcerpt: 'Fragmento del borrador',
+  historyBlank: 'Sin texto para mostrar',
+  historySteps: 'Hace {n} ediciones',
+  previousEdit: 'Edición anterior',
+  trackChangesPrivacyWarning: 'Otras aplicaciones pueden perder revisiones y mostrar texto eliminado. Resuelve los cambios y revisa el índice aquí antes de compartir.',
+  subscript: 'Subíndice',
+  superscript: 'Superíndice',
+  tableOfContents: 'Índice',
+  headingLevel: 'Título {level}',
+  normalParagraph: 'Párrafo normal',
+  pageBreak: 'Salto de página',
+  breakUnavailable: 'Coloca el cursor en un párrafo o título para insertar un salto de página.',
+  breakInserted: 'Salto de página insertado',
+  resumeDocument: 'Seguir editando',
+  columnsLabel: 'Columnas',
+  rowsLabel: 'Filas',
+  changesPending: 'Cambios sin guardar',
+  manageTemplates: 'Gestionar plantillas',
+  newFile: 'Nuevo documento',
+  writingTools: 'Herramientas de edición',
+  warningDetails: 'Avisos de importación',
+  insertFootnote: 'Nota al pie',
+  insertEndnote: 'Nota al final',
+  footnotePrompt: 'Texto de la nota al pie',
+  endnotePrompt: 'Texto de la nota al final',
+  editNote: 'Editar nota {label}',
+  noteUpdated: 'Nota actualizada',
+  apply: 'Aplicar',
+  noteBodyTooLong: 'Usa un máximo de {max} caracteres.',
+  footnoteInserted: 'Nota al pie insertada',
+  endnoteInserted: 'Nota al final insertada',
+  insertTable: 'Insertar tabla',
+  notes: 'Notas',
+  noteInsertionUnavailable: 'Coloca el cursor en el texto editable para insertar una nota.',
   about: 'Acerca de',
   about900Word: 'Acerca de 900Word',
   applyPage: 'Aplicar pagina',
@@ -984,6 +1226,9 @@ const spanish: Partial<UiStrings> = {
   chooseExportLocation: 'Elija formato y ubicacion de exportacion.',
   clearSpelling: 'Limpiar ortografia',
   custom: 'Personalizado',
+  dateField: 'Fecha',
+  dateFieldFormat: 'Formato de fecha',
+  dateFieldDefault: 'Predeterminado',
   dictionary: 'Diccionario',
   dictionaryAffFile: 'Archivo AFF',
   dictionaryAffNotSelected: 'AFF no seleccionado',
@@ -1021,6 +1266,7 @@ const spanish: Partial<UiStrings> = {
   dictionaryUnavailable:
     'El diccionario seleccionado no esta instalado. La revision ortografica usara el diccionario ingles incluido cuando sea necesario.',
   dictionaryUnavailableOption: 'No disponible ({languageTag})',
+  differentEvenPages: 'Diferente en páginas pares',
   documentActions: 'Acciones del documento',
   documentFormat: 'Formato de documento',
   documentNavigation: 'Navegacion',
@@ -1033,7 +1279,17 @@ const spanish: Partial<UiStrings> = {
   edit: 'Editar',
   editor: 'Editor',
   editorReadOnly: 'El editor es de solo lectura',
+  documentEditor: 'Editor de documentos',
+  draftDecisionCancel: 'Cancelar',
+  draftDecisionDescription: '¿Quieres guardar los cambios antes de salir de este documento?',
+  draftDecisionTitle: 'Cambios sin guardar',
+  recoveryListUnavailable: 'La lista de recuperación no está disponible. Puedes seguir guardando documentos.',
+  sourceOverwriteProtected: 'No se pudo importar parte del contenido. Usa Guardar como para conservar el archivo original.',
   editingToolbar: 'Barra de edicion',
+  evenFooter: 'Pie de página par',
+  evenFooterFields: 'Campos del pie de página par',
+  evenHeader: 'Encabezado de página par',
+  evenHeaderFields: 'Campos del encabezado de página par',
   export: 'Exportar',
   exportDocxDescription: 'Conversion DOCX acotada',
   exportHtmlDescription: 'HTML sin conexion saneado',
@@ -1130,10 +1386,22 @@ const spanish: Partial<UiStrings> = {
   previousChange: 'Cambio anterior',
   previousComment: 'Comentario anterior',
   previousIssue: 'Problema anterior',
-  print: 'Preparar impresion',
+  print: 'Imprimir',
   printDescription: 'Preparacion de impresion WebView/navegador saneada',
   printFrame: 'Vista de impresion saneada',
-  printPrepared: 'Vista de impresion saneada preparada',
+  printPrepared: 'Se ha solicitado la impresión',
+  pdfReview: 'Revisa el PDF exportado',
+  pdfReplacements: 'Se guardó el PDF. Se sustituyeron caracteres no admitidos ({examples}) por “?” en {count} posiciones. Revisa el archivo antes de compartirlo o usa Imprimir para conservar el texto.',
+  shareReview: '¿Incluir las eliminaciones pendientes?',
+  pendingDeletions: 'El texto marcado para eliminación puede quedar visible. Cancela y acepta los cambios para quitar ese texto de la copia.',
+  docxShareReview: '¿Exportar a DOCX con saltos de párrafo sin revisar?',
+  pendingDocxParagraphBreaks: 'Los saltos de párrafo insertados pierden sus marcas de revisión en la copia DOCX. Quien lea la copia ya no podrá rechazar esos saltos para recuperar la estructura anterior. Cancela para revisarlos en 900Word o conservarlos en un archivo ODT.',
+  pendingDocxParagraphBreaksAndDeletions: 'Los saltos de párrafo insertados pierden sus marcas de revisión en la copia DOCX. Quien lea la copia ya no podrá rechazar esos saltos y podría ver el texto marcado para eliminación. Cancela para revisar los saltos y aceptar las eliminaciones pendientes en 900Word antes de exportar.',
+  continueDocxExport: 'Continuar con la exportación a DOCX',
+  cancelShare: 'Cancelar',
+  shareAnyway: 'Continuar con las eliminaciones',
+  printUnavailable: 'No se pudo iniciar la impresión. Vuelve a intentarlo o exporta una copia.',
+  closePrintPreview: 'Cierra la vista previa anterior antes de volver a imprimir.',
   properties: 'Propiedades',
   quickAccess: 'Acceso rapido',
   recent: 'Recientes',
@@ -1174,7 +1442,7 @@ const spanish: Partial<UiStrings> = {
   startWriting: 'Empieza a escribir...',
   statusNoSpellingIssues: 'No se encontraron problemas de ortografia',
   stats: 'Estadisticas',
-  telemetry: 'Telemetria',
+  telemetry: 'Telemetría',
   typoReplacements: 'Corregir errores comunes',
   tableCellAlignment: 'Alinear celda',
   tableCellBackground: 'Relleno de celda',
@@ -1199,7 +1467,7 @@ const spanish: Partial<UiStrings> = {
   unresolved: 'Sin resolver',
   useTemplate: 'Usar plantilla',
   userDictionarySuffix: 'usuario',
-  version: 'Version',
+  version: 'Versión',
   view: 'Vista',
   width: 'Ancho',
   words: 'Palabras',
@@ -1212,7 +1480,146 @@ const spanish: Partial<UiStrings> = {
 const dictionaries: Record<UiLocaleTag, Partial<UiStrings>> = {
   'en-US': english,
   'es-ES': spanish,
-  ar: {}
+  ar: {
+    pastePlainText: 'لصق كنص عادي…',
+    pasteTitle: 'لصق كنص عادي',
+    pasteLabel: 'النص المراد إدراجه',
+    pasteHint: 'اضغط على {shortcut} هنا لمعاينة النص. للاحتفاظ بالتنسيق، الصق مباشرة في المستند.',
+    pasteRecording: 'تسجيل التغييرات مفعّل. راجع فواصل الفقرات في 900Word قبل المشاركة.',
+    reviewPasteLimit: 'الصق النص في فقرة واحدة من المتن. تجنب التغييرات المعلّقة والجداول والعناصر.',
+    reviewDropLimit: 'لا يمكن الإفلات هنا. اسحب نصًا بلا تغييرات إلى فقرة من المتن أو استخدم اللصق كنص عادي.',
+    reviewBoundaryLimit: 'اقبل الفقرات الملصقة أو ارفضها قبل تغيير بنيتها.',
+    writerIndexHint: 'يحتفظ تحديث الفهرس في LibreOffice Writer بالعنوان ويستبدل البنود المخصصة بمخطط المستند.',
+    all: 'الكل',
+    accept: 'قبول',
+    reject: 'رفض',
+    acceptAll: 'قبول الكل',
+    rejectAll: 'رفض الكل',
+    insertion: 'إدراج',
+    deletion: 'حذف',
+    noTrackedChanges: 'لا توجد تغييرات متعقبة',
+    reviewChanges: 'مراجعة التغييرات',
+    recordChanges: 'تسجيل التغييرات',
+    trackedChanges: 'تعقّب التغييرات',
+    recording: 'التسجيل مفعّل',
+    notRecording: 'التسجيل متوقف',
+    previousChange: 'التغيير السابق',
+    nextChange: 'التغيير التالي',
+    comments: 'التعليقات',
+    unresolvedComments: 'غير محلولة',
+    footnotes: 'حواشٍ سفلية',
+    endnotes: 'حواشٍ ختامية',
+    trackChangesRecordingOn: 'تم تفعيل تسجيل التغييرات',
+    trackChangesRecordingOff: 'تم إيقاف تسجيل التغييرات',
+    reviewDeleteLimit: 'أثناء التسجيل، حدّد الكلمات المراد حذفها ثم اضغط على مفتاح الحذف.',
+    editContents: 'تحرير الفهرس',
+    refreshContents: 'تحديث الفهرس',
+    contentsTitle: 'العنوان',
+    removeContents: 'إزالة الفهرس',
+    contentsRemoved: 'أُزيل الفهرس',
+    contentsEdited: 'حُدّث الفهرس',
+    contentsHint: 'عدّل التسميات هنا دون تغيير عناوين المستند.',
+    refreshHint: 'يستبدل التطبيق التسميات والترتيب بالعناوين من ١ إلى ٣ مع إبقاء عنوان الفهرس.',
+    contentsEmpty: 'طبّق نمط عنوان ١ أو ٢ أو ٣ على النص ثم حدّث الفهرس.',
+    contentsLimit: 'يمكن أن يضم الفهرس حتى ٥١٢ عنوانًا.',
+    contentsTarget: 'إضافة عنوان…',
+    entryLabel: 'البند {n}',
+    entryLevel: 'مستوى البند {n}',
+    entryIndent: 'المستوى {n}',
+    entryUp: 'نقل البند {n} للأعلى',
+    entryDown: 'نقل البند {n} للأسفل',
+    removeEntry: 'إزالة البند {n}',
+    missingTarget: 'العنوان مفقود أو مكرر. أزل هذا البند أو حدّث الفهرس.',
+    contentsError: 'استخدم ١–١٢٠ حرفًا للعنوان و١–٢٤٠ لكل تسمية.',
+    revisionHistory: 'سجل المراجعات',
+    historyHint: 'حتى ١٠٠ تعديل سابق في هذه الجلسة. يمكن التراجع عن استعادة المسودة. احفظ للاحتفاظ بالنتيجة.',
+    historyEmpty: 'لا توجد تعديلات سابقة في هذه الجلسة بعد.',
+    restoreRevision: 'استعادة',
+    historyRestored: 'استُعيدت المسودة السابقة',
+    historyStats: '{words} كلمة · {blocks} كتلة',
+    historyExcerpt: 'مقتطف من المسودة',
+    historyBlank: 'لا يوجد نص للمعاينة',
+    historySteps: 'قبل {n} تعديلات',
+    previousEdit: 'التعديل السابق',
+    trackChangesPrivacyWarning: 'قد تفقد التطبيقات الأخرى المراجعات وتعرض النص المحذوف. احسم التغييرات وراجع الفهرس هنا قبل المشاركة.',
+    subscript: 'نص منخفض',
+    superscript: 'نص مرتفع',
+    tableOfContents: 'الفهرس',
+    headingLevel: 'العنوان {level}',
+    normalParagraph: 'فقرة عادية',
+    pageBreak: 'فاصل صفحات',
+    breakUnavailable: 'ضع المؤشر في فقرة أو عنوان لإدراج فاصل صفحات.',
+    breakInserted: 'تم إدراج فاصل صفحات',
+    resumeDocument: 'متابعة التحرير',
+    columnsLabel: 'الأعمدة',
+    rowsLabel: 'الصفوف',
+    changesPending: 'تغييرات غير محفوظة',
+    manageTemplates: 'إدارة القوالب',
+    newFile: 'مستند جديد',
+    writingTools: 'أدوات التحرير',
+    warningDetails: 'تنبيهات الاستيراد',
+    insertFootnote: 'حاشية سفلية',
+    insertEndnote: 'حاشية ختامية',
+    footnotePrompt: 'نص الحاشية السفلية',
+    endnotePrompt: 'نص الحاشية الختامية',
+    edit: 'تحرير',
+    editNote: 'تحرير الحاشية {label}',
+    noteUpdated: 'تم تحديث الحاشية',
+    apply: 'تطبيق',
+    noteBodyTooLong: 'الحد الأقصى {max} حرفًا.',
+    footnoteInserted: 'تم إدراج حاشية سفلية',
+    endnoteInserted: 'تم إدراج حاشية ختامية',
+    insert: 'إدراج',
+    insertImage: 'إدراج صورة',
+    insertTable: 'إدراج جدول',
+    notes: 'الحواشي',
+    noteInsertionUnavailable: 'ضع المؤشر داخل نص قابل للتحرير لإدراج حاشية.',
+    open: 'فتح',
+    exportPdf: 'تصدير PDF',
+    shareReview: 'تضمين عمليات الحذف المعلّقة؟',
+    pendingDeletions: 'قد يرى القرّاء النص المعلَّم للحذف. ألغِ التصدير واقبل عمليات الحذف أولًا لإزالة ذلك النص من النسخة.',
+    docxShareReview: 'تصدير DOCX مع فواصل فقرات قيد المراجعة؟',
+    pendingDocxParagraphBreaks: 'تفقد فواصل الفقرات المُدرجة علامات المراجعة في نسخة DOCX. لن يتمكن القرّاء من رفض تلك الفواصل لاستعادة بنية الفقرات السابقة. ألغِ التصدير لمراجعتها في 900Word أو الاحتفاظ بها في ملف ODT.',
+    pendingDocxParagraphBreaksAndDeletions: 'تفقد فواصل الفقرات المُدرجة علامات المراجعة في نسخة DOCX. لن يتمكن القرّاء من رفض تلك الفواصل، وقد يظهر لهم النص المعلَّم للحذف. ألغِ التصدير لمراجعة الفواصل وقبول عمليات الحذف المعلّقة في 900Word قبل التصدير.',
+    continueDocxExport: 'متابعة تصدير DOCX',
+    cancelShare: 'إلغاء',
+    shareAnyway: 'المتابعة مع الحذف',
+    saved: 'تم الحفظ',
+    properties: 'الخصائص',
+    find: 'بحث',
+    close: 'إغلاق',
+    blankDocument: 'مستند فارغ',
+    file: 'ملف',
+    home: 'الرئيسية',
+    editor: 'المحرر',
+    startCenter: 'البدء',
+    settings: 'الإعدادات',
+    about: 'حول',
+    about900Word: 'حول 900Word',
+    version: 'الإصدار',
+    license: 'الترخيص',
+    documentFormat: 'تنسيق المستند',
+    telemetry: 'إرسال بيانات الاستخدام',
+    off: 'متوقف',
+    startWriting: 'ابدأ الكتابة…',
+    dateField: 'التاريخ',
+    dateFieldFormat: 'تنسيق التاريخ',
+    dateFieldDefault: 'افتراضي',
+    differentEvenPages: 'صفحات زوجية مختلفة',
+    discard: 'تجاهل',
+    documentEditor: 'محرر المستندات',
+    draftDecisionCancel: 'إلغاء',
+    draftDecisionDescription: 'هل تريد حفظ التغييرات قبل مغادرة هذا المستند؟',
+    draftDecisionTitle: 'تغييرات غير محفوظة',
+    editorReadOnly: 'المحرر للقراءة فقط',
+    evenFooter: 'تذييل الصفحة الزوجية',
+    evenFooterFields: 'حقول تذييل الصفحة الزوجية',
+    evenHeader: 'رأس الصفحة الزوجية',
+    evenHeaderFields: 'حقول رأس الصفحة الزوجية',
+    recoveryListUnavailable: 'قائمة الاسترداد غير متاحة. لا يزال بإمكانك حفظ المستندات.',
+    save: 'حفظ',
+    sourceOverwriteProtected: 'تعذر استيراد بعض المحتوى. استخدم «حفظ باسم» للحفاظ على الملف الأصلي.'
+  }
 };
 
 export const uiLocales: UiLocaleInfo[] = [

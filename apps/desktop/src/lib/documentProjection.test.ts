@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest';
+import { EditorState, TextSelection } from 'prosemirror-state';
+import { supportedSchema } from './editorSchema';
+import rustUntitled from './fixtures/untitled-rust.json';
 import {
   buildEditorSyncCommands,
+  buildPageRegionUpdateCommands,
   canEditProjectedDocument,
+  createPageRegionDraft,
   documentLinkTargets,
   documentLinkTargetsFromEditableBlocks,
   documentOutline,
@@ -10,14 +15,175 @@ import {
   documentToEditorDoc,
   documentToText,
   editorDocToWordCoreBlocks,
+  formattedDateFields,
   nextNoteLabelInDocument,
   noteSummariesInDocument,
   pageFieldTokens,
   pageRegionTextToBlocks,
   pageRegionToText,
+  pageRegionsHaveReadOnlyContent,
   trackedChangesInDocument,
-  type DocumentState
+  type DocumentState,
+  type Inline,
+  type PageRegion,
+  type PageRegions
 } from './documentProjection';
+
+it('round-trips edits to a Rust-serialized untitled document with omitted style properties', () => {
+  const document = rustUntitled as DocumentState;
+  expect(document.styles?.body.properties).toBeUndefined();
+  const doc = supportedSchema.nodeFromJSON(documentToEditorDoc(document));
+  const edited = EditorState.create({ doc }).tr.insertText('Draft').doc;
+  const blocks = editorDocToWordCoreBlocks(edited.toJSON(), document.styles);
+  expect(buildEditorSyncCommands(document, blocks)).toEqual([{
+    type: 'replace_block',
+    section_index: 0,
+    block_index: 0,
+    block: {
+      type: 'Paragraph',
+      value: { style: 'body', inlines: [{ text: 'Draft', marks: [], link: null }] }
+    }
+  }]);
+});
+
+it('projects invalid model text consistently in either direction', () => {
+  const document: DocumentState = {
+    meta: { title: 'Control characters' },
+    sections: [{ blocks: [{ type: 'Paragraph', value: { inlines: [{ text: 'A\f😀\uFFFFB' }] } }] }]
+  };
+  const doc = supportedSchema.nodeFromJSON(documentToEditorDoc(document));
+  expect(doc.textContent).toBe('A😀B');
+  const edited = EditorState.create({ doc }).tr.insertText('\u007FC', 1).doc;
+  expect(JSON.stringify(editorDocToWordCoreBlocks(edited.toJSON()))).toContain('CA😀B');
+});
+
+const pasteRevision = {
+  id: 'chg-multiparagraph-paste',
+  author: 'Field Editor',
+  created_at: '2026-01-05T10:00:00.123456789Z'
+};
+
+function boundary(side: 'before' | 'after', ordinal: number): Inline {
+  return {
+    text: '',
+    marks: [],
+    link: null,
+    tracked_change: {
+      id: pasteRevision.id,
+      kind: { paragraph_break: { ordinal, side } },
+      author: pasteRevision.author,
+      created_at: pasteRevision.created_at
+    }
+  };
+}
+
+it('round-trips paired tracked paragraph seams without adding text or editor positions', () => {
+  const insertion = (text: string): Inline => ({
+    text,
+    marks: ['Bold'],
+    link: null,
+    tracked_change: {
+      id: pasteRevision.id, kind: 'insertion', author: pasteRevision.author, created_at: pasteRevision.created_at
+    }
+  });
+  const paragraph = (inlines: Inline[]) => ({ type: 'Paragraph' as const, value: { style: 'body', inlines } });
+  const blocks = [
+    paragraph([{ text: 'Start 😀 ', marks: [], link: null }, insertion('alpha'), boundary('after', 0)]),
+    paragraph([boundary('before', 0), boundary('after', 1)]),
+    paragraph([boundary('before', 1), insertion('omega'), { text: ' tail', marks: [], link: null }])
+  ];
+  const document: DocumentState = { meta: { title: 'Recorded paste' }, sections: [{ blocks }] };
+  expect(documentProjectionWarnings(document)).toEqual([]);
+
+  const doc = supportedSchema.nodeFromJSON(documentToEditorDoc(document));
+  expect(doc.childCount).toBe(3);
+  expect(doc.child(1).nodeSize).toBe(2);
+  expect(doc.child(1).attrs.insertedBreakBefore).toEqual({
+    id: pasteRevision.id, author: pasteRevision.author, createdAt: pasteRevision.created_at, ordinal: 0
+  });
+  expect(doc.child(1).attrs.insertedBreakAfter.ordinal).toBe(1);
+  expect(doc.textBetween(0, doc.content.size, '\n')).toBe('Start 😀 alpha\n\nomega tail');
+  expect(editorDocToWordCoreBlocks(doc.toJSON())).toEqual(blocks);
+  expect(trackedChangesInDocument(document)).toEqual([{
+    ...pasteRevision, kind: 'insertion', text: 'alpha\n\nomega'
+  }]);
+
+  const caret = doc.child(0).nodeSize + doc.child(1).nodeSize + 1 + 'omega tail'.length;
+  const state = EditorState.create({ doc, selection: TextSelection.create(doc, caret) });
+  const edited = state.tr.insertText('!');
+  const editedBlocks = editorDocToWordCoreBlocks(edited.doc.toJSON());
+  expect(buildEditorSyncCommands(document, editedBlocks)).toEqual([{
+    type: 'replace_block', section_index: 0, block_index: 2, block: {
+      type: 'Paragraph', value: {
+        style: 'body', inlines: [boundary('before', 1), insertion('omega'), { text: ' tail!', marks: [], link: null }]
+      }
+    }
+  }]);
+  expect(edited.selection.from).toBe(caret + 1);
+});
+
+it('includes a boundary-only paste once in review even when the new paragraph is empty', () => {
+  const document: DocumentState = { meta: { title: 'Recorded break' }, sections: [{ blocks: [
+    { type: 'Paragraph', value: { style: 'body', inlines: [boundary('after', 0)] } },
+    { type: 'Paragraph', value: { style: 'body', inlines: [boundary('before', 0)] } }
+  ] }] };
+  expect(canEditProjectedDocument(document)).toBe(true);
+  expect(trackedChangesInDocument(document)).toEqual([{ ...pasteRevision, kind: 'insertion', text: '\n' }]);
+});
+
+it('keeps unpaired, misplaced and nested boundary markers read-only', () => {
+  const paragraph = { type: 'Paragraph' as const, value: { style: 'body', inlines: [boundary('before', 0)] } };
+  const documents: DocumentState[] = [
+    { meta: { title: 'Unpaired' }, sections: [{ blocks: [paragraph] }] },
+    { meta: { title: 'Heading' }, sections: [{ blocks: [{
+      type: 'Heading', value: { level: 1, inlines: [{ text: 'Heading' }, boundary('after', 0)] }
+    }] }] },
+    { meta: { title: 'List' }, sections: [{ blocks: [{
+      type: 'List', value: { definition_id: '900w-ordered', items: [{ level: 1, blocks: [paragraph] }] }
+    }] }] }
+  ];
+  for (const document of documents) {
+    expect(documentProjectionWarnings(document)).toEqual([
+      'Unsupported tracked paragraph boundaries are preserved but read-only in the editor projection.'
+    ]);
+    expect(buildEditorSyncCommands(document, [])).toEqual([]);
+  }
+});
+
+it('projects paragraph splits and joins with comment anchors and note references in the moved block', () => {
+  const firstText = { text: 'Intro ', marks: [], link: null };
+  const commented = { text: 'Claim', marks: [], link: null, comment_ids: ['cmt-audit'] };
+  const note = {
+    text: '1',
+    marks: [],
+    link: null,
+    note_reference: { id: 'note-audit', kind: 'footnote' as const, label: '1' }
+  };
+  const combined = { type: 'Paragraph' as const, value: { style: 'body', inlines: [firstText, commented, note] } };
+  const document: DocumentState = {
+    ...rustUntitled as DocumentState,
+    sections: [{ blocks: [combined] }]
+  };
+  const doc = supportedSchema.nodeFromJSON(documentToEditorDoc(document));
+  const boundary = 1 + firstText.text.length;
+  const split = EditorState.create({ doc }).tr.split(boundary).doc;
+  const splitBlocks = editorDocToWordCoreBlocks(split.toJSON(), document.styles);
+  expect(buildEditorSyncCommands(document, splitBlocks)).toEqual([
+    { type: 'replace_block', section_index: 0, block_index: 0, block: {
+      type: 'Paragraph', value: { style: 'body', inlines: [firstText] }
+    } },
+    { type: 'insert_block', section_index: 0, block_index: 1, block: {
+      type: 'Paragraph', value: { style: 'body', inlines: [commented, note] }
+    } }
+  ]);
+
+  const splitDocument = { ...document, sections: [{ blocks: splitBlocks }] };
+  const joined = EditorState.create({ doc: split }).tr.join(boundary + 1).doc;
+  expect(buildEditorSyncCommands(splitDocument, editorDocToWordCoreBlocks(joined.toJSON(), document.styles))).toEqual([
+    { type: 'delete_block', section_index: 0, block_index: 1 },
+    { type: 'replace_block', section_index: 0, block_index: 0, block: combined }
+  ]);
+});
 
 describe('documentToText', () => {
   it('projects supported blocks to plain text', () => {
@@ -173,6 +339,95 @@ describe('documentToText', () => {
     expect(pageRegionToText({ blocks })).toBe(`Page ${pageFieldTokens.page_number} of ${pageFieldTokens.page_count}\n${pageFieldTokens.date}`);
   });
 
+  it.each([
+    { field: 'date_mdy_short', pattern: 'M/d/yy', fallback: '1/1/70' },
+    { field: 'date_mdy', pattern: 'MM/dd/yyyy', fallback: '01/01/1970' },
+    { field: 'date_dmy', pattern: 'dd/MM/yyyy', fallback: '01/01/1970' },
+    { field: 'date_iso', pattern: 'yyyy-MM-dd', fallback: '1970-01-01' }
+  ] as const)('preserves the $pattern field while surrounding header or footer text changes', ({ field, pattern, fallback }) => {
+    const region: PageRegion = {
+      blocks: [{
+        type: 'Paragraph',
+        value: { inlines: [{ text: 'Before ' }, { text: 'Imported cached date', field }, { text: ' after' }] }
+      }]
+    };
+
+    expect(formattedDateFields).toContainEqual({ field, pattern });
+    const text = pageRegionToText(region);
+    expect(text).toBe(`Before {{${field}}} after`);
+    const edited = text.replace('Before', 'New prefix').replace('after', 'new suffix');
+    const blocks = pageRegionTextToBlocks(edited);
+
+    expect(blocks).toEqual([{
+      type: 'Paragraph',
+      value: {
+        inlines: [
+          { text: 'New prefix ', marks: [], link: null },
+          { text: fallback, marks: [], link: null, field },
+          { text: ' new suffix', marks: [], link: null }
+        ]
+      }
+    }]);
+    expect(pageRegionToText({ blocks })).toBe(edited);
+    expect(documentToText({ meta: { title: 'Body date' }, sections: [{ blocks }] })).toBe(edited);
+  });
+
+  it('only treats supported date patterns as fields', () => {
+    const text = '{{date_long}} {{date:MMM d, yyyy}} {{date}}';
+    const blocks = pageRegionTextToBlocks(text);
+    expect(blocks[0].value.inlines).toEqual([
+      { text: '{{date_long}} {{date:MMM d, yyyy}} ', marks: [], link: null },
+      { text: '1970-01-01', field: 'date', marks: [], link: null }
+    ]);
+    expect(pageRegionToText({ blocks })).toBe(text);
+  });
+
+  it('keeps dormant even regions in the same update batch and restores their draft on reopen', () => {
+    const saved: PageRegions = {
+      different_first_page: true,
+      even_header: {
+        blocks: [{
+          type: 'Paragraph',
+          value: { inlines: [{ text: '23/08/2026', field: 'date_dmy', marks: ['Bold'] }] }
+        }]
+      }
+    };
+    const draft = createPageRegionDraft(saved);
+    expect(draft.differentEvenPages).toBe(false);
+    expect(draft.text.even_header).toBe('{{date_dmy}}');
+
+    draft.differentEvenPages = true;
+    draft.text.even_footer = 'Even {{page_number}}/{{page_count}} at {{date_mdy_short}}';
+    draft.differentEvenPages = false;
+    const commands = buildPageRegionUpdateCommands(draft, 0, saved);
+    const updates = commands.filter((command) => command.type === 'update_page_region');
+    expect(updates.map(({ region }) => region)).toEqual([
+      'header', 'footer', 'first_header', 'first_footer', 'even_header', 'even_footer'
+    ]);
+    expect(updates.find(({ region }) => region === 'even_header')?.blocks).toEqual(saved.even_header?.blocks);
+    const evenFooter = updates.find(({ region }) => region === 'even_footer');
+    expect(evenFooter?.blocks[0].value.inlines.map(({ field }) => field).filter(Boolean)).toEqual([
+      'page_number', 'page_count', 'date_mdy_short'
+    ]);
+    expect(commands.slice(-2)).toEqual([
+      { type: 'set_different_first_page', section_index: 0, enabled: true },
+      { type: 'set_different_even_pages', section_index: 0, enabled: false }
+    ]);
+
+    const reopened = createPageRegionDraft({
+      ...saved,
+      different_even_pages: false,
+      even_footer: { blocks: evenFooter!.blocks }
+    });
+    expect(reopened).toEqual(draft);
+  });
+
+  it.each(['even_header', 'even_footer'] as const)('protects read-only %s content while even pages are disabled', (region) => {
+    const saved = { different_even_pages: false, [region]: { read_only: true } };
+    expect(pageRegionsHaveReadOnlyContent(saved)).toBe(true);
+    expect(pageRegionsHaveReadOnlyContent({})).toBe(false);
+  });
+
   it('warns when imported page regions are read-only', () => {
     const document: DocumentState = {
       meta: { title: 'Generated test' },
@@ -253,14 +508,33 @@ describe('documentToText', () => {
             }
           ]
         },
-        {
-          type: 'paragraph',
-          content: [{ type: 'text', text: '[PageBreak block preserved read-only]' }]
-        }
+        { type: 'page_break' }
       ]
     });
-    expect(documentProjectionWarnings(document)).toEqual([
-      'PageBreak blocks are preserved but read-only in the editor projection.'
+    expect(documentProjectionWarnings(document)).toEqual([]);
+    expect(canEditProjectedDocument(document)).toBe(true);
+  });
+
+  it('keeps consecutive top-level page breaks when synchronizing surrounding edits', () => {
+    const body = (text: string) => ({
+      type: 'Paragraph' as const,
+      value: { style: 'body', inlines: [{ text, marks: [], link: null }] }
+    });
+    const blocks = [
+      { type: 'PageBreak' },
+      body('First page'),
+      { type: 'PageBreak' },
+      { type: 'PageBreak' },
+      body('Fourth page')
+    ];
+    const document: DocumentState = { meta: { title: 'Generated test' }, sections: [{ blocks }] };
+    const doc = supportedSchema.nodeFromJSON(documentToEditorDoc(document));
+    expect(editorDocToWordCoreBlocks(doc.toJSON())).toEqual(blocks);
+
+    const fourthPageStart = doc.content.size - doc.lastChild!.nodeSize + 1;
+    const edited = EditorState.create({ doc }).tr.insertText('Edited ', fourthPageStart).doc;
+    expect(buildEditorSyncCommands(document, editorDocToWordCoreBlocks(edited.toJSON()))).toEqual([
+      { type: 'replace_block', section_index: 0, block_index: 4, block: body('Edited Fourth page') }
     ]);
   });
 
@@ -1706,16 +1980,23 @@ describe('documentToText', () => {
     ).toEqual([]);
   });
 
-  it('blocks sync commands when unprojected blocks are present', () => {
+  it.each([
+    {
+      type: 'List',
+      value: { definition_id: '900w-unordered', items: [{ blocks: [{ type: 'PageBreak' }] }] }
+    },
+    {
+      type: 'Table',
+      value: { rows: [{ cells: [{ blocks: [{ type: 'PageBreak' }] }] }] }
+    }
+  ])('blocks sync commands when a page break is nested in $type', (block) => {
     const document: DocumentState = {
       meta: { title: 'Generated test' },
-      sections: [
-        {
-          blocks: [{ type: 'PageBreak' }]
-        }
-      ]
+      sections: [{ blocks: [block] }]
     };
 
+    expect(canEditProjectedDocument(document)).toBe(false);
+    expect(JSON.stringify(documentToEditorDoc(document))).not.toContain('page_break');
     expect(buildEditorSyncCommands(document, [])).toEqual([]);
   });
 });

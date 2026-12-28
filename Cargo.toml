@@ -9,9 +9,15 @@ members = [
   "crates/word-fixtures",
 ]
 resolver = "2"
+exclude = ["vendor/glib", "vendor/tao"]
+
+# See vendor/README.md for the two Linux safety backports and upstream hashes.
+[patch.crates-io]
+glib = { path = "vendor/glib" }
+tao = { path = "vendor/tao" }
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
@@ -19,15 +25,16 @@ authors = ["900 Labs"]
 repository = "https://github.com/900Labs/900Word"
 
 [workspace.dependencies]
-anyhow = "1"
-chrono = { version = "0.4", features = ["serde"] }
+jiff = { version = "1.1.1", default-features = false, features = ["std", "serde"] }
 quick-xml = "0.41"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 tauri = { version = "2", features = [] }
 tauri-build = { version = "2", features = [] }
 tauri-plugin-dialog = "2.7.1"
 tempfile = "3"
 thiserror = "1"
+unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+# ZIP 9.8 raises the minimum supported Rust version to 1.89.
+zip = { version = "~9.7.3", default-features = false, features = ["deflate"] }

@@ -1,6 +1,61 @@
 import { describe, expect, it } from 'vitest';
 
-import { buildPdfExportOptions, parsePositiveIntegerInput } from './exportWorkflow';
+import { buildPdfExportOptions, exportReviewWarning, parsePositiveIntegerInput } from './exportWorkflow';
+import type { DocumentState, Inline, TrackedParagraphBreak } from './documentProjection';
+import untitledDocument from './fixtures/untitled-rust.json';
+
+describe('export review warnings', () => {
+  const metadata = { id: 'chg-paragraphs', author: 'Local User', created_at: '2026-03-01T10:00:00Z' };
+  const boundary = (side: 'before' | 'after'): TrackedParagraphBreak => ({
+    ...metadata, kind: { paragraph_break: { ordinal: 0, side } }
+  });
+  const deletion: Inline = {
+    text: 'Old', tracked_change: { ...metadata, id: 'chg-old', kind: 'deletion' }
+  };
+  const insertion: Inline = { text: 'New', tracked_change: { ...metadata, kind: 'insertion' } };
+  const markedBoundary = [{ text: '', tracked_change: boundary('after') }];
+
+  function documentWithParagraphs(...paragraphs: Inline[][]): DocumentState {
+    const doc = structuredClone(untitledDocument) as DocumentState;
+    doc.sections[0].blocks = paragraphs.map((inlines) => ({ type: 'Paragraph', value: { style: 'body', inlines } }));
+    return doc;
+  }
+
+  it('warns for a boundary-only DOCX revision and a boundary shared with inserted text', () => {
+    const right = { text: '', tracked_change: boundary('before') };
+    expect(exportReviewWarning(documentWithParagraphs(markedBoundary, [right]), 'docx'))
+      .toBe('pendingDocxParagraphBreaks');
+    expect(exportReviewWarning(documentWithParagraphs(markedBoundary, [right, insertion]), 'docx'))
+      .toBe('pendingDocxParagraphBreaks');
+  });
+
+  it('warns if a preserved page region contains a paragraph break revision', () => {
+    const document = documentWithParagraphs([{ text: 'Body' }]);
+    document.sections[0].page_regions = { footer: { blocks: [{
+      type: 'Paragraph', value: { inlines: markedBoundary }
+    }] } };
+    expect(exportReviewWarning(document, 'docx')).toBe('pendingDocxParagraphBreaks');
+  });
+
+  it('returns one combined DOCX warning when deleted text may also be exposed', () => {
+    const after = [{ text: '', tracked_change: boundary('before') }, insertion];
+    const document = documentWithParagraphs([deletion, ...markedBoundary], after);
+    expect(exportReviewWarning(document, 'docx')).toBe('pendingDocxParagraphBreaksAndDeletions');
+    for (const format of ['txt', 'html', 'pdf', 'print'] as const) {
+      expect(exportReviewWarning(document, format)).toBe('pendingDeletions');
+    }
+  });
+
+  it('retains the deletion-only warning and skips ordinary insertions and other formats', () => {
+    expect(exportReviewWarning(documentWithParagraphs([deletion]), 'docx')).toBe('pendingDeletions');
+    expect(exportReviewWarning(documentWithParagraphs([insertion]), 'docx')).toBeUndefined();
+    expect(exportReviewWarning(undefined, 'docx')).toBeUndefined();
+    const boundaryOnly = documentWithParagraphs(markedBoundary, [{ text: '', tracked_change: boundary('before') }]);
+    for (const format of ['txt', 'html', 'pdf', 'print'] as const) {
+      expect(exportReviewWarning(boundaryOnly, format)).toBeUndefined();
+    }
+  });
+});
 
 describe('PDF export workflow helpers', () => {
   it('returns empty options for all pages', () => {

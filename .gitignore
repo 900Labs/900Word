@@ -16,6 +16,7 @@ apps/desktop/src-tauri/gen/
 .tmp/
 .cache/
 coverage/
+scripts/__pycache__/
 artifacts/
 sbom/
 
@@ -40,3 +41,6 @@ desktop.ini
 *.rpm
 *.tar.gz
 *.zip
+
+# Local project wiki
+/wiki/

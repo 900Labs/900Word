@@ -926,6 +926,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(unix)]
     fn only_regular_file_in(root: &Path) -> PathBuf {
         let mut files = regular_files_in(root);
         assert_eq!(files.len(), 1);

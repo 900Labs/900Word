@@ -1,0 +1,4 @@
+vendor/glib/** text eol=lf linguist-vendored
+vendor/tao/** text eol=lf linguist-vendored
+# Preserve the original license, including its trailing blank line.
+vendor/glib/LICENSE whitespace=-blank-at-eof

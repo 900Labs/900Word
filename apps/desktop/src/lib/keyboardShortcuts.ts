@@ -16,6 +16,7 @@ export type GlobalShortcutCommand =
   | 'heading1'
   | 'heading2'
   | 'heading3'
+  | 'pageBreak'
   | 'insertLink'
   | 'bulletList'
   | 'numberedList'
@@ -31,6 +32,8 @@ export interface KeyboardShortcutEventLike {
   ctrlKey?: boolean;
   altKey?: boolean;
   shiftKey?: boolean;
+  isComposing?: boolean;
+  keyCode?: number;
   target?: unknown;
 }
 
@@ -62,6 +65,7 @@ const commandLabelDescriptors: Record<Exclude<GlobalShortcutCommand, 'redo' | 'r
   heading1: { primary: true, alt: true, key: '1' },
   heading2: { primary: true, alt: true, key: '2' },
   heading3: { primary: true, alt: true, key: '3' },
+  pageBreak: { primary: true, key: 'Enter' },
   insertLink: { primary: true, key: 'K' },
   bulletList: { primary: true, shift: true, key: '8' },
   numberedList: { primary: true, shift: true, key: '7' },
@@ -129,6 +133,9 @@ export function shortcutPlatformFromNavigator(
 }
 
 export function identifyGlobalShortcut(event: KeyboardShortcutEventLike): GlobalShortcutCommand | null {
+  if (isCompositionKeydown(event)) {
+    return null;
+  }
   const command = identifyShortcutCommand(event);
   if (!command) {
     return null;
@@ -137,6 +144,27 @@ export function identifyGlobalShortcut(event: KeyboardShortcutEventLike): Global
     return null;
   }
   return command;
+}
+
+export function isCompositionKeydown(event: Pick<KeyboardShortcutEventLike, 'isComposing' | 'keyCode'>): boolean {
+  // Some IMEs report the commit key as 229 after composition has already ended.
+  return event.isComposing === true || event.keyCode === 229;
+}
+
+export function isDialogTab(event: KeyboardShortcutEventLike): boolean {
+  // WebKitGTK can expose ISO_Left_Tab as an unidentified key with a Tab code.
+  return !isCompositionKeydown(event) && (event.key === 'Tab' ||
+    (event.key === 'Unidentified' && event.code === 'Tab'));
+}
+
+export function tabIndexForKey(key: string, currentIndex: number, count: number, direction: 'ltr' | 'rtl') {
+  switch (key) {
+    case 'Home': return 0;
+    case 'End': return count - 1;
+    case 'ArrowLeft': return (currentIndex + (direction === 'rtl' ? 1 : -1) + count) % count;
+    case 'ArrowRight': return (currentIndex + (direction === 'rtl' ? -1 : 1) + count) % count;
+    default: return undefined;
+  }
 }
 
 export function isFormFieldTarget(target: unknown): boolean {
@@ -179,6 +207,7 @@ function identifyShortcutCommand(event: KeyboardShortcutEventLike): GlobalShortc
   if (primary && !alt && shift && event.code === 'Digit8') return 'bulletList';
   if (primary && !alt && !shift && (key === '[' || event.code === 'BracketLeft')) return 'decreaseIndent';
   if (primary && !alt && !shift && (key === ']' || event.code === 'BracketRight')) return 'increaseIndent';
+  if (primary && !alt && !shift && key === 'Enter') return 'pageBreak';
   if (primary && !alt && !shift && key === 'k') return 'insertLink';
   if (primary && alt && !shift && (key === 'm' || event.code === 'KeyM')) return 'insertComment';
   if (primary && !alt && shift && key === 'e') return 'exportPdf';

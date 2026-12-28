@@ -28,5 +28,58 @@ word-export = { path = "../../../crates/word-export" }
 word-odf = { path = "../../../crates/word-odf" }
 word-spell = { path = "../../../crates/word-spell" }
 
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.38.2"
+windows = { version = "0.61.3", features = ["Win32_UI_Input_KeyboardAndMouse"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.4"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSPrintInfo",
+    "NSPrintOperation",
+    "NSPrintPanel",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSView",
+    "NSWindow",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSObject",
+    "NSString",
+    "NSThread",
+] }
+objc2-web-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "WKWebView",
+    "block2",
+    "objc2-app-kit",
+] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+block2 = "0.6.2"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "NSButton",
+    "NSControl",
+    "NSOpenPanel",
+    "NSSavePanel",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.61.3", features = [
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+glib = "0.18.5"
+rwh_06 = { package = "raw-window-handle", version = "0.6" }
+
 [dev-dependencies]
 tempfile.workspace = true
+zip.workspace = true

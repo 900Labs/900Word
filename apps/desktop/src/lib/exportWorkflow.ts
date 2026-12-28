@@ -1,3 +1,19 @@
+import { documentHasTrackedParagraphBreaks, trackedChangesInDocument, type DocumentState } from './documentProjection';
+
+export type ExportFormat = 'txt' | 'html' | 'pdf' | 'docx';
+export type ExportReviewWarning = 'pendingDeletions' | 'pendingDocxParagraphBreaks' | 'pendingDocxParagraphBreaksAndDeletions';
+
+export function exportReviewWarning(
+  document: DocumentState | undefined,
+  format: ExportFormat | 'print'
+): ExportReviewWarning | undefined {
+  const pendingDeletions = trackedChangesInDocument(document).some((change) => change.kind === 'deletion');
+  if (format === 'docx' && documentHasTrackedParagraphBreaks(document)) {
+    return pendingDeletions ? 'pendingDocxParagraphBreaksAndDeletions' : 'pendingDocxParagraphBreaks';
+  }
+  return pendingDeletions ? 'pendingDeletions' : undefined;
+}
+
 export interface PdfExportOptions {
   pageStart?: number;
   pageEnd?: number;

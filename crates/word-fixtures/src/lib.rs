@@ -1,14 +1,17 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 use word_core::{
-    AssetRef, Block, CommentThread, Document, Heading, ImageAlignment, ImageBlock,
+    AssetRef, Block, CommentThread, Document, DocumentCommand, Heading, ImageAlignment, ImageBlock,
     ImagePresentation, Inline, InlineMark, InlineNoteReference, ListBlock, ListItem, Note,
-    NoteKind, PageField, PageRegionBlock, PageRegionParagraph, Paragraph, ParagraphAlignment,
-    ParagraphFormat, StyleId, Table, TableCell, TableCellBorder, TableCellPresentation,
-    TableOfContents, TableOfContentsEntry, TableRow, TrackChangesState, TrackedChange,
-    TrackedChangeKind,
+    NoteKind, PageField, PageRegionBlock, PageRegionParagraph, PageSetup, Paragraph,
+    ParagraphAlignment, ParagraphFormat, StyleId, Table, TableCell, TableCellBorder,
+    TableCellPresentation, TableOfContents, TableOfContentsEntry, TableOfContentsEntryEdit,
+    TableRow, TrackChangesState, TrackedChange, TrackedChangeKind,
 };
+
+mod visual;
+pub use visual::visual_sample;
 
 pub const GENERATED_MULTILINGUAL_JSON: &str =
     include_str!("../fixtures/generated-multilingual.json");
@@ -95,9 +98,9 @@ pub fn compatibility_sample() -> Document {
     );
 
     document.comments = BTreeMap::from([(
-        "comment-compat-1".to_string(),
+        "cmt-compat-1".to_string(),
         CommentThread {
-            id: "comment-compat-1".to_string(),
+            id: "cmt-compat-1".to_string(),
             author: "Local User".to_string(),
             body: "Generated review note for compatibility testing.".to_string(),
             created_at: timestamp,
@@ -198,7 +201,7 @@ pub fn compatibility_sample() -> Document {
         }),
         heading_block_with_bookmark(2, "Review Features", "compat-review"),
         paragraph_block_with_inlines(vec![
-            comment_inline("This sentence has a generated comment.", "comment-compat-1"),
+            comment_inline("This sentence has a generated comment.", "cmt-compat-1"),
             Inline::text(" "),
             Inline::note_reference(InlineNoteReference {
                 id: "note-compat-1".to_string(),
@@ -225,6 +228,231 @@ pub fn compatibility_sample() -> Document {
     document
 }
 
+pub fn writer_fidelity_sample() -> Document {
+    let mut document = Document::new_untitled();
+    document.id = fixture_id(40);
+    document.meta.title = "Harbor and Highlands Survey Notes".to_string();
+    document.meta.created_at = fixture_timestamp();
+    document.meta.modified_at = fixture_timestamp();
+    let [harbor, highland] = visual::survey_illustrations(&mut document);
+    let footnote = survey_note(
+        &mut document,
+        "note-harbor-gauge",
+        NoteKind::Footnote,
+        "Gauge height is measured against the station benchmark.",
+    );
+    let endnote = survey_note(
+        &mut document,
+        "note-valley-routing",
+        NoteKind::Endnote,
+        "The marked route follows the public survey trail along the valley.",
+    );
+
+    let section = &mut document.sections[0];
+    section.id = fixture_id(41);
+    section.blocks = vec![
+        heading_block_with_bookmark(1, &document.meta.title, "survey-notes"),
+        paragraph_block_with_inlines(vec![
+            Inline::text("The crew checked the harbor tide gauge"),
+            footnote,
+            Inline::text(" before the dawn survey."),
+        ]),
+        Block::Image(harbor),
+        paragraph_block_with_inlines(vec![Inline::text(
+            "The morning readings established the baseline for the afternoon route.",
+        )]),
+        Block::Table(Table {
+            column_widths: vec![250, 250, 500],
+            rows: [
+                ["Station", "Depth", "Observation"],
+                ["Harbor", "3.2 m", "Channel clear"],
+                ["Valley", "0.4 m", "Water below the trail"],
+            ]
+            .into_iter()
+            .map(|row| table_row(row.map(|text| table_cell(text, None, None)).into()))
+            .collect(),
+        }),
+        paragraph_block_with_inlines(vec![Inline::text(
+            "The crew followed the valley stream back toward the estuary.",
+        )]),
+        Block::Image(highland),
+        paragraph_block_with_inlines(vec![
+            Inline::text("The route record"),
+            endnote,
+            Inline::text(" closes the field survey."),
+        ]),
+    ];
+    document
+}
+
+pub fn review_fidelity_sample() -> Document {
+    let mut document = Document::new_untitled();
+    let updated = "2026-01-01T10:30:00Z"
+        .parse::<Timestamp>()
+        .expect("generated survey update timestamp");
+    document.id = fixture_id(50);
+    document.meta.title = "Creek Crossing Maintenance Plan".to_string();
+    document.meta.created_at = fixture_timestamp();
+    document.track_changes.recording = true;
+
+    let section = &mut document.sections[0];
+    section.id = fixture_id(51);
+    let mut inserted_day = tracked_inline(
+        "Tuesday",
+        TrackedChangeKind::Insertion,
+        "chg-crossing-window",
+        updated,
+    );
+    inserted_day.marks.push(InlineMark::Bold);
+    section.blocks = vec![
+        heading_block_with_bookmark(1, "Access and staging", "crossing-access"),
+        paragraph_block_with_inlines(vec![Inline::text(
+            "Leave room for the service vehicle beside the west gate.",
+        )]),
+        heading_block_with_bookmark(2, "Survey window", "crossing-survey"),
+        paragraph_block_with_inlines(vec![
+            Inline::text("Inspect the culvert on "),
+            Inline {
+                tracked_change: Some(TrackedChange {
+                    id: "chg-crossing-original-window".to_string(),
+                    kind: TrackedChangeKind::Deletion,
+                    author: "Field Coordinator".to_string(),
+                    created_at: fixture_timestamp(),
+                }),
+                ..Inline::text("Monday afternoon")
+            },
+            inserted_day,
+            tracked_inline(
+                " morning",
+                TrackedChangeKind::Insertion,
+                "chg-crossing-window",
+                updated,
+            ),
+            Inline::text(". Meet at the west gate."),
+        ]),
+        heading_block_with_bookmark(1, "Reporting and handover", "crossing-report"),
+        paragraph_block_with_inlines(vec![Inline::text(
+            "Attach the inspection photos and hand the gate key to the site lead.",
+        )]),
+    ];
+    document
+        .apply_command(DocumentCommand::InsertOrUpdateTableOfContents {
+            section_index: 0,
+            block_index: 0,
+        })
+        .expect("generate linked contents for the review fixture");
+    document.meta.modified_at = updated;
+    document
+}
+
+pub fn curated_review_sample() -> Document {
+    let mut document = review_fidelity_sample();
+    document.id = fixture_id(52);
+    document.sections[0].id = fixture_id(53);
+    let modified_at = document.meta.modified_at;
+    document
+        .apply_command(DocumentCommand::UpdateTableOfContents {
+            section_index: 0,
+            block_index: 0,
+            title: "Field crew quick reference".to_string(),
+            entries: vec![
+                TableOfContentsEntryEdit {
+                    text: "Where to leave the key".to_string(),
+                    level: 1,
+                    target_block_index: 5,
+                },
+                TableOfContentsEntryEdit {
+                    text: "Site access".to_string(),
+                    level: 3,
+                    target_block_index: 1,
+                },
+            ],
+        })
+        .expect("generate curated contents for the review fixture");
+    document.meta.modified_at = modified_at;
+    document
+}
+
+fn survey_note(document: &mut Document, id: &str, kind: NoteKind, body: &str) -> Inline {
+    document.notes.insert(
+        id.to_string(),
+        Note {
+            id: id.to_string(),
+            kind,
+            body: body.to_string(),
+        },
+    );
+    Inline::note_reference(InlineNoteReference {
+        id: id.to_string(),
+        kind,
+        label: "1".to_string(),
+    })
+}
+
+pub fn multipage_sample() -> Document {
+    let mut document = Document::new_untitled();
+    let timestamp = "2026-02-06T09:30:00Z"
+        .parse::<Timestamp>()
+        .expect("generated field report timestamp");
+    document.id = fixture_id(30);
+    document.meta.title = "Estuary Monitoring Field Report".to_string();
+    document.meta.created_at = timestamp;
+    document.meta.modified_at = timestamp;
+
+    let section = &mut document.sections[0];
+    section.id = fixture_id(31);
+    section.page = PageSetup {
+        width_mm: 180,
+        height_mm: 240,
+        margin_top_mm: 20,
+        margin_right_mm: 16,
+        margin_bottom_mm: 20,
+        margin_left_mm: 18,
+    };
+    let reports = [
+        "TIDELINE: At dawn, the survey team checked the tide gauge and recorded a clear channel.",
+        "REEDBANK: Midmorning observations showed new reed growth along the sheltered bank.",
+        "GRAVELBAR: An afternoon pass confirmed the gravel bar remained above the waterline.",
+        "WATCHPOST: At dusk, the team logged the final reading and secured the monitoring station.",
+    ];
+    section.blocks.clear();
+    for (index, text) in reports.into_iter().enumerate() {
+        if index > 0 {
+            section.blocks.push(Block::PageBreak);
+        }
+        section
+            .blocks
+            .push(paragraph_block_with_inlines(vec![Inline::text(text)]));
+    }
+
+    let regions = &mut section.page_regions;
+    regions.different_first_page = true;
+    regions.different_even_pages = true;
+    regions.first_header.blocks = vec![page_region_paragraph(vec![
+        Inline::text("First header | Estuary monitoring | Survey date "),
+        Inline::field(PageField::DateDmy),
+    ])];
+    regions.even_header.blocks = vec![page_region_paragraph(vec![Inline::text(
+        "Even header | Estuary monitoring",
+    )])];
+    regions.header.blocks = vec![page_region_paragraph(vec![Inline::text(
+        "Odd header | Estuary monitoring",
+    )])];
+    regions.first_footer.blocks = vec![field_report_footer("First footer | Page ")];
+    regions.even_footer.blocks = vec![field_report_footer("Even footer | Page ")];
+    regions.footer.blocks = vec![field_report_footer("Odd footer | Page ")];
+    document
+}
+
+fn field_report_footer(label: &str) -> PageRegionBlock {
+    page_region_paragraph(vec![
+        Inline::text(label),
+        Inline::field(PageField::PageNumber),
+        Inline::text(" of "),
+        Inline::field(PageField::PageCount),
+    ])
+}
+
 pub fn multilingual_sample_json() -> String {
     serde_json::to_string_pretty(&multilingual_sample()).expect("generated fixture must serialize")
 }
@@ -237,10 +465,10 @@ fn fixture_id(suffix: u128) -> Uuid {
     Uuid::from_u128(0x00000000_0000_4000_8000_000000000000 + suffix)
 }
 
-fn fixture_timestamp() -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+fn fixture_timestamp() -> Timestamp {
+    "2026-01-01T00:00:00Z"
+        .parse::<Timestamp>()
         .expect("fixture timestamp must parse")
-        .with_timezone(&Utc)
 }
 
 fn page_region_paragraph(inlines: Vec<Inline>) -> PageRegionBlock {
@@ -292,12 +520,7 @@ fn comment_inline(text: &str, comment_id: &str) -> Inline {
     inline
 }
 
-fn tracked_inline(
-    text: &str,
-    kind: TrackedChangeKind,
-    id: &str,
-    created_at: DateTime<Utc>,
-) -> Inline {
+fn tracked_inline(text: &str, kind: TrackedChangeKind, id: &str, created_at: Timestamp) -> Inline {
     let mut inline = Inline::text(text);
     inline.tracked_change = Some(TrackedChange {
         id: id.to_string(),
@@ -367,6 +590,34 @@ mod tests {
         assert_eq!(document.meta.title, "Generated multilingual sample");
         assert_eq!(document.sections[0].blocks.len(), 4);
         assert_eq!(generated, checked_in);
+    }
+
+    #[test]
+    fn compatibility_fixture_actually_carries_anchored_review_content() {
+        let doc = compatibility_sample();
+        let odt = word_odf::write_odt_bytes(&doc).unwrap();
+        let docx = word_docx::write_docx_bytes(&doc).unwrap();
+        for reopened in [
+            word_odf::read_odt_bytes(&odt).unwrap(),
+            word_docx::read_docx_bytes(&docx).unwrap(),
+        ] {
+            assert_eq!(reopened.comments.len(), 1);
+            let comment = reopened.comments.values().next().unwrap();
+            assert_eq!(comment.body, doc.comments["cmt-compat-1"].body);
+            assert!(reopened.sections[0].blocks.iter().any(|block| {
+                matches!(block, Block::Paragraph(para) if para.inlines.iter().any(|inline|
+                    inline.text.contains("generated comment") && inline.comment_ids.contains(&comment.id)))
+            }));
+            assert_eq!(reopened.notes.len(), 1);
+        }
+        // Keep the sharing prompt grounded in what recipients can actually read.
+        for output in [
+            word_export::export_html(&doc).unwrap(),
+            word_export::export_print_html(&doc).unwrap(),
+            word_export::export_txt(&doc).unwrap(),
+        ] {
+            assert!(output.contains("Generated deleted text."));
+        }
     }
 
     #[test]

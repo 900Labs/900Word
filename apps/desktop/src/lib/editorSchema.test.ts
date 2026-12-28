@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { Fragment } from 'prosemirror-model';
 import { sanitizeEditorHref } from './editorSecurity';
 import {
   supportedBlockTypes,
@@ -20,6 +21,7 @@ describe('supportedSchema', () => {
       'list_item',
       'note_reference',
       'ordered_list',
+      'page_break',
       'paragraph',
       'table',
       'table_cell',
@@ -27,11 +29,51 @@ describe('supportedSchema', () => {
       'table_row',
       'text'
     ]);
-    expect(supportedBlockTypes).toEqual(['paragraph', 'heading']);
+    expect(supportedBlockTypes).toEqual(['paragraph', 'heading', 'page_break']);
     expect(supportedListNodeTypes).toEqual(['bullet_list', 'ordered_list', 'list_item']);
     expect(supportedTableNodeTypes).toEqual(['table', 'table_row', 'table_cell']);
     expect(supportedImageNodeTypes).toEqual(['image']);
     expect(supportedInlineNodeTypes).toEqual(['note_reference']);
+  });
+
+  it('uses a selectable top-level atom for a page break', () => {
+    const pageBreak = supportedSchema.node('page_break');
+    const paragraph = supportedSchema.node('paragraph');
+    const content = Fragment.fromArray([paragraph, pageBreak]);
+
+    expect(pageBreak.isAtom).toBe(true);
+    expect(pageBreak.isLeaf).toBe(true);
+    expect(pageBreak.type.spec.selectable).toBe(true);
+    expect(pageBreak.type.spec.toDOM?.(pageBreak)).toEqual([
+      'div', { 'data-page-break': 'true', role: 'separator' }
+    ]);
+    expect(supportedSchema.nodes.doc.validContent(content)).toBe(true);
+    expect(supportedSchema.nodes.list_item.validContent(content)).toBe(false);
+    expect(supportedSchema.nodes.table_cell.validContent(content)).toBe(false);
+  });
+
+  it('keeps bounded paragraph boundaries in editor JSON and out of clipboard HTML', () => {
+    const before = { id: 'chg-paste', author: 'Field Editor', createdAt: '2026-01-05T10:00:00Z', ordinal: 0 };
+    const after = { ...before, ordinal: 1 };
+    const paragraph = supportedSchema.nodeFromJSON({
+      type: 'paragraph', attrs: { insertedBreakBefore: before, insertedBreakAfter: after }
+    });
+    expect(paragraph.attrs.insertedBreakBefore).toEqual(before);
+    expect(paragraph.attrs.insertedBreakAfter).toEqual(after);
+    expect(paragraph.nodeSize).toBe(2);
+    expect(paragraph.type.spec.toDOM?.(paragraph)).toEqual(['p', { 'data-style': 'body' }, 0]);
+
+    const attrsFromDom = paragraph.type.spec.parseDOM?.[0]?.getAttrs?.({
+      getAttribute: (name: string) => name.startsWith('data-inserted-break') ? JSON.stringify(before) : null
+    } as HTMLElement);
+    expect(supportedSchema.nodes.paragraph.create(attrsFromDom || null).attrs.insertedBreakBefore).toBeNull();
+    expect(supportedSchema.nodes.paragraph.create(attrsFromDom || null).attrs.insertedBreakAfter).toBeNull();
+
+    for (const bad of [{ ...before, id: '../unsafe' }, { ...before, ordinal: 65536 }, { ...before, ordinal: 0.5 }]) {
+      expect(() => supportedSchema.nodeFromJSON({
+        type: 'paragraph', attrs: { insertedBreakBefore: bad }
+      })).toThrow('unsupported tracked paragraph boundary');
+    }
   });
 
   it('contains only word-core inline mark projections', () => {
@@ -225,6 +267,15 @@ describe('supportedSchema', () => {
     expect(doc.child(0).attrs.alignment).toBe('center');
     expect(doc.child(0).attrs.scalePercent).toBe(90);
     expect(doc.child(0).attrs.caption).toBe('Caption');
+    const render = doc.child(0).type.spec.toDOM!;
+    expect(render(doc.child(0))).toMatchObject([
+      'figure',
+      expect.objectContaining({
+        'data-scale': '90',
+        style: expect.stringContaining('--image-extent: calc(0.9in * var(--editor-zoom, 1))')
+      }),
+      expect.any(Array), expect.any(Array), expect.any(Array)
+    ]);
 
     expect(() =>
       supportedSchema.nodeFromJSON({

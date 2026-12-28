@@ -8,7 +8,8 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
-chrono.workspace = true
+jiff.workspace = true
+png = "0.18.1"
 serde_json.workspace = true
 uuid.workspace = true
 word-core = { path = "../word-core" }
@@ -17,3 +18,4 @@ word-core = { path = "../word-core" }
 word-docx = { path = "../word-docx" }
 word-export = { path = "../word-export" }
 word-odf = { path = "../word-odf" }
+zip.workspace = true

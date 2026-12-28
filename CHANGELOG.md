@@ -2,10 +2,24 @@
 
 All notable changes to 900Word are tracked here.
 
-## Unreleased
+## 0.2.0 - 2026-12-28
+
+### Release preparation
+
+- Show the package version in About and correct the Spanish and Arabic labels. Verify the proposed version against the desktop app, workspace, lockfiles and release tag.
+- Test the committed source archive and include checksums for both source and dependency inventory. Require the Rust audit tools on the release path.
+- Document [Linux dependency fixes](docs/sprints/sprint-089-release-readiness.md#dependency-review) and [review precautions](docs/releases/v0.2.0.md#before-sharing).
 
 ### Security
 
+- Include [glib and Tao source fixes](vendor/README.md) for string iteration and unavailable Linux displays. Verify the patched sources when generating the inventory.
+- Omit ODT spans with explicitly hidden character styles and warn before saving a copy. Preserve intentionally blank first-page regions from v0.1.0.
+- Ask before exporting pending paragraph revisions to DOCX. Explain possible deletion exposure in the same dialog.
+
+- Validate recovery directories and reject symlinked or non-regular ODT and DOCX inputs. Reject oversized native output before replacing existing files or pruning recovery copies.
+- Enforce bounded dimensions for supported direct and packaged images, including WebP. The shared JPEG reader handles legal marker padding.
+- Keep hidden and conditional ODT sections out of visible content and warn before saving a reduced copy. Protect the original ODT when an import reports warnings.
+- Updated the Rust and frontend dependency graphs, including ZIP, JSON, editor and build dependencies, while retaining Rust 1.88 support.
 - Hardened ODT and DOCX package parsing against decompression-bomb denial of service. Expanded-size limits are now enforced against the real decompressed byte count on every archive entry read (not only the attacker-declared uncompressed size), in both preflight and content-read passes, so a small malicious package can no longer exhaust memory through a high-ratio or header-mismatched entry.
 - Removed the redundant XML `DOCTYPE`/`entity` substring pre-scan in ODT and DOCX import that falsely rejected valid packages containing those words in comments or text. Real document-type declarations are still rejected via the XML parser event before content import.
 - Added ODT embedded-image pixel-dimension validation. Imported PNG, JPEG, and GIF payloads that declare oversized dimensions are now rejected before the bytes are accepted, complementing the existing magic-byte and byte-size checks.
@@ -20,8 +34,41 @@ All notable changes to 900Word are tracked here.
 - Sandboxed the WebView print iframe without script execution as defense in depth around the sanitized print HTML.
 - Added an editor load-generation guard so a document-replacing action (undo, redo, open, recent, template, new) can no longer be silently overwritten by a stale editor-to-backend sync captured before the replacement.
 
+### Editing and review
+
+- Added [plain-text paste preview, recorded paragraph breaks and reviewed moves](docs/sprints/sprint-088-review-index.md). Reopen the ODT in 900Word to resolve pasted breaks. Other editors may remove review data.
+- Recognize Writer’s recalculated links to verified headings and preserve valid date-only revision timestamps. Warn about custom entries in the contents editor.
+- Keep narrow Review labels readable and the focused row visible in long dialogs. Block unsupported recorded transfers before they can silently edit the draft.
+
 ### Fixed
 
+- Keep typing at the mapped caret after Undo, Redo and recording changes. Return to the editor after accepting or rejecting a revision. Follow contents links with the mouse or Enter.
+- Group adjacent recorded typing and protect earlier changes and note references during recorded deletion. Backspace and Delete respect whole graphemes.
+- Preserve supported picture placement, image descriptions, caption attachment, unequal column widths and simple footnotes and endnotes through Writer ODT Save As. Keep line breaks around links, paragraph spacing, and supported bold, color and highlighting. See [the Writer checks](docs/COMPATIBILITY_TESTING.md#sprint-086-writer-odt-check).
+- Start typing immediately in a blank document. Split and join paragraphs, insert line breaks and move through table cells by keyboard. Keep the editor visible at 760 × 560 and keep Find available from every editor tab.
+- Show a picture at the same long-edge scale as its exported file. Fit menus to the window in both layout directions and return focus after dismissing Find or a note dialog.
+- Set separate even-page headers and footers, including intentional blanks. PDF ranges keep the original page numbers and sides. Disabled text stays in native ODT files.
+- Keep hard page breaks, custom paper size, margins, simple numbered lists and supported dates after LibreOffice Writer saves an ODT. See [the four-page checks](docs/COMPATIBILITY_TESTING.md#sprint-085-multi-page-check).
+- Show nested numbers in Word, restart child numbering under each parent and preserve separate lists. Keep supported numeric dates live through DOCX and ODT conversion. Choose a format when inserting a header or footer date.
+- Preserve landscape and portrait proportions in DOCX and ODT and align side captions with their pictures. See [the illustrated and photographic checks](docs/COMPATIBILITY_TESTING.md#sprint-084-visual-check).
+- Keep supported page fields live and reconnect generated contents links, image captions and alignment after Word or Writer rewrites the DOCX. Preserve explicit column proportions on export. See the [tested examples and limits](docs/COMPATIBILITY_TESTING.md#sprint-083-docx-save-back).
+- Preserve long generated contents lists when reopening a native ODT. Keep edited and excess DOCX rows visible without adding a second title.
+- Ignore Word’s empty comment reference marker when reading an otherwise supported comment.
+- Keep ordinary text after an ODT insertion or deletion outside the closed revision when reopening the document.
+- A blank document now opens when Rust omits default style properties. Formatting and review controls follow the current document.
+- New, Open, Recent, templates, recovery, window close and application Quit now check pending edits and offer Save, Discard or Cancel. A recovery-list warning no longer masks a successful save.
+- Apply multi-command editor actions as one undo step. Moved comments and notes retain their bodies through a paragraph split and ODT reopen.
+- Find and spelling corrections use the original ranges, including empty paragraphs and Unicode case expansion. Selection and document word estimates share the same counting policy.
+- Remove unsupported XML control characters from edited content. Preserve numeric references in supported ODT and DOCX text, plus the five predefined ODT XML entities.
+- Preserve visible ODT section text, distinct supported range comments, column declarations, captions and page regions. Report unsupported point annotations.
+- Keep supported DOCX content-control text, wrapped cells, headers, blank paragraphs and repeated image occurrences with distinct drawing identifiers.
+- Prevent pagination retries without progress and wrap text using font widths. Report unsupported WinAnsi characters for the selected PDF pages. Warn about pending deletions before export and print.
+- Protect unsaved edits on ordinary macOS AppKit quit requests, including the path used by Dock Quit. A failed or canceled save keeps the draft open.
+- Release the macOS print preview after dismissal and isolate repeated Linux and Windows print requests in fresh frames.
+- Keep provisional input candidates out of tracked text edits. Preserve input method keystrokes, restore focus after menu dismissal and support keyboard navigation of ribbon tabs in both text directions.
+- Supply the Windows resource compiler with an ICO containing the existing application artwork.
+- Route Windows Ctrl+P through the document print action so WebView2 can display the generated document without the editing interface.
+- Restore the caret after dismissing a draft decision and handle Shift+Tab when WebKitGTK reports an unidentified key.
 - Editor undo/redo, open, open-recent, and template-load actions no longer race with in-flight editor syncs, which previously could silently re-apply edits the user had undone.
 
 ## 0.1.0 - 2026-07-07
@@ -36,6 +83,10 @@ All notable changes to 900Word are tracked here.
 
 ### Added
 
+- Edit a table of contents on Insert, preview a refresh from headings and remove the table without removing its heading bookmarks.
+- Browse and restore up to 100 earlier edits in Review → Revision history. History stays in the current document session. Restoring is undoable.
+- Exchange [supported contents and text revisions](docs/FILE_FORMATS.md#contents-and-review-in-writer) through Writer ODT. Verify the generated Creek Crossing report after Writer Save As.
+- Insert and remove explicit page breaks in the editor. Add a footnote or endnote from Insert, then edit its text in Review → Notes. See [Sprint 086](docs/sprints/sprint-086-writer-usability.md).
 - Repository bootstrap with Rust workspace, Tauri/Svelte desktop shell, public documentation, validation scripts, and governance scaffolding.
 - Initial `word-core`, `word-odf`, `word-spell`, `word-export`, and `word-fixtures` crates.
 - TXT, sanitized HTML, basic PDF export-to-path workflows, and sanitized WebView print preparation.

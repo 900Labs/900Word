@@ -1,6 +1,16 @@
 import { Schema, type MarkSpec, type NodeSpec } from 'prosemirror-model';
-import { sanitizeCommentId, sanitizeNoteId, sanitizeNoteLabel, sanitizeTrackedChangeId } from './documentProjection';
+import { normalizeInsertedParagraphBreak, sanitizeCommentId, sanitizeNoteId, sanitizeNoteLabel, sanitizeTrackedChangeId } from './documentProjection';
 import { sanitizeBookmarkId, sanitizeEditorHref } from './editorSecurity';
+
+// Review boundaries belong to the live document state, never to imported HTML.
+const insertedBreakAttr = {
+  default: null,
+  validate(value: unknown) {
+    if (value !== null && !normalizeInsertedParagraphBreak(value)) {
+      throw new RangeError('unsupported tracked paragraph boundary');
+    }
+  }
+};
 
 const nodes: Record<string, NodeSpec> = {
   doc: {
@@ -72,6 +82,8 @@ const nodes: Record<string, NodeSpec> = {
           }
         }
       },
+      insertedBreakBefore: insertedBreakAttr,
+      insertedBreakAfter: insertedBreakAttr,
       bookmarkId: {
         default: null,
         validate(value: unknown) {
@@ -130,6 +142,15 @@ const nodes: Record<string, NodeSpec> = {
     ],
     toDOM(node) {
       return [`h${node.attrs.level}`, blockBookmarkDomAttrs(node.attrs), 0];
+    }
+  },
+  page_break: {
+    atom: true,
+    selectable: true,
+    group: 'block',
+    parseDOM: [{ tag: 'div[data-page-break="true"]' }],
+    toDOM() {
+      return ['div', { 'data-page-break': 'true', role: 'separator' }];
     }
   },
   table_of_contents: {
@@ -765,7 +786,7 @@ export const supportedSchema = new Schema({
   marks
 });
 
-export const supportedBlockTypes = ['paragraph', 'heading'] as const;
+export const supportedBlockTypes = ['paragraph', 'heading', 'page_break'] as const;
 export const supportedListNodeTypes = ['bullet_list', 'ordered_list', 'list_item'] as const;
 export const supportedTableNodeTypes = ['table', 'table_row', 'table_cell'] as const;
 export const supportedImageNodeTypes = ['image'] as const;
@@ -1028,7 +1049,9 @@ function imageDomAttrs(attrs: Record<string, unknown>): Record<string, string> {
   if (typeof attrs.caption === 'string' && attrs.caption.trim().length > 0) {
     domAttrs['data-caption'] = attrs.caption;
   }
-  const css = [`width: ${scale}%`];
+  // Match word_core::scaled_image_extents_emu. A 100% image has a one-inch
+  // long edge, independent of the width of the document or the screen.
+  const css = [`--image-extent: calc(${scale / 100}in * var(--editor-zoom, 1))`];
   if (alignment === 'inline') {
     css.push('display: inline-block');
   } else if (alignment === 'left') {

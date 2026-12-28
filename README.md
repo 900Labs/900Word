@@ -16,18 +16,31 @@
 
 The first release track focuses on safe local document editing with OpenDocument Text (`.odt`) as the native format. DOCX support is import/export conversion only. Network sync, real-time collaboration, runtime plugins, legacy binary `.doc`, and full encryption are intentionally deferred until their security and privacy designs are documented and tested.
 
-## v0.1.0 Release Scope
+## v0.2.0 source release
 
-`v0.1.0` is a public source release. It is intended for developers and early testers who are comfortable building from source. It is not a signed binary installer release.
+This release is for developers and early testers who build from source. [Read the release notes](docs/releases/v0.2.0.md) for changes since [v0.1.0](docs/releases/v0.1.0.md), including draft protection, revision history, recorded paste and editable tables of contents.
 
-Public claims for this release are intentionally conservative:
+Save in ODT to continue editing. Use a copy for DOCX conversion, check import warnings and resolve tracked edits in 900Word before sharing. Other editors can drop review information while keeping deleted text visible. TXT, sanitized HTML, lightweight PDF and WebView printing are available. Telemetry is off by default.
 
-- Local-first editing with `.odt` as the canonical saved document format.
-- Bounded `.docx` import/export conversion for the supported subset documented in this repository.
-- Current export and print paths: TXT, sanitized HTML, lightweight PDF export, and sanitized WebView print preparation.
-- No telemetry by default.
+The [evidence ledger](docs/RELEASE_EVIDENCE.md#sprint-089-source-candidate) lists the tested documents and environments. Build from the complete source tree. It includes [verified local changes to glib and Tao](vendor/README.md) for the Linux desktop.
 
-900Word does not claim broad Microsoft Word, LibreOffice, Google Docs, or ONLYOFFICE compatibility for `v0.1.0`. External office-suite behavior must be backed by generated or sanitized placeholder compatibility evidence before it is described as supported.
+## Testing the current source
+
+[Writing and draft protection](docs/sprints/sprint-078-writing-workflow.md), [document integrity](docs/sprints/sprint-079-document-integrity.md), [output qualification](docs/sprints/sprint-080-output-qualification.md), [native acceptance](docs/sprints/sprint-081-native-acceptance.md), [Windows and Linux checks](docs/sprints/sprint-082-windows-acceptance.md), [DOCX round trips](docs/sprints/sprint-083-document-fidelity.md), [numbering, dates and images](docs/sprints/sprint-084-numbering-dates-images.md), [multi-page reports in Writer](docs/sprints/sprint-085-multipage-writer.md), [Writer fidelity and everyday editing](docs/sprints/sprint-086-writer-usability.md), [contents and revision history](docs/sprints/sprint-087-editing-writer.md) and [recorded paste, drag and Writer updates](docs/sprints/sprint-088-review-index.md) describe the changes since v0.1.0. See [release readiness](docs/sprints/sprint-089-release-readiness.md) for verification.
+
+- Press **Enter** on **Blank document** to start typing. Use **Home** for formatting, **Insert** for images, tables, notes and page breaks, and **Review → Notes → Edit** to revise an existing note.
+- **Enter** starts a paragraph and **Shift+Enter** inserts a line break. Use **Ctrl+Enter** or **Cmd+Enter** for a page break. **Find** stays available across the editor tabs. Press **Escape** to resume typing.
+- Paste with **Ctrl+V** or **Cmd+V**. To preview plain text, choose **Edit → Paste as plain text…** or the clipboard on **Home**. [Review a paste or move](docs/sprints/sprint-088-review-index.md) before sharing.
+- Apply **Heading 1**, **2** or **3** to section titles. Choose **Insert → Table of contents**. Use **Edit contents** for custom labels, levels and order. **Refresh contents** previews the current headings before you replace those edits. Follow a link to resume editing at its heading. Writer’s **Update Index** replaces custom rows with the current outline.
+- **Review → Revision history** shows up to 100 earlier edits in the current document session. Select one to preview it. **Restore** changes the draft and can be undone. Save to keep that draft. Reopening starts a new history.
+- Turn on **Review → Record changes** to keep supported text edits in the document for review. Resolve pending changes and check custom contents labels before sharing. [Writer can retain deleted text](docs/FILE_FORMATS.md#contents-and-review-in-writer).
+- **Save** opens a chooser if the document has no native path or the original ODT is protected after a warning. Keep the original and choose a different name. Export writes a separate copy.
+- **Autosave** is a manual local snapshot. Normal macOS Quit requests, including the AppKit path used by the Dock, now use the draft prompt. Save before logging out or shutting down. Force Quit can still discard work.
+- **Print** uses a fresh page for each request. Cancel the system dialog to return to the draft. The macOS preview closes automatically when the print operation ends.
+- In **Settings → Headers and footers**, turn on **Different even pages** for pages 2, 4 and so on. **Different first page** controls the opening page separately. Leave a field empty to suppress the regular text. Turning an option off keeps its text in your ODT. Clear unwanted text before sharing.
+- Choose **Date format**. Click **Date** to append a field to the desired region, then **Apply Headers and Footers**. Existing fields keep their format.
+- **Review before sharing.** Pending deleted text can appear in the copy. PDF reports substitutions for characters it cannot encode. Check the exported pages before sending them.
+- Use the [native workflow test](docs/QUALITY_GATE.md#native-editing-workflow) to exercise editing, draft prompts and real file I/O with temporary files.
 
 ## Features
 
@@ -50,7 +63,7 @@ Current foundation:
 - GPL-3.0-or-later licensing.
 - Public-release privacy checks for local paths, hostnames, secrets, and generated artifacts.
 
-Known limitations and deferred scope for `v0.1.0`:
+### Known limitations
 
 - No official signed installers, notarized packages, or automatic binary update channel.
 - No cloud sync, accounts, collaboration, remote document storage, or plugin runtime.
@@ -95,9 +108,9 @@ Prerequisites:
 ```bash
 git clone https://github.com/900Labs/900Word.git
 cd 900Word
-npm install
+npm ci
 npm run check
-cargo test --workspace
+cargo test --workspace --locked
 npm run tauri:dev
 ```
 
@@ -125,6 +138,7 @@ Run the public-release privacy gate before changing repository visibility or pub
 - [Quality gate](docs/QUALITY_GATE.md)
 - [Public release checklist](docs/PUBLIC_RELEASE.md)
 - [Release evidence](docs/RELEASE_EVIDENCE.md)
+- [v0.2.0 release notes](docs/releases/v0.2.0.md)
 - [v0.1.0 release notes](docs/releases/v0.1.0.md)
 - [Threat model](docs/THREAT_MODEL.md)
 - [Privacy model](docs/PRIVACY_MODEL.md)

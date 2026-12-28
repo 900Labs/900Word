@@ -1,25 +1,44 @@
 import { describe, expect, it } from 'vitest';
+import { Fragment, Slice } from 'prosemirror-model';
 import { EditorState, NodeSelection, TextSelection, type Transaction } from 'prosemirror-state';
+import { Decoration } from 'prosemirror-view';
 import {
   findEditorDocMatches,
   addEditorCommentTransaction,
+  adjustSelectedListLevelTransaction,
   clearEditorDirectFormattingTransaction,
   continueListOnEnterTransaction,
+  editorTopLevelInsertionIndex,
   editorDocPlainText,
+  editorDocSpellText,
   editorStateSelectionFormatting,
   editTableStructureTransaction,
   imageScalePercentFromResizeDrag,
   insertDefaultTableTransaction,
+  insertEditorLineBreakTransaction,
   insertEditorNoteReferenceTransaction,
+  insertPageBreakTransaction,
   insertTableTransaction,
+  joinAdjacentEditorTextblocksTransaction,
   mapSpellIssuesToEditorRanges,
+  moveToAdjacentTableCellTransaction,
+  orderedListMarkerPlugin,
   pastePlainTextAsBlocksTransaction,
+  preservesInsertedParagraphBreaks,
+  recordAdjacentDeletionTransaction,
+  recordComposedTextTransaction,
+  recordPastedTextTransaction,
   recordSelectedDeletionTransaction,
   recordTextInsertionTransaction,
+  removeInheritedRevisionFromInput,
   removeEditorCommentTransaction,
+  removePageBreakTransaction,
   removeEditorNoteReferenceTransaction,
   removeEditorLinkTransaction,
   removeEditorBlockBookmarkTransaction,
+  replaceAllEditorText,
+  replaceEditorSpellIssue,
+  sanitizeEditorTextTransaction,
   setEditorParagraphFormatTransaction,
   setEditorBlockBookmarkTransaction,
   setSelectedImageAttrsTransaction,
@@ -33,6 +52,8 @@ import {
   setEditorTextStyleTransaction,
   selectedEditorText,
   smartTypingInputTransaction,
+  splitEditorTextblockTransaction,
+  stripPastedTrackedChanges,
   toggleEditorMark,
   toggleEditorListTransaction,
   toggleEditorMarkTransaction
@@ -40,7 +61,534 @@ import {
 import { supportedSchema } from './editorSchema';
 import { editorDocToWordCoreBlocks } from './documentProjection';
 
+describe('editor keyboard editing', () => {
+  const normal = (text: string, bookmarkId: string | null = null) =>
+    supportedSchema.node('paragraph', { bookmarkId }, supportedSchema.text(text));
+  const note = supportedSchema.node('note_reference', { id: 'note-example', kind: 'footnote', label: '1' });
+  const stateAt = (doc: ReturnType<typeof supportedSchema.node>, from: number, to = from) =>
+    EditorState.create({ doc, selection: TextSelection.create(doc, from, to) });
+
+  it('splits a body paragraph around a selected range and keeps one bookmark', () => {
+    const doc = supportedSchema.node('doc', null, normal('LeftReplaceRight', 'bm-note'));
+    const split = splitEditorTextblockTransaction(stateAt(doc, 5, 12));
+    expect(split?.doc.childCount).toBe(2);
+    expect(split?.doc.child(0).textContent).toBe('Left');
+    expect(split?.doc.child(0).attrs.bookmarkId).toBe('bm-note');
+    expect(split?.doc.child(1).textContent).toBe('Right');
+    expect(split?.doc.child(1).attrs.bookmarkId).toBeNull();
+    expect(split?.selection.$from.parentOffset).toBe(0);
+    expect(split?.selection.$from.parent.textContent).toBe('Right');
+  });
+
+  it('keeps content and its bookmark when Enter inserts an empty line before a heading', () => {
+    const heading = supportedSchema.node('heading', { level: 2, bookmarkId: 'bm-heading' }, [
+      note,
+      supportedSchema.text('Topic')
+    ]);
+    const doc = supportedSchema.node('doc', null, heading);
+    const before = splitEditorTextblockTransaction(stateAt(doc, 1));
+    expect(before?.doc.child(0).type.name).toBe('paragraph');
+    expect(before?.doc.child(0).attrs.bookmarkId).toBeNull();
+    expect(before?.doc.child(1).eq(heading)).toBe(true);
+
+    const after = splitEditorTextblockTransaction(stateAt(doc, heading.nodeSize - 1));
+    expect(after?.doc.child(0).eq(heading)).toBe(true);
+    expect(after?.doc.child(1).type.name).toBe('paragraph');
+    expect(after?.selection.$from.parent).toBe(after?.doc.child(1));
+  });
+
+  it('adds a soft newline in the current paragraph while keeping inline notes', () => {
+    const paragraph = supportedSchema.node('paragraph', null, [supportedSchema.text('A'), note, supportedSchema.text('B')]);
+    const doc = supportedSchema.node('doc', null, paragraph);
+    const state = stateAt(doc, 2);
+    const edit = insertEditorLineBreakTransaction(state);
+    expect(edit?.doc.childCount).toBe(1);
+    expect(edit?.doc.child(0).textContent).toBe('A\n1B');
+    expect(edit?.doc.child(0).child(1).eq(note)).toBe(true);
+    expect(editorDocToWordCoreBlocks(edit!.doc.toJSON())).toMatchObject([{
+      type: 'Paragraph',
+      value: {
+        inlines: [
+          { text: 'A\n' },
+          { note_reference: { id: 'note-example', kind: 'footnote', label: '1' } },
+          { text: 'B' }
+        ]
+      }
+    }]);
+
+    const tracking = { recording: true, author: 'Local User' };
+    const tracked = insertEditorLineBreakTransaction(state, tracking);
+    expect(tracked?.doc.child(0).child(1).text).toBe('\n');
+    expect(tracked?.doc.child(0).child(1).marks[0].attrs.kind).toBe('insertion');
+    expect(insertEditorLineBreakTransaction(stateAt(doc, 1, 2), tracking)).toBeUndefined();
+  });
+
+  it('joins ordinary paragraphs in both directions without dropping inline atoms or bookmarks', () => {
+    const after = supportedSchema.node('paragraph', { bookmarkId: 'bm-after' }, [
+      supportedSchema.text('Right', [supportedSchema.marks.bold.create()]),
+      note
+    ]);
+    const before = normal('Left');
+    const doc = supportedSchema.node('doc', null, [before, after]);
+    for (const [pos, direction] of [[before.nodeSize + 1, -1], [before.nodeSize - 1, 1]] as const) {
+      const edit = joinAdjacentEditorTextblocksTransaction(stateAt(doc, pos), direction);
+      expect(edit?.doc.childCount).toBe(1);
+      const merged = edit?.doc.child(0);
+      expect(merged?.attrs.bookmarkId).toBe('bm-after');
+      expect(merged?.textContent).toBe('LeftRight1');
+      expect(merged?.child(1).marks[0].type).toBe(supportedSchema.marks.bold);
+      expect(merged?.child(2).eq(note)).toBe(true);
+      expect(edit?.selection.from).toBe(5);
+    }
+    const distinct = supportedSchema.node('doc', null, [normal('Left', 'bm-before'), after]);
+    expect(joinAdjacentEditorTextblocksTransaction(stateAt(distinct, before.nodeSize + 1), -1)).toBeUndefined();
+  });
+
+  it('splits inside a table cell and joins only textblocks within that cell', () => {
+    const state = tableStateWithSelection('A1');
+    const range = textRange(state.doc, 'A1');
+    const firstCell = (doc: typeof state.doc) => doc.child(0).child(0).child(0);
+    const split = splitEditorTextblockTransaction(stateAt(state.doc, range.from + 1));
+    expect(firstCell(split!.doc).childCount).toBe(2);
+    expect(firstCell(split!.doc).child(0).textContent).toBe('A');
+    expect(firstCell(split!.doc).child(1).textContent).toBe('1');
+    const restored = joinAdjacentEditorTextblocksTransaction(stateAt(split!.doc, split!.selection.from), -1);
+    expect(restored?.doc.eq(state.doc)).toBe(true);
+    expect(joinAdjacentEditorTextblocksTransaction(stateAt(state.doc, textRange(state.doc, 'A2').from), -1)).toBeUndefined();
+  });
+
+  it('moves in row order between cells without changing the table and lets Tab leave at the edges', () => {
+    const { doc } = tableStateWithSelection('A1');
+    for (const [from, to, direction] of [['A1', 'A2', 1], ['A2', 'B1', 1], ['B1', 'A2', -1]] as const) {
+      const edit = moveToAdjacentTableCellTransaction(stateAt(doc, textRange(doc, from).from), direction);
+      expect(edit?.selection.from).toBe(textRange(doc, to).from);
+      expect(edit?.docChanged).toBe(false);
+    }
+    expect(moveToAdjacentTableCellTransaction(stateAt(doc, textRange(doc, 'A1').from), -1)).toBeUndefined();
+    expect(moveToAdjacentTableCellTransaction(stateAt(doc, textRange(doc, 'B2').from), 1)).toBeUndefined();
+    const spanning = stateAt(doc, textRange(doc, 'A1').from, textRange(doc, 'A2').to);
+    expect(moveToAdjacentTableCellTransaction(spanning, 1)).toBeUndefined();
+  });
+
+  it('continues a bookmarked list item without creating a duplicate anchor', () => {
+    const item = supportedSchema.node('list_item', { level: 2 }, normal('OneTwo', 'bm-item'));
+    const list = supportedSchema.node('ordered_list', null, item);
+    const doc = supportedSchema.node('doc', null, list);
+    const start = textRange(doc, 'OneTwo').from;
+    const split = continueListOnEnterTransaction(stateAt(doc, start + 3));
+    expect(split?.doc.child(0).child(0).child(0).attrs.bookmarkId).toBe('bm-item');
+    expect(split?.doc.child(0).child(1).child(0).attrs.bookmarkId).toBeNull();
+    expect(split?.doc.child(0).child(1).attrs.level).toBe(2);
+
+    const before = continueListOnEnterTransaction(stateAt(doc, start));
+    expect(before?.doc.child(0).child(0).child(0).attrs.bookmarkId).toBeNull();
+    expect(before?.doc.child(0).child(1).child(0).eq(item.child(0))).toBe(true);
+  });
+});
+
+describe('tracked typing and deletion', () => {
+  const body = (...content: Array<ReturnType<typeof supportedSchema.text>>) =>
+    supportedSchema.node('doc', null, supportedSchema.node('paragraph', null, content));
+  const revision = supportedSchema.mark('trackedChange', {
+    id: 'chg-existing', kind: 'insertion', author: 'Imported author', createdAt: '2025-01-01T00:00:00.000Z'
+  });
+  const note = supportedSchema.node('note_reference', { kind: 'footnote', id: 'note-kept', label: '1' });
+  const stateAt = (doc: ReturnType<typeof supportedSchema.node>, from: number, to = from) =>
+    EditorState.create({ doc, selection: TextSelection.create(doc, from, to) });
+
+  it('records and advances across a whole grapheme in either direction', () => {
+    const emoji = '👩🏽‍💻';
+    const doc = body(supportedSchema.text('Aé' + emoji + 'B'));
+    const from = 3;
+    const to = from + emoji.length;
+    for (const [position, direction, next] of [[to, -1, from], [from, 1, to], [from + 2, 1, to]] as const) {
+      const state = stateAt(doc, position);
+      const deletion = recordAdjacentDeletionTransaction(state, direction)!;
+      expect(deletion.doc.textContent).toBe(doc.textContent);
+      expect(deletion.doc.firstChild?.child(1).text).toBe(emoji);
+      expect(deletion.doc.firstChild?.child(1).marks[0].attrs.kind).toBe('deletion');
+      expect(deletion.selection.from).toBe(next);
+      const repeated = recordAdjacentDeletionTransaction(state.apply(deletion), direction)!;
+      expect(repeated.doc.textContent).toBe(doc.textContent);
+      expect(repeated.selection.from).toBe(next + direction);
+    }
+  });
+
+  it('keeps combining characters together across comment and formatting spans', () => {
+    const comment = supportedSchema.mark('comment', { id: 'cmt-mark' });
+    const bold = supportedSchema.mark('bold');
+    const doc = body(supportedSchema.text('e', [comment]), supportedSchema.text('\u0301', [bold]));
+    const deleted = recordAdjacentDeletionTransaction(stateAt(doc, 3), -1)!;
+    const [base, accent] = deleted.doc.firstChild!.content.content;
+    expect(base.marks).toContain(comment);
+    expect(accent.marks).toContain(bold);
+    const changes = [base, accent].map((node) => node.marks.find((mark) => mark.type.name === 'trackedChange'));
+    expect(changes[0]?.attrs.kind).toBe('deletion');
+    expect(changes[1]).toEqual(changes[0]);
+    expect(recordSelectedDeletionTransaction(stateAt(doc, 1, 2))!.doc.eq(doc)).toBe(true);
+    expect(recordTextInsertionTransaction(stateAt(doc, 2), 'x')).toBeUndefined();
+  });
+
+  it('preserves older revisions, note atoms, and unaffected text when deleting or replacing', () => {
+    const comment = supportedSchema.mark('comment', { id: 'cmt-still-here' });
+    const doc = supportedSchema.node('doc', null, supportedSchema.node('paragraph', null, [
+      supportedSchema.text('a', [comment]), note, supportedSchema.text('rev', [revision]), supportedSchema.text('b')
+    ]));
+    const adjacentNote = recordAdjacentDeletionTransaction(stateAt(doc, 3), -1)!;
+    expect(adjacentNote.docChanged).toBe(false);
+    expect(adjacentNote.selection.from).toBe(2);
+    const adjacentRevision = recordAdjacentDeletionTransaction(stateAt(doc, 3), 1)!;
+    expect(adjacentRevision.docChanged).toBe(false);
+    expect(adjacentRevision.selection.from).toBe(4);
+
+    const selected = stateAt(doc, 1, 7);
+    const deleted = recordSelectedDeletionTransaction(selected)!;
+    const replacement = recordTextInsertionTransaction(selected, 'new')!;
+    for (const edit of [deleted, replacement]) {
+      const [left, remainingNote, existing, right] = edit.doc.firstChild!.content.content;
+      const deletion = left.marks.find((mark) => mark.type.name === 'trackedChange');
+      expect(deletion?.attrs.kind).toBe('deletion');
+      expect(left.marks).toContain(comment);
+      expect(remainingNote.eq(note)).toBe(true);
+      expect(existing.marks).toEqual([revision]);
+      expect(right.marks).toEqual([deletion]);
+    }
+    expect(replacement.doc.textContent).toBe('a1revbnew');
+  });
+
+  it('only extends an adjacent insertion when the caller provides its live typing mark', () => {
+    const state = stateAt(body(), 1);
+    const first = state.apply(recordTextInsertionTransaction(state, 'w')!);
+    const currentMark = first.doc.firstChild!.firstChild!.marks[0];
+    const continued = first.apply(recordTextInsertionTransaction(first, 'ord', undefined, 'Local User', currentMark)!);
+    expect(continued.doc.firstChild?.childCount).toBe(1);
+    expect(continued.doc.firstChild?.firstChild?.text).toBe('word');
+    expect(continued.doc.firstChild?.firstChild?.marks).toEqual([currentMark]);
+
+    const next = continued.apply(recordTextInsertionTransaction(continued, 'more')!);
+    expect(next.doc.firstChild?.childCount).toBe(2);
+    expect(next.doc.firstChild?.lastChild?.marks[0].attrs.id).not.toBe(currentMark.attrs.id);
+  });
+
+  it('records a single text paragraph pasted over a selection with its inline formatting intact', () => {
+    const doc = body(supportedSchema.text('Old text'));
+    const state = stateAt(doc, 1, 4);
+    const bold = supportedSchema.mark('bold');
+    const paragraph = supportedSchema.node('paragraph', null, [
+      supportedSchema.text('New ', [bold]), supportedSchema.text('words')
+    ]);
+    const paste = recordPastedTextTransaction(state, new Slice(Fragment.from(paragraph), 1, 1))!;
+    const [old, formatted, plain, rest] = paste.doc.firstChild!.content.content;
+    expect([old.text, formatted.text, plain.text, rest.text]).toEqual(['Old', 'New ', 'words', ' text']);
+    expect(old.marks[0].attrs.kind).toBe('deletion');
+    const insertion = plain.marks[0];
+    expect(insertion.attrs.kind).toBe('insertion');
+    expect(formatted.marks).toEqual([bold, insertion]);
+    expect(rest.marks).toEqual([]);
+    expect(recordPastedTextTransaction(state, new Slice(Fragment.from(note), 0, 0))).toBeUndefined();
+  });
+
+  it('records a multiline replacement with paired breaks, a blank paragraph and the original tail', () => {
+    const bold = supportedSchema.mark('bold');
+    const heading = supportedSchema.node('heading', null, supportedSchema.text('Overview'));
+    const paragraph = supportedSchema.node('paragraph', { bookmarkId: 'original', align: 'center' }, [
+      supportedSchema.text('Status: OLD. Keep the checklist.'), note
+    ]);
+    const doc = supportedSchema.node('doc', null, [heading, paragraph]);
+    const start = heading.nodeSize + 1 + 'Status: '.length;
+    const state = stateAt(doc, start, start + 3);
+    const pasted = new Slice(Fragment.fromArray([
+      supportedSchema.node('paragraph', null, supportedSchema.text('Boxed', [bold, revision])),
+      supportedSchema.node('paragraph'),
+      supportedSchema.node('paragraph', null, supportedSchema.text('Ready'))
+    ]), 1, 1);
+    const result = recordPastedTextTransaction(state, pasted)!;
+    const [existingHeading, first, blank, last] = result.doc.content.content;
+    const firstBoundary = first.attrs.insertedBreakAfter;
+    const secondBoundary = blank.attrs.insertedBreakAfter;
+    expect(existingHeading).toBe(heading);
+    expect([first.textContent, blank.textContent, last.textContent])
+      .toEqual(['Status: OLDBoxed', '', 'Ready. Keep the checklist.1']);
+    expect(first.attrs.bookmarkId).toBe('original');
+    expect([blank.attrs.bookmarkId, last.attrs.bookmarkId]).toEqual([null, null]);
+    expect([first.attrs.align, blank.attrs.align, last.attrs.align]).toEqual(['center', 'center', 'center']);
+    expect(blank.attrs.insertedBreakBefore).toEqual({ ...firstBoundary, ordinal: 0 });
+    expect(last.attrs.insertedBreakBefore).toEqual({ ...firstBoundary, ordinal: 1 });
+    expect(secondBoundary).toEqual(last.attrs.insertedBreakBefore);
+    expect(first.firstChild?.text).toBe('Status: ');
+    expect(first.child(1).marks[0].attrs.kind).toBe('deletion');
+    expect(first.child(1).marks[0].attrs.id).not.toBe(firstBoundary.id);
+    expect(first.lastChild?.marks.map((mark) => mark.type.name)).toEqual(['bold', 'trackedChange']);
+    expect(first.lastChild?.marks[1]?.attrs.id).toBe(firstBoundary.id);
+    expect(firstBoundary.id).not.toBe(revision.attrs.id);
+    expect(last.firstChild?.marks[0].attrs.id).toBe(firstBoundary.id);
+    expect(last.lastChild).toBe(note);
+    expect(result.selection.$from.parent).toBe(last);
+    expect(result.selection.$from.parentOffset).toBe('Ready'.length);
+    expect(preservesInsertedParagraphBreaks(doc, result.doc)).toBe(true);
+    const exported = editorDocToWordCoreBlocks(result.doc.toJSON());
+    expect(exported[2]).toMatchObject({ type: 'Paragraph', value: { inlines: [
+      { text: '', tracked_change: { id: firstBoundary.id, kind: { paragraph_break: { ordinal: 0, side: 'before' } } } },
+      { text: '', tracked_change: { id: firstBoundary.id, kind: { paragraph_break: { ordinal: 1, side: 'after' } } } }
+    ] } });
+
+    let restored = result.doc;
+    for (let index = result.steps.length - 1; index >= 0; index -= 1) {
+      restored = result.steps[index].invert(result.docs[index]).apply(restored).doc!;
+    }
+    expect(restored.eq(doc)).toBe(true);
+  });
+
+  it('protects paired boundaries from unsupported edits and removes their identity from copies', () => {
+    const node = supportedSchema.node('paragraph', null, supportedSchema.text('line'));
+    const pasted = new Slice(Fragment.fromArray([node, node]), 1, 1);
+    const base = body(supportedSchema.text('Before and after'));
+    const pastedState = stateAt(base, 8).apply(recordPastedTextTransaction(stateAt(base, 8), pasted)!);
+    const { doc } = pastedState;
+    const before = doc.firstChild!;
+    const after = doc.lastChild!;
+    const afterStart = before.nodeSize + 1;
+
+    const gap = (pos: number) => editorTopLevelInsertionIndex(
+      { state: stateAt(doc, pos) } as Parameters<typeof editorTopLevelInsertionIndex>[0]
+    );
+    expect(gap(2)).toBeUndefined();
+    expect(gap(afterStart + 1)).toBe(2);
+    expect(recordPastedTextTransaction(pastedState, pasted)).toBeUndefined();
+    expect(splitEditorTextblockTransaction(pastedState)).toBeUndefined();
+    expect(joinAdjacentEditorTextblocksTransaction(stateAt(doc, afterStart), -1)).toBeUndefined();
+    expect(setEditorBlockTypeTransaction(pastedState, 'heading', { level: 2 })).toBeUndefined();
+    expect(setEditorParagraphFormatTransaction(pastedState, { align: 'center' })).toBeUndefined();
+    expect(toggleEditorListTransaction(pastedState, 'bullet_list')).toBeUndefined();
+    expect(insertPageBreakTransaction(pastedState)).toBeUndefined();
+    const orphaned = supportedSchema.node('doc', null, after);
+    const dropped = supportedSchema.node('doc', null, before.copy(before.content));
+    const newRight = after.type.create({ ...after.attrs, align: 'right' }, after.content);
+    const reformatted = supportedSchema.node('doc', null, [before, newRight]);
+    expect(preservesInsertedParagraphBreaks(doc, orphaned)).toBe(false);
+    expect(preservesInsertedParagraphBreaks(doc, dropped)).toBe(false);
+    expect(preservesInsertedParagraphBreaks(doc, reformatted)).toBe(false);
+    expect(preservesInsertedParagraphBreaks(doc, pastedState.tr.insertText('x').doc)).toBe(true);
+
+    const copied = stripPastedTrackedChanges(new Slice(doc.content, 1, 1));
+    expect(copied.content.firstChild?.attrs.insertedBreakAfter).toBeNull();
+    expect(copied.content.lastChild?.attrs.insertedBreakBefore).toBeNull();
+    expect(copied.content.firstChild?.lastChild?.marks).toEqual([]);
+  });
+
+  it('leaves headings, cross-paragraph selections and structured incoming slices unchanged', () => {
+    const paragraph = supportedSchema.node('paragraph', null, supportedSchema.text('Body'));
+    const heading = supportedSchema.node('heading', null, supportedSchema.text('Heading'));
+    const list = supportedSchema.node('bullet_list', null, supportedSchema.node('list_item', null, paragraph));
+    const multi = new Slice(Fragment.fromArray([paragraph, paragraph]), 1, 1);
+    const doc = supportedSchema.node('doc', null, [heading, paragraph]);
+    expect(recordPastedTextTransaction(stateAt(doc, 2), multi)).toBeUndefined();
+    expect(recordPastedTextTransaction(stateAt(doc, 2, heading.nodeSize + 2), multi)).toBeUndefined();
+    const state = stateAt(doc, heading.nodeSize + 2);
+    expect(recordPastedTextTransaction(state, new Slice(Fragment.from(list), 2, 2))).toBeUndefined();
+    expect(recordPastedTextTransaction(state, new Slice(Fragment.from(heading), 1, 1))).toBeUndefined();
+  });
+
+  it('refuses partial replacements and paste inside a pending deletion', () => {
+    const deletion = supportedSchema.mark('trackedChange', { ...revision.attrs, kind: 'deletion' });
+    const text = body(supportedSchema.text('Old', [deletion]), supportedSchema.text('e\u0301'), note);
+    const paragraph = supportedSchema.node('paragraph', null, supportedSchema.text('New'));
+    for (const lines of [[paragraph], [paragraph, paragraph]]) {
+      const slice = new Slice(Fragment.fromArray(lines), 1, 1);
+      expect(recordPastedTextTransaction(stateAt(text, 2), slice)).toBeUndefined();
+      expect(recordPastedTextTransaction(stateAt(text, 1, 6), slice)).toBeUndefined();
+      expect(recordPastedTextTransaction(stateAt(text, 5, 6), slice)).toBeUndefined();
+      expect(recordPastedTextTransaction(stateAt(text, 4, 7), slice)).toBeUndefined();
+      expect(recordPastedTextTransaction(stateAt(text, 4, 6), slice)).toBeDefined();
+    }
+  });
+
+  it('gives a pasted copy of revised text a new insertion identity', () => {
+    const deletion = supportedSchema.mark('trackedChange', { ...revision.attrs, id: 'chg-old-delete', kind: 'deletion' });
+    const bold = supportedSchema.mark('bold');
+    const source = body(supportedSchema.text('Old', [bold, revision]), supportedSchema.text(' edit', [deletion]));
+    const state = stateAt(source, source.content.size - 1);
+    const copy = new Slice(source.content, 1, 1);
+    const paste = recordPastedTextTransaction(state, stripPastedTrackedChanges(copy))!;
+    const [existingInsertion, existingDeletion, pastedBold, pastedPlain] = paste.doc.firstChild!.content.content;
+    expect(existingInsertion.marks).toEqual([bold, revision]);
+    expect(existingDeletion.marks).toEqual([deletion]);
+    const newRevision = pastedPlain.marks[0];
+    expect(newRevision.attrs.kind).toBe('insertion');
+    expect([revision.attrs.id, deletion.attrs.id]).not.toContain(newRevision.attrs.id);
+    expect(pastedBold.marks).toEqual([bold, newRevision]);
+    expect(paste.doc.textContent).toBe('Old editOld edit');
+  });
+
+  it('removes revision marks from nested clipboard content while keeping links, comments, and notes', () => {
+    const comment = supportedSchema.mark('comment', { id: 'cmt-imported' });
+    const link = supportedSchema.mark('link', { href: 'https://example.test/guide' });
+    const deletion = supportedSchema.mark('trackedChange', { ...revision.attrs, id: 'chg-old-delete', kind: 'deletion' });
+    const marked = supportedSchema.text('Revised link', [link, comment, revision, deletion]);
+    const paragraph = supportedSchema.node('paragraph', null, [marked, note]);
+    const item = supportedSchema.node('list_item', null, paragraph);
+    const list = supportedSchema.node('bullet_list', null, item);
+    const copy = new Slice(Fragment.from(list), 2, 1);
+    const cleaned = stripPastedTrackedChanges(copy);
+    expect(cleaned.openStart).toBe(2);
+    expect(cleaned.openEnd).toBe(1);
+    const cleanParagraph = cleaned.content.firstChild!.firstChild!.firstChild!;
+    expect(cleanParagraph.firstChild?.text).toBe(marked.text);
+    expect(cleanParagraph.firstChild?.marks).toEqual([link, comment]);
+    expect(cleanParagraph.lastChild).toBe(note);
+    expect(paragraph.firstChild?.marks).toEqual([link, comment, revision, deletion]);
+    expect(stripPastedTrackedChanges(cleaned)).toBe(cleaned);
+  });
+
+  it('removes an inherited deletion from new unrecorded text without changing its neighbors', () => {
+    const bold = supportedSchema.mark('bold');
+    const comment = supportedSchema.mark('comment', { id: 'cmt-imported' });
+    const deletion = supportedSchema.mark('trackedChange', { ...revision.attrs, kind: 'deletion' });
+    const doc = body(supportedSchema.text('old', [bold, comment, deletion]));
+    const state = stateAt(doc, 2);
+    const input = removeInheritedRevisionFromInput(state.tr.insertText('x', 2, 2), 2, 'x');
+    const [before, inserted, after] = input.doc.firstChild!.content.content;
+    expect([before.text, inserted.text, after.text]).toEqual(['o', 'x', 'ld']);
+    expect(inserted.marks).toEqual([bold, comment]);
+    expect(before.marks).toEqual([bold, comment, deletion]);
+    expect(after.marks).toEqual([bold, comment, deletion]);
+    expect(input.selection.from).toBe(3);
+
+    const newline = insertEditorLineBreakTransaction(state)!;
+    expect(newline.doc.firstChild?.child(1).text).toBe('\n');
+    expect(newline.doc.firstChild?.child(1).marks).toEqual([bold, comment]);
+  });
+
+  it('keeps Smart Typing from replacing earlier pending text', () => {
+    const settings = { typo_replacements: true, list_triggers: true };
+    for (const before of ['teh', '-']) {
+      const doc = body(supportedSchema.text(before, [revision]));
+      const cursor = 1 + before.length;
+      const state = stateAt(doc, cursor);
+      expect(smartTypingInputTransaction(state, cursor, cursor, ' ', {
+        capitalize_sentences: false, smart_quotes: false, smart_dashes: false, ...settings
+      })).toBeUndefined();
+    }
+  });
+});
+
+describe('ordered list marker decorations', () => {
+  function list(type: 'ordered_list' | 'bullet_list', levels: number[]) {
+    return supportedSchema.node(type, null, levels.map((level) =>
+      supportedSchema.node('list_item', { level }, supportedSchema.node('paragraph', null, supportedSchema.text('Item')))
+    ));
+  }
+
+  it('updates independent ordered markers after indentation and keeps adjacent lists separate', () => {
+    const first = list('ordered_list', [1, 2, 2, 1, 2]);
+    const second = list('ordered_list', [1, 2]);
+    const bullets = list('bullet_list', [1, 2, 2, 1, 2]);
+    const doc = supportedSchema.node('doc', null, [first, second, bullets]);
+    const state = EditorState.create({ doc, plugins: [orderedListMarkerPlugin] });
+    const itemSize = first.child(0).nodeSize;
+    const marker = (listStart: number, itemIndex: number, value: string) => {
+      const from = listStart + 1 + itemIndex * itemSize;
+      return Decoration.node(from, from + itemSize, { value });
+    };
+    const markers = orderedListMarkerPlugin.getState(state);
+
+    expect(markers?.find()).toEqual([
+      marker(0, 1, '1'), marker(0, 3, '2'), marker(0, 4, '1'), marker(first.nodeSize, 1, '1')
+    ]);
+
+    const selection = TextSelection.create(doc, 3 + 2 * itemSize);
+    const moved = state.apply(state.tr.setSelection(selection));
+    expect(orderedListMarkerPlugin.getState(moved)).toBe(markers);
+
+    const edit = adjustSelectedListLevelTransaction(moved, 1);
+    expect(edit).toBeDefined();
+    const edited = moved.apply(edit!);
+    expect(orderedListMarkerPlugin.getState(edited)?.find()).toEqual([
+      marker(0, 1, '1'), marker(0, 2, '1'), marker(0, 4, '1'), marker(first.nodeSize, 1, '1')
+    ]);
+    expect(edited.doc.child(0).child(2).attrs).toEqual({ level: 3 });
+    expect(edited.doc.textContent).toBe(doc.textContent);
+  });
+});
+
+describe('recordComposedTextTransaction', () => {
+  function initialState(text: string, from: number, to = from) {
+    const doc = supportedSchema.node('doc', null, [supportedSchema.node('paragraph', null, [supportedSchema.text(text)])]);
+    return EditorState.create({ doc, selection: TextSelection.create(doc, from, to) });
+  }
+
+  it('records only the committed word when provisional candidates changed', () => {
+    const before = initialState('Known ', 7);
+    const firstCandidate = before.apply(before.tr.insertText('に', 7));
+    const composed = firstCandidate.tr.insertText('日本語', 7, 8).doc;
+    const commit = recordComposedTextTransaction(before, composed);
+
+    expect(commit?.doc.textContent).toBe('Known 日本語');
+    const inserted = commit?.doc.firstChild?.lastChild;
+    expect(inserted?.text).toBe('日本語');
+    expect(inserted?.marks.map((mark) => mark.attrs.kind)).toEqual(['insertion']);
+    expect(commit?.selection.head).toBe(10);
+  });
+
+  it('records the actual pre-composition text as a deletion when replacing it', () => {
+    const before = initialState('Known old text', 7, 10);
+    const composed = before.tr.insertText('新', 7, 10).doc;
+    const commit = recordComposedTextTransaction(before, composed);
+
+    expect(commit?.doc.textContent).toBe('Known old新 text');
+    expect(commit?.doc.firstChild?.child(1).marks.map((mark) => mark.attrs.kind)).toEqual(['deletion']);
+    expect(commit?.doc.firstChild?.child(2).marks.map((mark) => mark.attrs.kind)).toEqual(['insertion']);
+  });
+
+  it('matches edits to surrounding text and skips canceled compositions', () => {
+    const before = initialState('cafe', 5);
+    const composed = before.tr.insertText('é', 4, 5).doc;
+    const commit = recordComposedTextTransaction(before, composed);
+
+    expect(commit?.doc.textContent).toBe('cafeé');
+    expect(commit?.doc.firstChild?.child(1).text).toBe('e');
+    expect(commit?.doc.firstChild?.child(1).marks.map((mark) => mark.attrs.kind)).toEqual(['deletion']);
+    expect(recordComposedTextTransaction(before, before.doc)).toBeUndefined();
+  });
+
+  it('keeps complete Unicode characters when the surrounding-text diff shares a surrogate', () => {
+    const before = initialState('A😀B', 4);
+    const composed = before.tr.insertText('😁', 2, 4).doc;
+    const commit = recordComposedTextTransaction(before, composed);
+
+    expect(commit?.doc.textContent).toBe('A😀😁B');
+    expect(commit?.doc.firstChild?.child(1).text).toBe('😀');
+    expect(commit?.doc.firstChild?.child(2).text).toBe('😁');
+  });
+});
+
 describe('findEditorDocMatches', () => {
+  it('replaces only the matched original characters after a lowercase expansion', () => {
+    const doc = supportedSchema.node('doc', null, [
+      supportedSchema.node('paragraph', null, [supportedSchema.text('İa😀a')]),
+      supportedSchema.node('paragraph', null, [supportedSchema.text('a')])
+    ]);
+    const view = editingView(EditorState.create({ doc }));
+    const ranges = findEditorDocMatches(doc, 'a');
+
+    expect(ranges.map(({ from, to }) => doc.textBetween(from, to))).toEqual(['a', 'a', 'a']);
+    expect(replaceAllEditorText(view.asEditorView, ranges, 'X')).toBe(true);
+    expect(editorDocPlainText(view.state.doc)).toBe('İX😀X\nX');
+  });
+
+  it('does not replace a range that crosses an inline note reference', () => {
+    const doc = supportedSchema.node('doc', null, [
+      supportedSchema.node('paragraph', null, [
+        supportedSchema.text('ab'),
+        supportedSchema.node('note_reference', { id: 'note-one', kind: 'footnote', label: '1' }),
+        supportedSchema.text('cd')
+      ])
+    ]);
+
+    expect(findEditorDocMatches(doc, 'b c')).toEqual([]);
+    expect(findEditorDocMatches(doc, 'bc')).toEqual([]);
+    expect(findEditorDocMatches(doc, 'cd').map(({ from, to }) => doc.textBetween(from, to))).toEqual(['cd']);
+  });
   it('does not match across paragraph boundaries', () => {
     const doc = supportedSchema.nodeFromJSON({
       type: 'doc',
@@ -1941,7 +2489,120 @@ describe('findEditorDocMatches', () => {
     expect(ranges[0].word).toBe('qwerty');
     expect(ranges[0].to).toBeGreaterThan(ranges[0].from);
   });
+
+  it('checks original UTF-8 bytes after empty blocks and preserves mixed marks on correction', () => {
+    const doc = supportedSchema.node('doc', null, [
+      supportedSchema.node('paragraph', null, [supportedSchema.text('é😀')]),
+      supportedSchema.node('paragraph'),
+      supportedSchema.node('paragraph', null, [
+        supportedSchema.text('x '),
+        supportedSchema.text('he', [supportedSchema.mark('italic')]),
+        supportedSchema.text('lo', [supportedSchema.mark('bold')]),
+        supportedSchema.text(' rest')
+      ])
+    ]);
+    const text = editorDocSpellText(doc);
+    const issue = { word: 'helo', byte_start: 10, byte_end: 14, suggestions: ['hello'] };
+    const [range] = mapSpellIssuesToEditorRanges(doc, [issue], text);
+
+    expect(text).toBe('é😀\n\nx helo rest');
+    expect(doc.textBetween(range.from, range.to)).toBe('helo');
+    expect(mapSpellIssuesToEditorRanges(doc, [issue], text.replace('\n\n', '\n'))).toEqual([]);
+    expect(mapSpellIssuesToEditorRanges(doc, [
+      { word: 'é', byte_start: 0, byte_end: 1 },
+      { ...issue, byte_end: 100 },
+      { ...issue, word: 'else' }
+    ], text)).toEqual([]);
+
+    const view = editingView(EditorState.create({ doc }));
+    expect(replaceEditorSpellIssue(view.asEditorView, range, 'hello')).toBe(true);
+    expect(editorDocSpellText(view.state.doc)).toBe('é😀\n\nx hello rest');
+    const corrected = view.state.doc.child(2);
+    expect(corrected.child(1).text).toBe('he');
+    expect(corrected.child(1).marks.map((mark) => mark.type.name)).toEqual(['italic']);
+    expect(corrected.child(2).text).toBe('llo');
+    expect(corrected.child(2).marks.map((mark) => mark.type.name)).toEqual(['bold']);
+    expect(replaceEditorSpellIssue(view.asEditorView, range, 'help')).toBe(false);
+
+    const editedMarks = EditorState.create({ doc }).tr.addMark(range.from, range.to, supportedSchema.mark('underline'));
+    const sameTextView = editingView(EditorState.create({ doc: editedMarks.doc }));
+    expect(editorDocSpellText(sameTextView.state.doc)).toBe(text);
+    expect(replaceEditorSpellIssue(sameTextView.asEditorView, range, 'help')).toBe(false);
+  });
+
+  it('uses the same text and positions inside table cells with note references', () => {
+    const doc = supportedSchema.node('doc', null, [
+      supportedSchema.node('table', null, [
+        supportedSchema.node('table_row', null, [
+          supportedSchema.node('table_cell', null, [supportedSchema.node('paragraph')]),
+          supportedSchema.node('table_cell', null, [supportedSchema.node('paragraph', null, [
+            supportedSchema.text('One'),
+            supportedSchema.node('note_reference', { id: 'note-one', kind: 'footnote', label: '1' }),
+            supportedSchema.text('helo')
+          ])])
+        ])
+      ])
+    ]);
+    const text = editorDocSpellText(doc);
+    expect(text).toBe('\nOne helo');
+    const ranges = mapSpellIssuesToEditorRanges(doc, [
+      { word: 'helo', byte_start: 5, byte_end: 9 },
+      { word: 'One helo', byte_start: 1, byte_end: 9 }
+    ], text);
+    expect(ranges).toHaveLength(1);
+    expect(doc.textBetween(ranges[0].from, ranges[0].to)).toBe('helo');
+  });
+
+  it('keeps a comment and link on a word when correction replaces every character', () => {
+    const marks = [
+      supportedSchema.mark('comment', { id: 'cmt-one' }),
+      supportedSchema.mark('link', { href: 'https://example.invalid' })
+    ];
+    const doc = supportedSchema.node('doc', null, [
+      supportedSchema.node('paragraph', null, [supportedSchema.text('foo', marks)])
+    ]);
+    const [range] = mapSpellIssuesToEditorRanges(doc, [{ word: 'foo', byte_start: 0, byte_end: 3 }], 'foo');
+    const view = editingView(EditorState.create({ doc }));
+
+    expect(replaceEditorSpellIssue(view.asEditorView, range, 'bar')).toBe(true);
+    expect(view.state.doc.textContent).toBe('bar');
+    expect(view.state.doc.firstChild?.firstChild?.marks.map((mark) => mark.type.name)).toEqual(['link', 'comment']);
+  });
+
+  it('uses the core word-count policy for a selected multilingual text range', () => {
+    const text = 'hello\u0085world こんにちは 한글 ก\u0E49';
+    const doc = supportedSchema.node('doc', null, [supportedSchema.node('paragraph', null, [supportedSchema.text(text)])]);
+    const state = EditorState.create({ doc, selection: TextSelection.create(doc, 1, 1 + text.length) });
+    expect(editorStateSelectionFormatting(state).selectionWordCount).toBe(10);
+  });
+
+  it('removes invalid text before a transaction can diverge from the core model', () => {
+    const doc = supportedSchema.node('doc', null, [supportedSchema.node('paragraph', null, [supportedSchema.text('abc')])]);
+    const state = EditorState.create({ doc });
+    const invalidOnly = state.tr.insertText('\f\u007F', 2);
+    sanitizeEditorTextTransaction(invalidOnly);
+    expect(invalidOnly.doc.eq(doc)).toBe(true);
+
+    const mixed = state.tr.insertText('😀\uFFFEx\f\uD800y', 2);
+    sanitizeEditorTextTransaction(mixed);
+    expect(mixed.doc.textContent).toBe('a😀xybc');
+  });
 });
+
+function editingView(state: EditorState) {
+  const view = {
+    editable: true,
+    state,
+    dispatch(transaction: Transaction) {
+      this.state = this.state.apply(transaction);
+    },
+    focus() {}
+  };
+  return {
+    asEditorView: view as unknown as Parameters<typeof replaceEditorSpellIssue>[0],
+    get state() { return view.state; }
+  };
+}
 
 function textRange(doc: ReturnType<typeof supportedSchema.nodeFromJSON>, text: string) {
   let range: { from: number; to: number } | undefined;
@@ -2039,3 +2700,148 @@ function selectionAncestorNames(state: EditorState) {
   }
   return names;
 }
+
+describe('insertPageBreakTransaction', () => {
+  const paragraph = (text: string) => supportedSchema.node(
+    'paragraph', null, text ? supportedSchema.text(text) : undefined
+  );
+
+  it('splits formatted text and leaves a caret after the break with only one original bookmark', () => {
+    const bold = supportedSchema.mark('bold');
+    const original = supportedSchema.node(
+      'paragraph',
+      { style: 'caption', align: 'center', bookmarkId: 'original' },
+      supportedSchema.text('Before😀After', [bold])
+    );
+    const doc = supportedSchema.node('doc', null, [original, paragraph('Next')]);
+    const cursor = 1 + 'Before😀'.length;
+    const state = EditorState.create({ doc, selection: TextSelection.create(doc, cursor) });
+    const transaction = insertPageBreakTransaction(state)!;
+    const [before, separator, after, next] = transaction.doc.content.content;
+
+    expect(before.textContent).toBe('Before😀');
+    expect(before.attrs).toEqual(original.attrs);
+    expect(separator.toJSON()).toEqual({ type: 'page_break' });
+    expect(after.textContent).toBe('After');
+    expect(after.attrs).toEqual({ ...original.attrs, bookmarkId: null });
+    expect(before.firstChild?.marks).toEqual([bold]);
+    expect(after.firstChild?.marks).toEqual([bold]);
+    expect(next).toBe(doc.lastChild);
+    expect(transaction.selection.$from.parent).toBe(after);
+    expect(transaction.selection.$from.parentOffset).toBe(0);
+    expect(transaction.insertText('New ').doc.child(2).textContent).toBe('New After');
+  });
+
+  it('inserts before an unchanged heading at its start, including when restoring a toolbar caret', () => {
+    const heading = supportedSchema.node(
+      'heading', { level: 2, bookmarkId: 'original' }, supportedSchema.text('Heading')
+    );
+    const doc = supportedSchema.node('doc', null, [heading]);
+    const state = EditorState.create({ doc, selection: TextSelection.create(doc, 4) });
+    const transaction = insertPageBreakTransaction(state, { from: 1, to: 1, empty: true })!;
+
+    expect(transaction.doc.childCount).toBe(2);
+    expect(transaction.doc.firstChild?.type.name).toBe('page_break');
+    expect(transaction.doc.lastChild).toBe(heading);
+    expect(transaction.selection).toEqual(TextSelection.create(transaction.doc, 2));
+  });
+
+  it('adds an empty body paragraph only when no textblock follows a break at the end of a block', () => {
+    const original = paragraph('Before');
+    for (const following of [[], [paragraph('Next')]]) {
+      const doc = supportedSchema.node('doc', null, [original, ...following]);
+      const state = EditorState.create({ doc, selection: TextSelection.create(doc, original.nodeSize - 1) });
+      const transaction = insertPageBreakTransaction(state)!;
+
+      expect(transaction.doc.childCount).toBe(3);
+      expect(transaction.doc.firstChild).toBe(original);
+      expect(transaction.doc.child(1).type.name).toBe('page_break');
+      expect(transaction.doc.lastChild).toEqual(following[0] ?? paragraph(''));
+      expect(transaction.selection.$from.parent).toBe(transaction.doc.lastChild);
+      expect(transaction.selection.$from.parentOffset).toBe(0);
+    }
+  });
+
+  it('keeps an existing empty paragraph as the caret after the break', () => {
+    const empty = paragraph('');
+    const state = EditorState.create({ doc: supportedSchema.node('doc', null, [empty]) });
+    const transaction = insertPageBreakTransaction(state)!;
+
+    expect(transaction.doc.childCount).toBe(2);
+    expect(transaction.doc.firstChild?.type.name).toBe('page_break');
+    expect(transaction.doc.lastChild).toBe(empty);
+    expect(transaction.selection.$from.parent).toBe(empty);
+  });
+
+  it('leaves nested or expanded selections and an invalid Unicode split untouched', () => {
+    const body = paragraph('A😀B');
+    const doc = supportedSchema.node('doc', null, [body]);
+    const list = supportedSchema.node('bullet_list', null, supportedSchema.node('list_item', null, body));
+    const cell = supportedSchema.node('table_cell', null, body);
+    const table = supportedSchema.node('table', null, supportedSchema.node('table_row', null, cell));
+    for (const container of [list, table]) {
+      const nested = supportedSchema.node('doc', null, [container]);
+      expect(insertPageBreakTransaction(EditorState.create({ doc: nested }))).toBeUndefined();
+    }
+    const selected = EditorState.create({ doc, selection: TextSelection.create(doc, 1, 2) });
+    const insideEmoji = EditorState.create({ doc, selection: TextSelection.create(doc, 3) });
+    expect(insertPageBreakTransaction(selected)).toBeUndefined();
+    expect(insertPageBreakTransaction(insideEmoji)).toBeUndefined();
+    expect(insertPageBreakTransaction(selected, { from: 99, to: 99, empty: true })).toBeUndefined();
+  });
+});
+
+describe('removePageBreakTransaction', () => {
+  const marker = supportedSchema.node('page_break');
+
+  it('removes only the adjacent marker from either side or when selected', () => {
+    const note = supportedSchema.node('note_reference', { kind: 'footnote', id: 'note-keep', label: '1' });
+    const before = supportedSchema.node('paragraph', { bookmarkId: 'keep-left' }, [supportedSchema.text('Before'), note]);
+    const after = supportedSchema.node('heading', { level: 2, bookmarkId: 'keep-right' }, supportedSchema.text('After'));
+    const doc = supportedSchema.node('doc', null, [before, marker, after]);
+    const caretBefore = before.nodeSize - 1;
+    const caretAfter = before.nodeSize + marker.nodeSize + 1;
+    const selections = [
+      [TextSelection.create(doc, caretBefore), 1, caretBefore],
+      [TextSelection.create(doc, caretAfter), -1, caretAfter - marker.nodeSize],
+      [NodeSelection.create(doc, before.nodeSize), 1, caretAfter - marker.nodeSize],
+      [NodeSelection.create(doc, before.nodeSize), -1, caretBefore]
+    ] as const;
+    for (const [selection, direction, expectedCaret] of selections) {
+      const state = EditorState.create({ doc, selection });
+      const removal = removePageBreakTransaction(state, direction)!;
+      expect(removal.doc.content.content).toEqual([before, after]);
+      expect(removal.selection).toEqual(TextSelection.create(removal.doc, expectedCaret));
+      expect(removal.steps).toHaveLength(1);
+      expect(removal.steps[0].invert(doc).apply(removal.doc).doc?.eq(doc)).toBe(true);
+    }
+  });
+
+  it('preserves one editable blank paragraph when deleting the only block', () => {
+    const doc = supportedSchema.node('doc', null, marker);
+    const state = EditorState.create({ doc, selection: NodeSelection.create(doc, 0) });
+    const removal = removePageBreakTransaction(state, -1)!;
+    expect(removal.doc.content.content).toEqual([supportedSchema.node('paragraph')]);
+    expect(removal.selection.from).toBe(1);
+  });
+
+  it('leaves page breaks outside the current textblock boundary untouched', () => {
+    const body = supportedSchema.node('paragraph', null, supportedSchema.text('Body'));
+    const list = supportedSchema.node('bullet_list', null, supportedSchema.node('list_item', null, body));
+    const cell = supportedSchema.node('table_cell', null, body);
+    const table = supportedSchema.node('table', null, supportedSchema.node('table_row', null, cell));
+    for (const block of [list, table]) {
+      const doc = supportedSchema.node('doc', null, [block, marker]);
+      const selection = TextSelection.create(doc, textRange(doc, 'Body').to);
+      expect(removePageBreakTransaction(EditorState.create({ doc, selection }), 1)).toBeUndefined();
+    }
+
+    const doc = supportedSchema.node('doc', null, [body, marker]);
+    const interior = TextSelection.create(doc, 2);
+    const range = TextSelection.create(doc, 2, body.nodeSize - 1);
+    const selectedBody = NodeSelection.create(doc, 0);
+    for (const selection of [interior, range, selectedBody]) {
+      expect(removePageBreakTransaction(EditorState.create({ doc, selection }), 1)).toBeUndefined();
+    }
+  });
+});

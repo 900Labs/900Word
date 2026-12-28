@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildExpandedDocumentStats,
   countCharactersWithoutWhitespace,
+  countWords,
   estimatePageCount,
   estimateReadingMinutes,
   formatPageSize,
@@ -16,6 +17,13 @@ const baseStats: CoreDocumentStats = {
 };
 
 describe('document stats helpers', () => {
+  it('counts runs and unspaced scripts with Rust-equivalent normalization and whitespace', () => {
+    expect(countWords('hello\u0085world こんにちは 日本')).toBe(9);
+    expect(countWords('한글')).toBe(2);
+    expect(countWords('한글')).toBe(2);
+    expect(countWords('ภาษาไทย')).toBe(7);
+    expect(countWords('ก\u0E49')).toBe(1);
+  });
   it('counts visible non-whitespace characters and bounded estimates', () => {
     expect(countCharactersWithoutWhitespace('A b\nc\t!')).toBe(4);
     expect(estimatePageCount(0)).toBe(0);

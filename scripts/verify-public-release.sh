@@ -20,7 +20,7 @@ if find . \( -path './.git' -o -path './node_modules' -o -path './target' -o -pa
 fi
 
 echo "==> Checking for local paths"
-if rg -n -I '(/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|C:\\Users\\[^\\]+|Desktop/[A-Za-z0-9._-]+)' . \
+if rg --hidden --glob '!.git/**' -n -I '(/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|C:\\Users\\[^\\]+|Desktop/[A-Za-z0-9._-]+)' . \
   --glob '!scripts/verify-public-release.sh' \
   --glob '!package-lock.json' \
   --glob '!target/**' \
@@ -31,7 +31,7 @@ if rg -n -I '(/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|C:\\Users\\[^\\]+|Des
 fi
 
 echo "==> Checking for private key material"
-if rg -n -I --fixed-strings \
+if rg --hidden --glob '!.git/**' -n -I --fixed-strings \
   -e '-----BEGIN RSA PRIVATE KEY-----' \
   -e '-----BEGIN OPENSSH PRIVATE KEY-----' \
   -e '-----BEGIN PRIVATE KEY-----' \
@@ -53,7 +53,7 @@ fi
 echo "==> Checking hostname leakage"
 HOSTNAME_SHORT="$(hostname -s 2>/dev/null || true)"
 if [[ -n "$HOSTNAME_SHORT" ]]; then
-  if rg -n -I --fixed-strings "$HOSTNAME_SHORT" . \
+  if rg --hidden --glob '!.git/**' -n -I --fixed-strings "$HOSTNAME_SHORT" . \
     --glob '!scripts/verify-public-release.sh' \
     --glob '!package-lock.json' \
     --glob '!target/**' \

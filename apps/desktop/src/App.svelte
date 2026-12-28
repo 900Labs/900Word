@@ -1,19 +1,34 @@
 <script lang="ts">
+  import { version as appVersion } from '../package.json';
+  import ToolbarIcon from './lib/ToolbarIcon.svelte';
+  import ContentsDialog from './lib/ContentsDialog.svelte';
+  import PasteDialog from './lib/PasteDialog.svelte';
+  import HistoryDialog, { type HistoryEntry } from './lib/HistoryDialog.svelte';
+  import { contentsHeadings } from './lib/contentsEditing';
+  import { mappedSelection } from './lib/editSelection';
+  import NoteDialog from './lib/NoteDialog.svelte';
+  import { fitPopup } from './lib/fitPopup';
   import { invoke } from '@tauri-apps/api/core';
+  import { listen } from '@tauri-apps/api/event';
   import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import {
     addEditorCommentToSelection,
     createEditor,
     createEditorBookmarkId,
     createEditorCommentId,
     createEditorNoteId,
+    editorDocSpellText,
     editorTopLevelInsertionIndex,
     editTableStructure,
     findEditorTextMatches,
+    flushPendingEditorChanges,
     insertEditorNoteReference,
+    canInsertPageBreak,
+    insertPageBreak,
     insertTable as insertEditorTable,
     replaceAllEditorText,
+    replaceEditorSpellIssue,
     replaceEditorTextRange,
     removeEditorNoteReferenceFromDocument,
     removeEditorLink,
@@ -55,22 +70,26 @@
   } from './lib/editor';
   import {
     buildEditorSyncCommands,
+    buildPageRegionUpdateCommands,
     canEditProjectedDocument,
+    createPageRegionDraft,
     documentLinkTargets,
     documentLinkTargetsFromEditableBlocks,
     documentOutline,
     documentOutlineFromEditableBlocks,
     documentProjectionWarnings,
     documentToText,
+    formattedDateFields,
     nextNoteLabelInDocument,
     noteSummariesInDocument,
     pageFieldTokens,
-    pageRegionIsReadOnly,
-    pageRegionTextToBlocks,
-    pageRegionToText,
+    pageRegionKinds,
+    pageRegionsHaveReadOnlyContent,
     trackedChangesInDocument,
     type Block,
+    type DatePageField,
     type DocumentStyle,
+    isTableOfContentsBlock,
     type DocumentCommand,
     type DocumentState,
     type EditorProjectedChange,
@@ -87,9 +106,13 @@
   import { localeDirection, translate, uiLocales, type UiStringKey } from './lib/i18n';
   import {
     identifyGlobalShortcut,
+    isCompositionKeydown,
+    isDialogTab,
     shortcutLabel,
     shortcutLabels,
+    normalizeShortcutLabel,
     shortcutPlatformFromNavigator,
+    tabIndexForKey,
     type GlobalShortcutCommand
   } from './lib/keyboardShortcuts';
   import { defaultSmartTypingSettings, type SmartTypingSettings } from './lib/smartTyping';
@@ -105,8 +128,12 @@
     type DocumentInspectorSavedStatus,
     type DocumentInspectorSummary
   } from './lib/documentInspector';
+  import { printIsolatedHtml, substitutionSummary, type PdfSubstitution } from './lib/printWorkflow';
   import {
     buildPdfExportOptions,
+    exportReviewWarning,
+    type ExportFormat,
+    type ExportReviewWarning,
     type PdfExportOptions,
     type PdfPageRangeMode
   } from './lib/exportWorkflow';
@@ -127,6 +154,7 @@
     type ToolbarActivationState
   } from './lib/toolbarActivation';
   import { buildTemplateCardMetadata } from './lib/creationWorkspace';
+  import { createDraftWorkflow, type DraftDecision } from './lib/draftWorkflow';
 
   interface SpellIssue {
     word: string;
@@ -144,10 +172,12 @@
 
   interface ExportFileResult {
     format: string;
+    warnings: PdfSubstitution[];
+    encoding_replacement_count: number;
     byte_len: number;
   }
 
-  type ExportFormat = 'txt' | 'html' | 'pdf' | 'docx';
+  type SharingDialogContent = { kind: 'confirmation'; warning: ExportReviewWarning } | { kind: 'pdf'; warning: string };
 
   interface DictionaryInfo {
     language_tag: string;
@@ -185,8 +215,10 @@
   interface DocumentFileState {
     has_current_path: boolean;
     dirty: boolean;
+    overwrite_protected: boolean;
     recent_documents: RecentDocumentSummary[];
     recovery_documents: RecoveryDocumentSummary[];
+    recovery_warning: string | null;
   }
 
   interface TemplateSummary {
@@ -215,6 +247,7 @@
   type MainMenuId = 'file' | 'edit' | 'insert' | 'format' | 'table' | 'review' | 'view' | 'tools' | 'help';
   type RibbonTabId = 'home' | 'insert' | 'layout' | 'review' | 'view';
   const viewOrder: ViewId[] = ['start', 'editor', 'settings', 'about'];
+  const ribbonOrder: RibbonTabId[] = ['home', 'insert', 'layout', 'review', 'view'];
   const odtFileFilters = [{ name: 'OpenDocument Text', extensions: ['odt'] }];
   const documentFileFilters = [
     { name: 'Documents', extensions: ['odt', 'docx'] },
@@ -308,6 +341,12 @@
   const maxCommentBodyChars = 2000;
   const maxNoteBodyChars = 4000;
 
+  let contentsDialog: ContentsDialog;
+  let pasteDialog: PasteDialog;
+  let historyDialog: HistoryDialog;
+  let noteDialog: NoteDialog;
+  let propertiesOpen = $state(false);
+  let warningsOpen = $state(false);
   let title = $state('900Word');
   let status = $state(translate('en-US', 'starting'));
   let activeView = $state<ViewId>('start');
@@ -317,6 +356,27 @@
   let customZoomPercent = $state(100);
   let showRulers = $state(false);
   let editorViewportWidth = $state(0);
+
+  function observeViewportWidth(element: HTMLElement) {
+    // At fit width, changing zoom can resize the observed element vertically.
+    // Publish width changes on the next frame to avoid a WebKit resize loop.
+    let frame = 0;
+    const observer = new ResizeObserver(() => {
+      if (frame || editorViewportWidth === element.clientWidth) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        editorViewportWidth = element.clientWidth;
+      });
+    });
+    observer.observe(element);
+    return {
+      destroy() {
+        cancelAnimationFrame(frame);
+        observer.disconnect();
+      }
+    };
+  }
+
   let plainText = $state('');
   let stats = $state<CoreDocumentStats>({ word_count: 0, character_count: 0, block_count: 0 });
   let spellIssues = $state<SpellIssue[]>([]);
@@ -327,8 +387,10 @@
   let fileState = $state<DocumentFileState>({
     has_current_path: false,
     dirty: false,
+    overwrite_protected: false,
     recent_documents: [],
-    recovery_documents: []
+    recovery_documents: [],
+    recovery_warning: null
   });
   let templates = $state<TemplateSummary[]>([]);
   let selectedTemplateId = $state('blank');
@@ -368,11 +430,16 @@
   let ignoredSpellWords = new Set<string>();
   let ignoredSpellInstances = new Set<string>();
   let pageSetup = $state<PageSetup>(defaultPageSetup());
-  let headerText = $state('');
-  let footerText = $state('');
-  let firstHeaderText = $state('');
-  let firstFooterText = $state('');
-  let differentFirstPage = $state(false);
+  let pageRegionDraft = $state(createPageRegionDraft());
+  let datePageField = $state<DatePageField>('date');
+  const pageRegionLabels: Record<PageRegionKind, { text: UiStringKey; fields: UiStringKey; id?: string }> = {
+    header: { text: 'header', fields: 'headerFields' },
+    footer: { text: 'footer', fields: 'footerFields' },
+    first_header: { text: 'firstHeader', fields: 'firstHeaderFields' },
+    first_footer: { text: 'firstFooter', fields: 'firstFooterFields' },
+    even_header: { text: 'evenHeader', fields: 'evenHeaderFields', id: 'even-header' },
+    even_footer: { text: 'evenFooter', fields: 'evenFooterFields', id: 'even-footer' }
+  };
   let findQuery = $state('');
   let replaceText = $state('');
   let findCaseSensitive = $state(false);
@@ -433,7 +500,9 @@
   );
   let canSaveUserTemplate = $derived(userTemplateName.trim().length > 0);
   const shortcutPlatform = shortcutPlatformFromNavigator();
-  let documentState: DocumentState | undefined;
+  const pasteShortcut = normalizeShortcutLabel({ primary: true, key: 'V' }, shortcutPlatform);
+  let documentState = $state.raw<DocumentState | undefined>(undefined);
+  let hasContents = $derived(Boolean(documentState && tableOfContentsBlockIndex(documentState) >= 0));
   let editorEditable = $derived(documentState ? canEditProjectedDocument(documentState) : false);
   let commentThreads = $derived(sortedCommentThreads(documentState));
   let noteSummaries = $derived(noteSummariesInDocument(documentState));
@@ -516,65 +585,192 @@
   let visibleDictionaryLabel = $derived(
     lastSpellCheckDictionary || selectedDictionary?.display_name || settings.language_tag
   );
-  let showAutomaticSidebarContent = $derived(
-    !settings.low_resource && (navigatorHeadings.length > 0 || fileState.recent_documents.length > 0)
-  );
-  let showWorkspaceSidebar = $derived(
-    commentsPanelOpen ||
-    notesPanelOpen ||
-    reviewPanelOpen ||
-      navigationPanelOpen ||
-      objectsPanelOpen ||
-      layoutPanelOpen ||
-      spellingPanelOpen ||
-      showAutomaticSidebarContent ||
-      fileState.recovery_documents.length > 0 ||
-      projectionWarnings.length > 0
-  );
-  let showContextInspector = $derived(activeView === 'editor' && !settings.low_resource);
+  let showWorkspaceSidebar = $derived(activeView === 'editor' && (
+    commentsPanelOpen || notesPanelOpen || reviewPanelOpen || navigationPanelOpen ||
+    objectsPanelOpen || layoutPanelOpen || spellingPanelOpen || (warningsOpen && projectionWarnings.length > 0)
+  ));
+  let showContextInspector = $derived(activeView === 'editor' && !settings.low_resource && propertiesOpen);
   let contextInspectorTitle = $derived(contextInspectorLabel());
   let editorSyncQueue = Promise.resolve();
   let editorLoadGeneration = 0;
   let editorSyncError: string | null = null;
+  let extraEditorCommand: DocumentCommand | undefined;
+  let spellCheckRequestId = 0;
+  let focusEditorAfterAction = false;
+  let documentActionBusy = $state(false);
+  let documentActionFocusTarget: HTMLElement | null = null;
+  let restoreDocumentActionSelection: (() => boolean) | undefined;
+  let draftDialog: HTMLDialogElement;
+  let resolveDraftDecision: ((choice: DraftDecision) => void) | undefined;
   let tableRows = $state(2);
   let tableColumns = $state(2);
   let lastEditorSelection = $state<EditorSelectionSnapshot | undefined>();
   let editorHasStarted = $state(false);
   let editorIsEmpty = $state(true);
   let editorHost: HTMLDivElement;
-  let printFrame: HTMLIFrameElement;
+  let printHost: HTMLDivElement;
+  let sharingDialog: HTMLDialogElement;
+  let sharingDialogContent = $state<SharingDialogContent>({ kind: 'confirmation', warning: 'pendingDeletions' });
   let findInput = $state<HTMLInputElement | undefined>();
   let replaceInput = $state<HTMLInputElement | undefined>();
   let commentBodyInput = $state<HTMLTextAreaElement | undefined>();
   let linkInput = $state<HTMLInputElement | undefined>();
   let mainMenuRoot = $state<HTMLElement | undefined>();
   let linkToolsRoot = $state<HTMLDivElement | undefined>();
-  let view: ReturnType<typeof createEditor> | undefined;
+  let view = $state.raw<ReturnType<typeof createEditor> | undefined>(undefined);
   const toolbarActivationState: ToolbarActivationState = { pointerCommandHandled: false };
+  const draftWorkflow = createDraftWorkflow({
+    drainEdits: drainEditorSyncQueue,
+    hasUnsavedChanges: () => fileState.dirty || editorSyncError !== null,
+    decide: askDraftDecision,
+    save: saveDraft,
+    setBusy: setDocumentActionBusy
+  });
 
-  async function newDocument(openEditor = true) {
-    await waitForEditorSync();
+  $effect(() => {
+    const editable = editorEditable;
+    const editorLabel = tr('documentEditor');
+    view?.setProps({
+      attributes: {
+        role: 'textbox',
+        'aria-label': editorLabel,
+        'aria-multiline': 'true',
+        'aria-readonly': String(!editable),
+        tabindex: '0',
+        spellcheck: 'true',
+        autocapitalize: 'sentences'
+      }
+    });
+  });
+
+  $effect(() => {
+    settings.language_tag;
+    untrack(clearSpellDecorations);
+  });
+
+  function setDocumentActionBusy(busy: boolean) {
+    if (busy === documentActionBusy) {
+      return;
+    }
+    if (busy) {
+      documentActionFocusTarget = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const currentView = view;
+      const editorDocument = currentView?.state.doc;
+      const editorHadFocus = currentView?.dom.contains(documentActionFocusTarget);
+      const selection = snapshotEditorDomSelection(currentView) ??
+        (editorHadFocus && currentView ? snapshotEditorSelection(currentView) : lastEditorSelection);
+      restoreDocumentActionSelection = () => {
+        if (!currentView || view !== currentView || view.state.doc !== editorDocument ||
+            activeView !== 'editor' || !selection || (selection.empty && !editorHadFocus)) {
+          return false;
+        }
+        restoreEditorSelection(currentView, selection);
+        currentView.focus();
+        return true;
+      };
+    }
+    documentActionBusy = busy;
+    if (!busy) {
+      const target = documentActionFocusTarget;
+      const restoreSelection = restoreDocumentActionSelection;
+      documentActionFocusTarget = null;
+      restoreDocumentActionSelection = undefined;
+      const focusEditor = focusEditorAfterAction;
+      focusEditorAfterAction = false;
+      void tick().then(() => {
+        if (focusEditor && !documentActionBusy && activeView === 'editor') {
+          view?.focus();
+          return;
+        }
+        requestAnimationFrame(() => {
+          if (documentActionBusy || document.querySelector('dialog[open]') ||
+              restoreSelection?.() || document.activeElement !== document.body) {
+            return;
+          }
+          if (target && target !== document.body && target.isConnected && target.getClientRects().length > 0) {
+            target.focus({ preventScroll: true });
+          } else if (activeView === 'editor') {
+            view?.focus();
+          }
+        });
+      });
+    }
+  }
+
+  function askDraftDecision(): Promise<DraftDecision> {
+    draftDialog.returnValue = 'cancel';
+    draftDialog.showModal();
+    draftDialog.querySelector<HTMLButtonElement>('[value="cancel"]')?.focus();
+    return new Promise((resolve) => {
+      resolveDraftDecision = resolve;
+    });
+  }
+
+  function finishDraftDecision() {
+    const choice = draftDialog.returnValue;
+    resolveDraftDecision?.(choice === 'save' || choice === 'discard' ? choice : 'cancel');
+    resolveDraftDecision = undefined;
+  }
+
+  function navigateDecision(event: KeyboardEvent) {
+    if (!isDialogTab(event)) {
+      return;
+    }
+    const dialog = event.currentTarget;
+    if (!(dialog instanceof HTMLDialogElement)) return;
+    const buttons = Array.from(dialog.querySelectorAll('button'));
+    const current = buttons.findIndex((button) => button === document.activeElement);
+    const next = current === -1 ? (event.shiftKey ? buttons.length - 1 : 0) :
+      wrapIndex(current + (event.shiftKey ? -1 : 1), buttons.length);
+    event.preventDefault();
+    buttons[next]?.focus();
+  }
+
+  async function replaceCurrentDocument(action: () => Promise<void>) {
+    return draftWorkflow.transition(async () => {
+      if (!await draftWorkflow.allowReplacement()) {
+        return false;
+      }
+      const before = view;
+      await action();
+      focusEditorAfterAction = view !== before && activeView === 'editor';
+      return true;
+    });
+  }
+
+  function guardDocumentMutation<Args extends unknown[]>(action: (...args: Args) => Promise<void>) {
+    return async (...args: Args) => {
+      await draftWorkflow.mutate(() => action(...args)).catch(setStatusFromError);
+    };
+  }
+
+  async function loadNewDocument(openEditor: boolean) {
     const document = await invoke<DocumentState>('new_document');
-    await loadDocumentIntoEditor(document, '');
+    await loadDocumentIntoEditor(document, '', true);
     await refreshFileState();
     if (openEditor) {
       activeView = 'editor';
     }
   }
 
-  async function newDocumentFromTemplate() {
-    await waitForEditorSync();
-    const document = await invoke<DocumentState>('new_document_from_template', {
-      templateId: selectedTemplateId
-    });
-    await loadDocumentIntoEditor(document, tr('templateLoaded'));
-    await refreshFileState();
-    activeView = 'editor';
+  async function newDocument() {
+    await replaceCurrentDocument(() => loadNewDocument(true)).catch(setStatusFromError);
   }
 
-  async function newDocumentFromTemplateId(templateId: string) {
-    selectedTemplateId = templateId;
-    await newDocumentFromTemplate();
+  async function newDocumentFromTemplate(templateId = selectedTemplateId) {
+    await replaceCurrentDocument(async () => {
+      const document = await invoke<DocumentState>('new_document_from_template', { templateId });
+      await loadDocumentIntoEditor(document, tr('templateLoaded'), true);
+      await refreshFileState();
+      selectedTemplateId = templateId;
+      activeView = 'editor';
+    }).catch(setStatusFromError);
+  }
+
+  async function requestDocumentExit(action: 'close' | 'quit') {
+    await replaceCurrentDocument(async () => {
+      await invoke('complete_document_exit', { action });
+    }).catch(setStatusFromError);
   }
 
   async function refreshTemplates(preferredTemplateId = selectedTemplateId) {
@@ -587,7 +783,7 @@
     }
   }
 
-  async function saveCurrentDocumentAsTemplate() {
+  const saveCurrentDocumentAsTemplate = guardDocumentMutation(async () => {
     if (!canSaveUserTemplate) {
       return;
     }
@@ -602,7 +798,7 @@
     } catch {
       status = tr('templateSaveFailed');
     }
-  }
+  });
 
   async function deleteSelectedUserTemplate() {
     if (!selectedTemplate?.deletable) {
@@ -619,21 +815,37 @@
     }
   }
 
-  async function loadDocumentIntoEditor(document: DocumentState, nextStatus: string) {
+  async function loadDocumentIntoEditor(document: DocumentState, nextStatus: string, newDraft = false) {
     editorLoadGeneration += 1;
     editorSyncQueue = Promise.resolve();
     editorSyncError = null;
+    spellCheckRequestId += 1;
     documentState = document;
     if (activeCommentId && !document.comments?.[activeCommentId]) {
       activeCommentId = null;
     }
-    if (!settings.low_resource && Object.keys(document.comments ?? {}).length > 0) {
+    if (newDraft) {
+      notesPanelOpen = false;
+      statsPanelOpen = false;
+      inspectorPanelOpen = false;
+      commentsPanelOpen = false;
+      reviewPanelOpen = false;
+      warningsOpen = false;
+      findPanelOpen = false;
+      navigationPanelOpen = false;
+      linkPanelOpen = false;
+      layoutPanelOpen = false;
+      objectsPanelOpen = false;
+      spellingPanelOpen = false;
+      activeRibbonTab = 'home';
+    }
+    if (newDraft && !settings.low_resource && Object.keys(document.comments ?? {}).length > 0) {
       commentsPanelOpen = true;
     }
-    if (!settings.low_resource && noteSummariesInDocument(document).length > 0) {
+    if (newDraft && !settings.low_resource && window.innerWidth >= 960 && noteSummariesInDocument(document).length > 0) {
       notesPanelOpen = true;
     }
-    if (!settings.low_resource && (trackedChangesInDocument(document).length > 0 || document.track_changes?.recording)) {
+    if (newDraft && !settings.low_resource && (trackedChangesInDocument(document).length > 0 || document.track_changes?.recording)) {
       reviewPanelOpen = true;
     }
     title = document.meta.title;
@@ -643,35 +855,47 @@
     editorIsEmpty = plainText.trim().length === 0;
     editorHasStarted = !editorIsEmpty;
     pageSetup = document.sections[0]?.page ?? defaultPageSetup();
-    const pageRegions = document.sections[0]?.page_regions ?? {};
-    headerText = pageRegionToText(pageRegions.header);
-    footerText = pageRegionToText(pageRegions.footer);
-    firstHeaderText = pageRegionToText(pageRegions.first_header);
-    firstFooterText = pageRegionToText(pageRegions.first_footer);
-    differentFirstPage = Boolean(pageRegions.different_first_page);
-    stats = await invoke<CoreDocumentStats>('get_document_stats');
+    pageRegionDraft = createPageRegionDraft(document.sections[0]?.page_regions);
     projectionWarnings = collectDocumentWarnings(document);
     spellIssues = [];
     spellIssueRanges = [];
     spellPopover = null;
-    const editable = canEditProjectedDocument(document);
-    status = editable ? nextStatus : tr('editorReadOnly');
+    activeSpellIssueKey = null;
+    lastSpellCheckDictionary = '';
+    lastSpellCheckWarnings = [];
+    ignoredSpellInstances = new Set();
+    lastEditorSelection = undefined;
+    status = nextStatus;
+    const previous = newDraft ? undefined : view?.state.selection;
     view?.destroy();
     view = createEditor(editorHost, document, handleEditorChange, {
-      editable,
+      editable: editorEditable,
       trackChanges: {
         recording: Boolean(document.track_changes?.recording),
         author: localTrackedChangeAuthor
       },
       smartTyping: () => settings.smart_typing ?? defaultSmartTypingSettings(),
-      onInteraction: markEditorStarted,
+      onReviewLimit: (kind) => {
+        status = tr(({
+          paste: 'reviewPasteLimit',
+          drop: 'reviewDropLimit',
+          delete: 'reviewDeleteLimit',
+          boundary: 'reviewBoundaryLimit'
+        } as const)[kind]);
+      },
       onSelectionChange: (selection) => {
         lastEditorSelection = selection;
         refreshSelectionFormatting(selection);
       }
     });
+    if (previous && editorEditable) {
+      const selection = mappedSelection(previous, view.state.doc);
+      view.dispatch(view.state.tr.setSelection(selection).scrollIntoView());
+      lastEditorSelection = snapshotEditorSelection(view);
+    }
     refreshSelectionFormatting();
     refreshFindState();
+    await refreshDocumentStats();
   }
 
   function handleEditorChange(change: EditorProjectedChange) {
@@ -683,10 +907,10 @@
     refreshFindState();
     clearSpellDecorations();
     refreshSelectionFormatting();
-    editorSyncError = null;
     const generation = editorLoadGeneration;
+    const additionalCommand = extraEditorCommand;
     editorSyncQueue = editorSyncQueue
-      .then(() => syncEditorChange(change, generation))
+      .then(() => syncEditorChange(change, generation, additionalCommand))
       .then(() => {
         editorSyncError = null;
       })
@@ -696,25 +920,24 @@
       });
   }
 
-  async function syncEditorChange(change: EditorProjectedChange, generation: number) {
-    if (!documentState || !canEditProjectedDocument(documentState)) {
+  async function syncEditorChange(
+    change: EditorProjectedChange,
+    generation: number,
+    additionalCommand: DocumentCommand | undefined
+  ) {
+    if (generation !== editorLoadGeneration || !documentState || !editorEditable) {
       return;
     }
 
     const commands = buildEditorSyncCommands(documentState, change.blocks);
+    if (additionalCommand) {
+      commands.push(additionalCommand);
+    }
     if (commands.length === 0) {
       return;
     }
 
-    let nextDocument = documentState;
-    for (const command of commands) {
-      if (generation !== editorLoadGeneration) {
-        return;
-      }
-      nextDocument = await invoke<DocumentState>('apply_document_command', {
-        command
-      });
-    }
+    const nextDocument = await invoke<DocumentState>('apply_document_commands', { commands });
     if (generation !== editorLoadGeneration) {
       return;
     }
@@ -723,87 +946,122 @@
     linkTargets = documentLinkTargets(nextDocument);
     projectionWarnings = collectDocumentWarnings(nextDocument);
     fileState = { ...fileState, dirty: true };
-    stats = await invoke<CoreDocumentStats>('get_document_stats');
+    await refreshDocumentStats();
+  }
+
+  function applyEditorEditWithCommand(command: DocumentCommand, applyEdit: () => boolean) {
+    extraEditorCommand = command;
+    try {
+      return applyEdit();
+    } finally {
+      extraEditorCommand = undefined;
+    }
+  }
+
+  async function refreshDocumentStats() {
+    try {
+      stats = await invoke<CoreDocumentStats>('get_document_stats');
+    } catch (error) {
+      setStatusFromError(error);
+    }
   }
 
   async function refreshFileState() {
     fileState = await invoke<DocumentFileState>('get_document_file_state');
   }
 
+  async function drainEditorSyncQueue() {
+    flushPendingEditorChanges(view);
+    let pending: Promise<void>;
+    do {
+      pending = editorSyncQueue;
+      await pending;
+      flushPendingEditorChanges(view);
+    } while (pending !== editorSyncQueue);
+  }
+
   async function waitForEditorSync() {
-    await editorSyncQueue;
+    await drainEditorSyncQueue();
     if (editorSyncError) {
       throw new Error(editorSyncError);
     }
   }
 
   async function openDocumentAtPath(path: string) {
-    await waitForEditorSync();
     const isDocx = path.trim().toLocaleLowerCase().endsWith('.docx');
     const document = await invoke<DocumentState>(isDocx ? 'open_docx_document' : 'open_document', {
       path
     });
-    await loadDocumentIntoEditor(document, isDocx ? tr('docxImported') : tr('documentOpened'));
+    await loadDocumentIntoEditor(document, isDocx ? tr('docxImported') : tr('documentOpened'), true);
     await refreshFileState();
     activeView = 'editor';
   }
 
   async function openDocumentWithDialog() {
-    const selected = await openDialog({
-      multiple: false,
-      filters: documentFileFilters
-    });
-    if (typeof selected !== 'string') {
-      return;
-    }
-    await openDocumentAtPath(selected);
+    await draftWorkflow.transition(async () => {
+      const selected = await openDialog({
+        multiple: false,
+        filters: documentFileFilters
+      });
+      if (typeof selected !== 'string' || !await draftWorkflow.allowReplacement()) {
+        return false;
+      }
+      await openDocumentAtPath(selected);
+      return true;
+    }).catch(setStatusFromError);
   }
 
   async function openRecentDocument(token: string) {
+    await replaceCurrentDocument(async () => {
+      const document = await invoke<DocumentState>('open_recent_document', { token });
+      await loadDocumentIntoEditor(document, tr('documentOpened'), true);
+      await refreshFileState();
+      activeView = 'editor';
+    }).catch(setStatusFromError);
+  }
+
+  async function saveDraft(saveAs = false): Promise<boolean> {
     await waitForEditorSync();
-    const document = await invoke<DocumentState>('open_recent_document', {
-      token
-    });
-    await loadDocumentIntoEditor(document, tr('documentOpened'));
-    await refreshFileState();
-    activeView = 'editor';
+    if (saveAs || !fileState.has_current_path || fileState.overwrite_protected) {
+      const selected = await saveDialog({
+        defaultPath: defaultDocumentFileName(),
+        filters: odtFileFilters
+      });
+      if (!selected) {
+        return false;
+      }
+      fileState = await invoke<DocumentFileState>('save_document_as', { path: selected });
+      status = tr('documentSavedAs');
+    } else {
+      fileState = await invoke<DocumentFileState>('save_document');
+      status = tr('documentSaved');
+    }
+    return true;
   }
 
   async function saveCurrentDocument() {
-    await waitForEditorSync();
-    fileState = await invoke<DocumentFileState>('save_document');
-    status = tr('documentSaved');
-  }
-
-  async function saveDocumentAsPath(path: string) {
-    await waitForEditorSync();
-    fileState = await invoke<DocumentFileState>('save_document_as', {
-      path
-    });
-    status = tr('documentSavedAs');
+    await draftWorkflow.mutate(() => saveDraft());
   }
 
   async function saveDocumentAsWithDialog() {
-    const selected = await saveDialog({
-      defaultPath: defaultDocumentFileName(),
-      filters: odtFileFilters
-    });
-    if (!selected) {
-      return;
-    }
-    await saveDocumentAsPath(selected);
+    await draftWorkflow.mutate(() => saveDraft(true));
   }
 
-  async function autosaveDocument() {
+  const autosaveDocument = guardDocumentMutation(async () => {
     await waitForEditorSync();
     await invoke<RecoveryDocumentSummary>('autosave_document');
     await refreshFileState();
     status = tr('autosaveUpdated');
-  }
+  });
 
-  async function insertImageWithDialog() {
+  const insertImageWithDialog = guardDocumentMutation(async () => {
     if (!editorEditable) {
       status = tr('editorReadOnly');
+      return;
+    }
+    const blockIndex = editorTopLevelInsertionIndex(view, lastEditorSelection);
+    if (blockIndex === undefined) {
+      status = tr('reviewBoundaryLimit');
       return;
     }
     const selected = await openDialog({
@@ -818,7 +1076,6 @@
       status = tr('editorReadOnly');
       return;
     }
-    const blockIndex = editorTopLevelInsertionIndex(view, lastEditorSelection);
     try {
       const document = await invoke<DocumentState>('import_image', {
         path: selected,
@@ -830,25 +1087,24 @@
     } catch (error) {
       setStatusFromError(error);
     }
-  }
+  });
 
   async function recoverDocument(token: string) {
-    await waitForEditorSync();
-    const document = await invoke<DocumentState>('recover_document', {
-      token
-    });
-    await loadDocumentIntoEditor(document, tr('recoveryOpened'));
-    await refreshFileState();
-    activeView = 'editor';
+    await replaceCurrentDocument(async () => {
+      const document = await invoke<DocumentState>('recover_document', { token });
+      await loadDocumentIntoEditor(document, tr('recoveryOpened'), true);
+      await refreshFileState();
+      activeView = 'editor';
+    }).catch(setStatusFromError);
   }
 
-  async function discardRecovery(token: string) {
+  const discardRecovery = guardDocumentMutation(async (token: string) => {
     await invoke('discard_recovery', {
       token
     });
     await refreshFileState();
     status = tr('recoveryDiscarded');
-  }
+  });
 
   async function loadShellState() {
     settings = await invoke<Settings>('get_settings');
@@ -1032,108 +1288,89 @@
     }
   }
 
-  async function exportText() {
-    try {
-      const path = await chooseExportPath('txt');
-      if (!path) {
-        return;
-      }
-      await waitForEditorSync();
-      const result = await invoke<ExportFileResult>('export_txt_to_path', {
-        path
-      });
-      status = tr('exportTxtSaved', { bytes: result.byte_len });
-    } catch (error) {
-      setStatusFromError(error);
-    }
-  }
-
-  async function exportHtml() {
-    try {
-      const path = await chooseExportPath('html');
-      if (!path) {
-        return;
-      }
-      await waitForEditorSync();
-      const result = await invoke<ExportFileResult>('export_html_to_path', {
-        path
-      });
-      status = tr('exportHtmlSaved', { bytes: result.byte_len });
-    } catch (error) {
-      setStatusFromError(error);
-    }
-  }
-
-  async function exportPdf() {
-    try {
-      const options = pdfExportOptions();
-      if (!options) {
-        status = tr('exportPdfInvalidRange');
-        return;
-      }
-      const path = await chooseExportPath('pdf');
-      if (!path) {
-        return;
-      }
-      await waitForEditorSync();
-      const result = await invoke<ExportFileResult>('export_pdf_to_path', {
-        path,
-        options
-      });
-      status = tr('exportPdfSaved', { bytes: result.byte_len });
-    } catch (error) {
-      setStatusFromError(error);
-    }
+  async function showSharingDialog(content: SharingDialogContent) {
+    sharingDialogContent = content;
+    await tick();
+    sharingDialog.returnValue = 'cancel';
+    const closed = new Promise<boolean>((resolve) => {
+      sharingDialog.addEventListener('close', () => resolve(sharingDialog.returnValue === 'continue'), { once: true });
+    });
+    sharingDialog.showModal();
+    sharingDialog.querySelector('button')?.focus();
+    return closed;
   }
 
   function pdfExportOptions(): PdfExportOptions | null {
     return buildPdfExportOptions(pdfPageRangeMode, pdfPageStartInput, pdfPageEndInput);
   }
 
-  async function exportDocx() {
+  const exportSuccess: Record<ExportFormat, UiStringKey> = {
+    txt: 'exportTxtSaved', html: 'exportHtmlSaved', docx: 'exportDocxSaved', pdf: 'exportPdfSaved'
+  };
+
+  async function shareDocument(format: ExportFormat | 'print') {
     try {
-      const path = await chooseExportPath('docx');
-      if (!path) {
-        return;
-      }
-      await waitForEditorSync();
-      const result = await invoke<ExportFileResult>('export_docx_to_path', {
-        path
+      await draftWorkflow.mutate(async () => {
+        const options = format === 'pdf' ? pdfExportOptions() : {};
+        if (!options) {
+          status = tr('exportPdfInvalidRange');
+          return;
+        }
+        await waitForEditorSync();
+        const warning = exportReviewWarning(documentState, format);
+        if (warning && !await showSharingDialog({ kind: 'confirmation', warning })) {
+          return;
+        }
+        if (format === 'print') {
+          const html = await invoke<string | null>('print_document');
+          if (html !== null) await printIsolatedHtml(printHost, html, tr('printFrame'));
+          status = tr('printPrepared');
+          return;
+        }
+        const path = await chooseExportPath(format);
+        if (!path) return;
+        const result = await invoke<ExportFileResult>(`export_${format}_to_path`,
+          format === 'pdf' ? { path, options } : { path });
+        status = tr(exportSuccess[format], { bytes: result.byte_len });
+        if (format === 'pdf' && result.encoding_replacement_count > 0) {
+          const { examples } = substitutionSummary(result.warnings);
+          await showSharingDialog({ kind: 'pdf', warning: tr('pdfReplacements', { count: result.encoding_replacement_count, examples }) });
+        }
       });
-      status = tr('exportDocxSaved', { bytes: result.byte_len });
     } catch (error) {
-      setStatusFromError(error);
+      if (String(error) === 'print preview already open') status = tr('closePrintPreview');
+      else if ((error instanceof Error && error.message === 'print unavailable') || error === 'print unavailable') {
+        status = tr('printUnavailable');
+      } else setStatusFromError(error);
     }
   }
 
-  async function runExportPdfShortcut() {
-    await exportPdf();
-  }
-
-  async function printDocument() {
-    try {
-      await waitForEditorSync();
-      const html = await invoke<string>('prepare_print_html');
-      printFrame.srcdoc = html;
-      await new Promise((resolve) => window.setTimeout(resolve, 75));
-      printFrame.contentWindow?.focus();
-      printFrame.contentWindow?.print();
-      status = tr('printPrepared');
-    } catch (error) {
-      setStatusFromError(error);
-    }
-  }
+  const exportText = () => shareDocument('txt');
+  const exportHtml = () => shareDocument('html');
+  const exportPdf = () => shareDocument('pdf');
+  const exportDocx = () => shareDocument('docx');
+  const printDocument = () => shareDocument('print');
 
   async function checkSpelling() {
+    const activeEditor = view;
+    if (!activeEditor) {
+      return false;
+    }
+    const editorDocument = activeEditor.state.doc;
+    const text = editorDocSpellText(editorDocument);
+    const languageTag = settings.language_tag;
+    const requestId = ++spellCheckRequestId;
+    const isCurrent = () => requestId === spellCheckRequestId && view === activeEditor &&
+      view.state.doc === editorDocument && settings.language_tag === languageTag;
     try {
-      const result = await invoke<SpellCheckResult>('check_spelling', {
-        text: plainText,
-        languageTag: settings.language_tag
-      });
+      const result = await invoke<SpellCheckResult>('check_spelling', { text, languageTag });
+      if (!isCurrent()) {
+        return false;
+      }
       lastSpellCheckDictionary = result.dictionary_display_name;
       lastSpellCheckWarnings = result.warnings;
       spellIssues = result.issues.filter((issue) => !spellIssueIgnored(issue));
-      spellIssueRanges = setEditorSpellIssues(view, spellIssues, plainText);
+      spellIssueRanges = setEditorSpellIssues(activeEditor, spellIssues, text);
       syncActiveSpellIssue(spellIssueRanges);
       spellPopover = null;
       if (result.warnings.length > 0) {
@@ -1144,25 +1381,30 @@
             ? tr('statusNoSpellingIssues')
             : tr('spellIssueCount', { count: spellIssues.length });
       }
+      return true;
     } catch (error) {
-      setStatusFromError(error);
+      if (isCurrent()) {
+        setStatusFromError(error);
+      }
+      return false;
     }
   }
 
   async function runSpellingPanelCheck() {
     spellingPanelOpen = true;
     activeView = 'editor';
-    await checkSpelling();
-    if (activeSpellIssue) {
+    if (await checkSpelling() && activeSpellIssue) {
       jumpToSpellIssue(activeSpellIssue);
     }
   }
 
   function clearSpellDecorations() {
+    spellCheckRequestId += 1;
     spellIssues = [];
-    spellIssueRanges = setEditorSpellIssues(view, [], plainText);
+    spellIssueRanges = setEditorSpellIssues(view, [], '');
     spellPopover = null;
     activeSpellIssueKey = null;
+    lastSpellCheckDictionary = '';
     lastSpellCheckWarnings = [];
     ignoredSpellInstances = new Set();
   }
@@ -1202,14 +1444,18 @@
   }
 
   async function replaceSpellIssue(suggestion: string, issue = spellPopover?.issue ?? activeSpellIssue) {
-    if (!issue) {
+    if (!issue || !editorEditable) {
       return;
     }
-    if (replaceEditorTextRange(view, issue.from, issue.to, suggestion)) {
+    if (replaceEditorSpellIssue(view, issue, suggestion)) {
       spellPopover = null;
       status = tr('spellingSuggestionApplied');
-      await waitForEditorSync();
-      await checkSpelling();
+      try {
+        await waitForEditorSync();
+        await checkSpelling();
+      } catch (error) {
+        setStatusFromError(error);
+      }
     }
   }
 
@@ -1253,7 +1499,7 @@
 
   function refreshVisibleSpellIssues() {
     spellIssues = spellIssues.filter((issue) => !spellIssueIgnored(issue));
-    spellIssueRanges = setEditorSpellIssues(view, spellIssues, plainText);
+    spellIssueRanges = view ? setEditorSpellIssues(view, spellIssues, editorDocSpellText(view.state.doc)) : [];
     syncActiveSpellIssue(spellIssueRanges);
     spellPopover = null;
   }
@@ -1511,11 +1757,7 @@
     status = changed ? tr('tableUpdated') : tr('paragraphUnchanged');
   }
 
-  function markEditorStarted() {
-    editorHasStarted = true;
-  }
-
-  async function updateStyleFromSelection() {
+  const updateStyleFromSelection = guardDocumentMutation(async () => {
     if (!editorEditable || !documentState) {
       status = tr('editorReadOnly');
       return;
@@ -1553,7 +1795,7 @@
     } catch (error) {
       setStatusFromError(error);
     }
-  }
+  });
 
   function paragraphAttrsToWordCoreFormat(attrs: SupportedParagraphAttrs) {
     const format: Record<string, string | number | null> = {};
@@ -1670,6 +1912,10 @@
       : tr('paragraphUnchanged');
   }
 
+  function addPageBreak() {
+    status = insertPageBreak(view, lastEditorSelection) ? tr('breakInserted') : tr('breakUnavailable');
+  }
+
   function insertTable() {
     if (!editorEditable) {
       status = tr('editorReadOnly');
@@ -1680,31 +1926,89 @@
       : tr('paragraphUnchanged');
   }
 
-  async function insertOrUpdateTableOfContents() {
-    if (!documentState) {
-      return;
+  const manageContents = guardDocumentMutation(async (refresh: boolean) => {
+    if (!documentState || !editorEditable) return;
+    focusEditorAfterAction = true;
+    await waitForEditorSync();
+    const blocks = documentState.sections[0].blocks;
+    const index = tableOfContentsBlockIndex(documentState);
+    const location = { section_index: 0, block_index: index };
+    let command: DocumentCommand;
+    let message: UiStringKey = 'contentsEdited';
+    if (index < 0) {
+      const blockIndex = editorTopLevelInsertionIndex(view, lastEditorSelection);
+      if (blockIndex === undefined) {
+        status = tr('reviewBoundaryLimit');
+        return;
+      }
+      command = {
+        type: 'insert_or_update_table_of_contents',
+        section_index: 0, block_index: blockIndex
+      };
+      if (!contentsHeadings(blocks).length) message = 'contentsEmpty';
+    } else {
+      const block = blocks[index];
+      if (!isTableOfContentsBlock(block)) return;
+      const decision = await contentsDialog.request(block, contentsHeadings(blocks), refresh);
+      if (!decision) return;
+      if (decision.kind === 'remove') {
+        command = { type: 'remove_table_of_contents', ...location };
+        message = 'contentsRemoved';
+      } else {
+        command = { type: 'update_table_of_contents', ...location, title: decision.title, entries: decision.entries };
+      }
     }
-    if (!editorEditable) {
-      status = tr('editorReadOnly');
-      return;
+    const document = await invoke<DocumentState>('apply_document_command', { command });
+    await loadDocumentIntoEditor(document, tr(message));
+    await refreshFileState();
+  });
+
+  function insertOrUpdateTableOfContents() {
+    return manageContents(false);
+  }
+
+  const pastePlainText = guardDocumentMutation(async () => {
+    if (!view || !editorEditable) return;
+    focusEditorAfterAction = true;
+    await waitForEditorSync();
+    await pasteDialog.request(trackChangesRecording, (text) => {
+      if (!view || !editorEditable) return false;
+      const before = view.state.doc;
+      view.pasteText(text);
+      return view.state.doc !== before;
+    });
+    await waitForEditorSync();
+  });
+
+  const showHistory = guardDocumentMutation(async () => {
+    if (!documentState || !editorEditable) return;
+    focusEditorAfterAction = true;
+    await waitForEditorSync();
+    const token = await historyDialog.request(await invoke<HistoryEntry[]>('list_document_history'));
+    if (!token) return;
+    const document = await invoke<DocumentState>('restore_document_history', { token });
+    activeTrackedChangeId = null;
+    await loadDocumentIntoEditor(document, tr('historyRestored'));
+    await refreshFileState();
+  });
+
+  function contentsNavigation(host: HTMLElement) {
+    function activate(event: MouseEvent | KeyboardEvent) {
+      if (event instanceof KeyboardEvent && event.key !== 'Enter') return;
+      const anchor = event.target instanceof Element && event.target.closest('.toc-block a');
+      if (!anchor) return;
+      event.preventDefault();
+      const id = anchor.getAttribute('href')?.slice(1);
+      const target = linkTargets.find(item => item.id === id);
+      if (target) jumpToLinkTarget(target);
+      else status = tr('missingTarget');
     }
-    try {
-      await waitForEditorSync();
-      const existingIndex = tableOfContentsBlockIndex(documentState);
-      const insertionIndex =
-        existingIndex >= 0 ? existingIndex : editorTopLevelInsertionIndex(view, lastEditorSelection) ?? 0;
-      const document = await invoke<DocumentState>('apply_document_command', {
-        command: {
-          type: 'insert_or_update_table_of_contents',
-          section_index: 0,
-          block_index: insertionIndex
-        }
-      });
-      await loadDocumentIntoEditor(document, tr('tableOfContentsUpdated'));
-      await refreshFileState();
-    } catch (error) {
-      setStatusFromError(error);
-    }
+    host.addEventListener('click', activate, true);
+    host.addEventListener('keydown', activate, true);
+    return { destroy() {
+      host.removeEventListener('click', activate, true);
+      host.removeEventListener('keydown', activate, true);
+    } };
   }
 
   function tableOfContentsBlockIndex(document: DocumentState): number {
@@ -1731,6 +2035,9 @@
     refreshSelectionFormatting();
     linkHrefInput = activeFormatting.linkHref ?? '';
     selectedLinkTargetId = linkHrefInput.startsWith('#') ? linkHrefInput.slice(1) : '';
+    activeView = 'editor';
+    activeRibbonTab = 'insert';
+    findPanelOpen = false;
     linkPanelOpen = true;
     await tick();
     linkInput?.focus();
@@ -1793,52 +2100,54 @@
     status = changed ? tr('linkRemoved') : tr('linkUnchanged');
   }
 
-  async function insertNote(kind: NoteKind) {
+  const insertNote = guardDocumentMutation(async (kind: NoteKind) => {
     if (!editorEditable) {
       status = tr('editorReadOnly');
       return;
     }
     captureToolbarSelection(false);
-    const promptLabel = kind === 'footnote' ? tr('footnotePrompt') : tr('endnotePrompt');
-    const body = globalThis.prompt?.(promptLabel, '')?.trim();
+    const body = await noteDialog.request(kind);
+    focusEditorAfterAction = true;
     if (body === undefined) {
       return;
     }
-    if (body.length === 0) {
-      status = tr('noteBodyRequired');
-      return;
-    }
-    if (Array.from(body).length > maxNoteBodyChars) {
-      status = tr('noteBodyTooLong', { max: maxNoteBodyChars });
-      return;
-    }
-
     const id = createEditorNoteId();
     const label = nextNoteLabel(kind);
-    if (!insertEditorNoteReference(view, id, kind, label, lastEditorSelection)) {
+    if (!applyEditorEditWithCommand(
+      { type: 'add_note', id, kind, body },
+      () => insertEditorNoteReference(view, id, kind, label, lastEditorSelection)
+    )) {
       status = tr('noteInsertionUnavailable');
       return;
     }
 
     try {
       await waitForEditorSync();
-      const document = await invoke<DocumentState>('apply_document_command', {
-        command: {
-          type: 'add_note',
-          id,
-          kind,
-          body
-        }
-      });
-      await loadDocumentIntoEditor(document, kind === 'footnote' ? tr('footnoteInserted') : tr('endnoteInserted'));
-      await refreshFileState();
+      status = kind === 'footnote' ? tr('footnoteInserted') : tr('endnoteInserted');
+      if (!settings.low_resource) {
+        notesPanelOpen = true;
+      }
     } catch (error) {
       if (removeEditorNoteReferenceFromDocument(view, id)) {
         await waitForEditorSync().catch(() => undefined);
       }
       setStatusFromError(error);
     }
-  }
+  });
+
+  const editNote = guardDocumentMutation(async (note: NoteSummary) => {
+    if (!editorEditable) return;
+    await waitForEditorSync();
+    const body = await noteDialog.request(note.kind, note.body);
+    if (body === undefined || body === note.body) return;
+    // The inline anchor and its selection do not change when the note text changes.
+    documentState = await invoke<DocumentState>('apply_document_command', {
+      command: { type: 'update_note', id: note.id, body }
+    });
+    status = tr('noteUpdated');
+    await refreshFileState();
+    await refreshDocumentStats();
+  });
 
   function nextNoteLabel(kind: NoteKind) {
     return nextNoteLabelInDocument(documentState, kind);
@@ -1848,7 +2157,7 @@
     return note.kind === 'footnote' ? tr('insertFootnote') : tr('insertEndnote');
   }
 
-  async function addCommentToSelection() {
+  const addCommentToSelection = guardDocumentMutation(async () => {
     if (!editorEditable) {
       status = tr('editorReadOnly');
       return;
@@ -1870,32 +2179,26 @@
     }
 
     const id = createEditorCommentId();
-    if (!addEditorCommentToSelection(view, id, lastEditorSelection)) {
+    if (!applyEditorEditWithCommand(
+      { type: 'add_comment', id, author: localCommentAuthor, body },
+      () => addEditorCommentToSelection(view, id, lastEditorSelection)
+    )) {
       status = tr('commentSelectionRequired');
       return;
     }
 
     try {
       await waitForEditorSync();
-      const document = await invoke<DocumentState>('apply_document_command', {
-        command: {
-          type: 'add_comment',
-          id,
-          author: localCommentAuthor,
-          body
-        }
-      });
       newCommentBody = '';
       activeCommentId = id;
       commentsPanelOpen = true;
-      await loadDocumentIntoEditor(document, tr('commentAdded'));
-      await refreshFileState();
+      status = tr('commentAdded');
     } catch (error) {
       removeEditorCommentFromDocument(view, id);
       await waitForEditorSync().catch(() => undefined);
       setStatusFromError(error);
     }
-  }
+  });
 
   async function openCommentsPanelForShortcut() {
     if (!editorEditable && commentThreads.length === 0) {
@@ -1915,7 +2218,11 @@
     }
   }
 
-  async function setCommentResolved(comment: CommentThread, resolved: boolean) {
+  const setCommentResolved = guardDocumentMutation(async (comment: CommentThread, resolved: boolean) => {
+    if (!editorEditable) {
+      status = tr('editorReadOnly');
+      return;
+    }
     try {
       await waitForEditorSync();
       const document = await invoke<DocumentState>('apply_document_command', {
@@ -1931,9 +2238,13 @@
     } catch (error) {
       setStatusFromError(error);
     }
-  }
+  });
 
-  async function deleteComment(comment: CommentThread) {
+  const deleteComment = guardDocumentMutation(async (comment: CommentThread) => {
+    if (!editorEditable) {
+      status = tr('editorReadOnly');
+      return;
+    }
     try {
       await waitForEditorSync();
       const document = await invoke<DocumentState>('apply_document_command', {
@@ -1948,7 +2259,7 @@
     } catch (error) {
       setStatusFromError(error);
     }
-  }
+  });
 
   function jumpToComment(comment: CommentThread) {
     activeView = 'editor';
@@ -1968,12 +2279,13 @@
     jumpToComment(filteredCommentThreads[nextIndex]);
   }
 
-  async function setTrackChangesRecording(enabled: boolean) {
+  const setTrackChangesRecording = guardDocumentMutation(async (enabled: boolean) => {
     if (!documentState || !editorEditable) {
       status = tr('editorReadOnly');
       return;
     }
     try {
+      focusEditorAfterAction = true;
       await waitForEditorSync();
       const document = await invoke<DocumentState>('apply_document_command', {
         command: {
@@ -1987,7 +2299,7 @@
     } catch (error) {
       setStatusFromError(error);
     }
-  }
+  });
 
   async function acceptTrackedChange(change: TrackedChangeSummary) {
     await resolveTrackedChangeCommand({ type: 'accept_tracked_change', id: change.id }, tr('trackedChangeAccepted'));
@@ -2005,12 +2317,13 @@
     await resolveTrackedChangeCommand({ type: 'reject_all_tracked_changes' }, tr('allTrackedChangesRejected'));
   }
 
-  async function resolveTrackedChangeCommand(command: DocumentCommand, nextStatus: string) {
+  const resolveTrackedChangeCommand = guardDocumentMutation(async (command: DocumentCommand, nextStatus: string) => {
     if (!documentState || !editorEditable) {
       status = tr('editorReadOnly');
       return;
     }
     try {
+      focusEditorAfterAction = true;
       await waitForEditorSync();
       const document = await invoke<DocumentState>('apply_document_command', { command });
       if (
@@ -2025,7 +2338,7 @@
     } catch (error) {
       setStatusFromError(error);
     }
-  }
+  });
 
   function jumpToTrackedChange(change: TrackedChangeSummary) {
     activeView = 'editor';
@@ -2089,8 +2402,8 @@
   }
 
   function trackedChangePreview(change: TrackedChangeSummary) {
-    const text = change.text.replace(/\s+/g, ' ').trim();
-    return text.length > 80 ? `${text.slice(0, 77)}...` : text || tr('emptyChangeText');
+    const text = Array.from(change.text.replace(/\r?\n/g, ' ¶ ').replace(/\s+/g, ' ').trim());
+    return text.length > 80 ? text.slice(0, 79).join('') + '…' : text.join('') || tr('emptyChangeText');
   }
 
   function jumpToHeading(entry: DocumentOutlineEntry) {
@@ -2124,8 +2437,13 @@
     }
   }
 
-  async function undoDocument() {
+  const undoDocument = guardDocumentMutation(async () => {
+    if (!editorEditable) {
+      status = tr('editorReadOnly');
+      return;
+    }
     try {
+      focusEditorAfterAction = true;
       await waitForEditorSync();
       const document = await invoke<DocumentState>('undo');
       await loadDocumentIntoEditor(document, tr('undoApplied'));
@@ -2133,10 +2451,15 @@
     } catch (error) {
       setStatusFromError(error);
     }
-  }
+  });
 
-  async function redoDocument() {
+  const redoDocument = guardDocumentMutation(async () => {
+    if (!editorEditable) {
+      status = tr('editorReadOnly');
+      return;
+    }
     try {
+      focusEditorAfterAction = true;
       await waitForEditorSync();
       const document = await invoke<DocumentState>('redo');
       await loadDocumentIntoEditor(document, tr('redoApplied'));
@@ -2144,7 +2467,7 @@
     } catch (error) {
       setStatusFromError(error);
     }
-  }
+  });
 
   function refreshFindState() {
     findRanges = findEditorTextMatches(view, findQuery, findCaseSensitive);
@@ -2176,6 +2499,9 @@
   }
 
   async function openFindPanel(focusTarget: 'find' | 'replace' = 'find') {
+    activeView = 'editor';
+    navigationPanelOpen = false;
+    linkPanelOpen = false;
     findPanelOpen = true;
     await tick();
     const input = focusTarget === 'replace' ? replaceInput : findInput;
@@ -2214,7 +2540,7 @@
   }
 
   function handleFindInputKeydown(event: KeyboardEvent) {
-    if (event.key !== 'Enter') {
+    if (event.key !== 'Enter' || isCompositionKeydown(event)) {
       return;
     }
     event.preventDefault();
@@ -2261,7 +2587,17 @@
     Promise.resolve(action()).catch(setStatusFromError);
   }
 
+  function closeSidebar() {
+    commentsPanelOpen = notesPanelOpen = reviewPanelOpen = navigationPanelOpen = false;
+    objectsPanelOpen = layoutPanelOpen = spellingPanelOpen = warningsOpen = false;
+    view?.focus();
+  }
+
   function selectView(viewId: ViewId) {
+    findPanelOpen = false;
+    linkPanelOpen = false;
+    statsPanelOpen = false;
+    inspectorPanelOpen = false;
     activeView = viewId;
     closeFileMenu();
   }
@@ -2341,7 +2677,7 @@
     if (activeMenu && !mainMenuRoot?.contains(target)) {
       closeFileMenu();
     }
-    if (linkPanelOpen && !linkToolsRoot?.contains(target)) {
+    if (linkPanelOpen && !linkToolsRoot?.contains(target) && !mainMenuRoot?.contains(target)) {
       linkPanelOpen = false;
     }
     if (spellPopover && target instanceof Element && !target.closest('.spell-popover')) {
@@ -2381,7 +2717,11 @@
     }
   }
 
-  async function applyPageSetup() {
+  const applyPageSetup = guardDocumentMutation(async () => {
+    if (!editorEditable) {
+      status = tr('editorReadOnly');
+      return;
+    }
     try {
       await waitForEditorSync();
       const document = await invoke<DocumentState>('apply_document_command', {
@@ -2396,10 +2736,11 @@
     } catch (error) {
       setStatusFromError(error);
     }
-  }
+  });
 
-  async function applyPageRegions() {
-    if (!documentState) {
+  const applyPageRegions = guardDocumentMutation(async () => {
+    if (!editorEditable) {
+      status = tr('editorReadOnly');
       return;
     }
     if (pageRegionsReadOnly()) {
@@ -2409,71 +2750,21 @@
 
     try {
       await waitForEditorSync();
-      let document = documentState;
-      const commands: DocumentCommand[] = [
-        {
-          type: 'update_page_region',
-          section_index: 0,
-          region: 'header',
-          blocks: pageRegionTextToBlocks(headerText)
-        },
-        {
-          type: 'update_page_region',
-          section_index: 0,
-          region: 'footer',
-          blocks: pageRegionTextToBlocks(footerText)
-        },
-        {
-          type: 'update_page_region',
-          section_index: 0,
-          region: 'first_header',
-          blocks: pageRegionTextToBlocks(firstHeaderText)
-        },
-        {
-          type: 'update_page_region',
-          section_index: 0,
-          region: 'first_footer',
-          blocks: pageRegionTextToBlocks(firstFooterText)
-        },
-        {
-          type: 'set_different_first_page',
-          section_index: 0,
-          enabled: differentFirstPage
-        }
-      ];
-      for (const command of commands) {
-        document = await invoke<DocumentState>('apply_document_command', {
-          command
-        });
-      }
+      const commands = buildPageRegionUpdateCommands(pageRegionDraft, 0, documentState?.sections[0]?.page_regions);
+      const document = await invoke<DocumentState>('apply_document_commands', { commands });
       await loadDocumentIntoEditor(document, tr('pageRegionsUpdated'));
       await refreshFileState();
     } catch (error) {
       setStatusFromError(error);
     }
-  }
+  });
 
   function insertPageFieldToken(region: PageRegionKind, field: PageField) {
-    const token = pageFieldTokens[field];
-    if (region === 'header') {
-      headerText += token;
-    } else if (region === 'footer') {
-      footerText += token;
-    } else if (region === 'first_header') {
-      firstHeaderText += token;
-    } else {
-      firstFooterText += token;
-    }
+    pageRegionDraft.text[region] += pageFieldTokens[field];
   }
 
   function pageRegionsReadOnly() {
-    const regions = documentState?.sections[0]?.page_regions;
-    return (
-      pageRegionIsReadOnly(regions?.header) ||
-      pageRegionIsReadOnly(regions?.footer) ||
-      pageRegionIsReadOnly(regions?.first_header) ||
-      pageRegionIsReadOnly(regions?.first_footer)
-    );
+    return pageRegionsHaveReadOnlyContent(documentState?.sections[0]?.page_regions);
   }
 
   function updatePageSetupField(field: keyof PageSetup, value: number) {
@@ -2644,7 +2935,60 @@
     return selected || null;
   }
 
+  function handleMenuKey(event: KeyboardEvent) {
+    const target = event.target;
+    if (!(target instanceof HTMLButtonElement) || !mainMenuRoot?.contains(target) ||
+        event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return false;
+    const menu = target.closest('.file-menu');
+    const trigger = menu?.querySelector<HTMLButtonElement>('.menu-button');
+    if (!menu || !trigger) return false;
+    const key = event.key;
+    if (key === 'ArrowLeft' || key === 'ArrowRight') {
+      const triggers = Array.from(mainMenuRoot.querySelectorAll<HTMLButtonElement>('.menu-button'));
+      const index = tabIndexForKey(key, triggers.indexOf(trigger), triggers.length, uiDirection);
+      if (index === undefined) return false;
+      const next = triggers[index];
+      next.focus();
+      if (activeMenu) next.click();
+    } else if (key === 'ArrowDown' || key === 'ArrowUp' || key === 'Home' || key === 'End') {
+      if (trigger.getAttribute('aria-expanded') !== 'true') trigger.click();
+      void tick().then(() => {
+        const items = Array.from(menu.querySelectorAll<HTMLElement>(
+          '.file-menu-popover :is(button,input,select):enabled'
+        )).filter(item => item.getClientRects().length);
+        if (!items.length) return;
+        const index = items.indexOf(target);
+        const first = key === 'Home' || (index < 0 && key === 'ArrowDown');
+        const last = key === 'End' || (index < 0 && key === 'ArrowUp');
+        const move = key === 'ArrowDown' ? 1 : -1;
+        const next = first ? 0 : last ? items.length - 1 : wrapIndex(index + move, items.length);
+        items[next]?.focus();
+      });
+    } else {
+      return false;
+    }
+    event.preventDefault();
+    return true;
+  }
+
   function handleGlobalKeydown(event: KeyboardEvent) {
+    if (isCompositionKeydown(event)) {
+      return;
+    }
+    if (documentActionBusy || document.querySelector('dialog[open]')) {
+      if (identifyGlobalShortcut(event)) {
+        event.preventDefault();
+      }
+      return;
+    }
+    // ProseMirror suppresses native Enter, even for the application page-break shortcut.
+    if (handleMenuKey(event)) return;
+    if (event.key === 'Escape' && !activeMenu && (findPanelOpen || statsPanelOpen || inspectorPanelOpen)) {
+      event.preventDefault();
+      findPanelOpen = statsPanelOpen = inspectorPanelOpen = false;
+      view?.focus();
+      return;
+    }
     if (event.key === 'Escape' && linkPanelOpen) {
       event.preventDefault();
       linkPanelOpen = false;
@@ -2654,7 +2998,9 @@
 
     if (event.key === 'Escape' && activeMenu) {
       event.preventDefault();
+      const menuButton = mainMenuRoot?.querySelector<HTMLButtonElement>('.menu-button[aria-expanded="true"]');
       closeFileMenu();
+      menuButton?.focus();
       return;
     }
 
@@ -2663,7 +3009,11 @@
       return;
     }
 
+    if (activeView !== 'editor' && !['newDocument', 'openDocument', 'saveDocument', 'saveDocumentAs',
+      'printDocument', 'exportPdf', 'find', 'replace'].includes(command)) return;
+
     event.preventDefault();
+    closeFileMenu();
     switch (command) {
       case 'newDocument':
         newDocument().catch(setStatusFromError);
@@ -2712,6 +3062,9 @@
       case 'heading3':
         applyHeading(3);
         break;
+      case 'pageBreak':
+        addPageBreak();
+        break;
       case 'insertLink':
         void openLinkPanel();
         break;
@@ -2731,29 +3084,31 @@
         adjustListLevel(-1);
         break;
       case 'exportPdf':
-        runExportPdfShortcut().catch(setStatusFromError);
+        exportPdf().catch(setStatusFromError);
         break;
     }
   }
 
   function handleViewTabKeydown(event: KeyboardEvent, viewId: ViewId) {
-    const current = viewOrder.indexOf(viewId);
-    let next = current;
-    if (event.key === 'ArrowRight') {
-      next = (current + 1) % viewOrder.length;
-    } else if (event.key === 'ArrowLeft') {
-      next = (current - 1 + viewOrder.length) % viewOrder.length;
-    } else if (event.key === 'Home') {
-      next = 0;
-    } else if (event.key === 'End') {
-      next = viewOrder.length - 1;
-    } else {
+    const next = tabIndexForKey(event.key, viewOrder.indexOf(viewId), viewOrder.length, uiDirection);
+    if (next === undefined) {
       return;
     }
 
     event.preventDefault();
     selectView(viewOrder[next]);
     queueMicrotask(() => document.getElementById(`${activeView}-tab`)?.focus());
+  }
+
+  function handleRibbonTabKeydown(event: KeyboardEvent, tabId: RibbonTabId) {
+    const next = tabIndexForKey(event.key, ribbonOrder.indexOf(tabId), ribbonOrder.length, uiDirection);
+    if (next === undefined) {
+      return;
+    }
+
+    event.preventDefault();
+    activeRibbonTab = ribbonOrder[next];
+    queueMicrotask(() => document.getElementById(`ribbon-${activeRibbonTab}-tab`)?.focus());
   }
 
   function defaultPageSetup(): PageSetup {
@@ -2788,15 +3143,53 @@
     return `${label} (${shortcutList(command)})`;
   }
 
+  // With WebView drag events enabled, keep files and links from navigating the shell.
+  function preventDropNavigation(event: DragEvent) {
+    const target = event.target;
+    const transfer = event.dataTransfer;
+    if (transfer?.files.length || transfer?.types.includes('Files')) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (transfer) transfer.dropEffect = 'none';
+    } else if (!(target instanceof Element && target.closest('.ProseMirror[contenteditable="true"], input, textarea'))) {
+      event.preventDefault();
+    }
+  }
+
   onMount(() => {
+    let active = true;
+    let unlistenExit: (() => void) | undefined;
     window.addEventListener('keydown', handleGlobalKeydown);
+    window.addEventListener('dragover', preventDropNavigation, true);
+    window.addEventListener('drop', preventDropNavigation, true);
     window.addEventListener('click', handleWindowClick);
-    Promise.all([newDocument(false), loadShellState()]).catch((error: unknown) => {
-      status = error instanceof Error ? error.message : String(error);
-    });
+    void listen<'close' | 'quit'>('document-exit-requested', ({ payload }) => {
+      if (active && (payload === 'close' || payload === 'quit')) {
+        void requestDocumentExit(payload);
+      }
+    }, { target: 'main' }).then((unlisten) => {
+      if (active) {
+        unlistenExit = unlisten;
+      } else {
+        unlisten();
+      }
+    }).catch(setStatusFromError);
+    Promise.all([draftWorkflow.mutate(() => loadNewDocument(false)), loadShellState()])
+      .then(async () => {
+        await tick();
+        if (active && activeView === 'start' && document.activeElement === document.body) {
+          document.querySelector<HTMLButtonElement>('.primary-start-action')?.focus({ preventScroll: true });
+        }
+      })
+      .catch(setStatusFromError);
 
     return () => {
+      active = false;
+      unlistenExit?.();
+      resolveDraftDecision?.('cancel');
       window.removeEventListener('keydown', handleGlobalKeydown);
+      window.removeEventListener('dragover', preventDropNavigation, true);
+      window.removeEventListener('drop', preventDropNavigation, true);
       window.removeEventListener('click', handleWindowClick);
       view?.destroy();
     };
@@ -2807,19 +3200,109 @@
   }
 </script>
 
+<style>
+  .document-status,
+  .document-notices p {
+    margin: 0.125rem 0 0;
+    overflow-wrap: anywhere;
+    font-size: 0.8rem;
+    color: #e0f7ef;
+  }
+
+  .document-status:empty {
+    margin: 0;
+  }
+
+  .draft-dialog {
+    width: min(27rem, calc(100vw - 2rem));
+    padding: 1.25rem;
+    color: #20242c;
+    background: #fff;
+    border: 1px solid currentColor;
+    border-radius: 0.75rem;
+  }
+
+  .draft-dialog::backdrop {
+    background: rgb(0 0 0 / 45%);
+  }
+
+  .draft-dialog h2 {
+    margin: 0;
+    font-size: 1.2rem;
+  }
+
+  .draft-dialog form {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 0.5rem;
+  }
+
+  .app-shell[data-large-toolbar="true"] .draft-dialog button {
+    min-height: 44px;
+  }
+
+  @media (min-width: 961px) {
+    .start-primary {
+      grid-row: span 3;
+    }
+  }
+</style>
+
 <main
   class:high-contrast={settings.high_contrast}
   class="app-shell"
+  data-active-view={activeView}
   data-large-toolbar={settings.large_toolbar ? 'true' : 'false'}
   data-low-resource={settings.low_resource ? 'true' : 'false'}
   data-reduced-motion={settings.reduced_motion ? 'true' : 'false'}
   dir={uiDirection}
+  inert={documentActionBusy}
   lang={settings.ui_locale}
 >
   <header class="topbar">
-    <div>
-      <h1>{title}</h1>
+    <div class="brand">
+      <span class="brand-mark"><ToolbarIcon name="write" /></span>
+      <span>900Word</span>
     </div>
+    <div class="title-area">
+      <div class="title-line">
+        <h1 title={title}>{activeView === 'start' && !fileState.dirty && !fileState.has_current_path ? tr('startCenter') : title}</h1>
+        {#if fileState.dirty || (fileState.has_current_path && !fileState.overwrite_protected)}
+          <span class="save-state" class:changed={fileState.dirty}>
+            {fileState.dirty ? tr('changesPending') : tr('saved')}
+          </span>
+        {/if}
+      </div>
+      <div class="document-status" role="status">{status}</div>
+      <div class="document-notices" aria-live="polite">
+        {#if documentState && !editorEditable}
+          <p>{tr('editorReadOnly')}</p>
+        {/if}
+        {#if fileState.overwrite_protected}
+          <p>{tr('sourceOverwriteProtected')}</p>
+        {/if}
+        {#if fileState.recovery_warning}
+          <p>{tr('recoveryListUnavailable')}</p>
+        {/if}
+      </div>
+    </div>
+    {#if activeView === 'editor'}
+      <div class="quick-files" role="group" aria-label={tr('documentActions')}>
+        <button type="button" title={shortcutTitle(tr('newFile'), 'newDocument')} aria-label={tr('newFile')} onclick={newDocument}>
+          <ToolbarIcon name="new" />
+        </button>
+        <button type="button" title={shortcutTitle(tr('open'), 'openDocument')} onclick={openDocumentWithDialog}>
+          <ToolbarIcon name="open" />{tr('open')}
+        </button>
+        <button type="button" class="quick-save" title={shortcutTitle(tr(fileState.overwrite_protected ? 'saveAs' : 'save'), 'saveDocument')} onclick={saveCurrentDocument}>
+          <ToolbarIcon name="save" />{tr(fileState.overwrite_protected ? 'saveAs' : 'save')}
+        </button>
+        <button type="button" title={shortcutTitle(tr('exportPdf'), 'exportPdf')} onclick={exportPdf}>
+          <ToolbarIcon name="pdf" />{tr('exportPdf')}
+        </button>
+      </div>
+    {/if}
   </header>
 
   <nav bind:this={mainMenuRoot} class="menu-strip" aria-label={tr('mainMenu')}>
@@ -2835,7 +3318,7 @@
           {tr('file')}
         </button>
         {#if activeMenu === 'file'}
-          <div class="file-menu-popover" aria-label={tr('file')}>
+          <div use:fitPopup class="file-menu-popover" aria-label={tr('file')}>
           <div class="menu-popover-header" aria-hidden="true">
             <span>{tr('file')}</span>
           </div>
@@ -2860,7 +3343,7 @@
 
           <button
             class="menu-command"
-            disabled={!fileState.has_current_path}
+            disabled={!documentState}
             type="button"
             onclick={() => runFileMenuAction(saveCurrentDocument)}
           >
@@ -3014,6 +3497,7 @@
         {/if}
       </div>
 
+      {#if activeView === 'editor'}
       <div class="file-menu">
         <button
           aria-expanded={activeMenu === 'edit'}
@@ -3025,19 +3509,23 @@
           {tr('edit')}
         </button>
         {#if activeMenu === 'edit'}
-          <div class="file-menu-popover menu-popover-narrow" aria-label={tr('edit')}>
+          <div use:fitPopup class="file-menu-popover menu-popover-narrow" aria-label={tr('edit')}>
             <div class="menu-popover-header" aria-hidden="true">
               <span>{tr('edit')}</span>
             </div>
-            <button class="menu-command" type="button" onclick={() => runFileMenuAction(undoDocument)}>
+            <button class="menu-command" disabled={!editorEditable} type="button" onclick={() => runFileMenuAction(undoDocument)}>
               <span class="menu-glyph glyph-undo" aria-hidden="true"></span>
               <span class="menu-command-main"><span class="menu-command-label">{tr('undo')}</span></span>
               <span class="menu-shortcut">{shortcut('undo')}</span>
             </button>
-            <button class="menu-command" type="button" onclick={() => runFileMenuAction(redoDocument)}>
+            <button class="menu-command" disabled={!editorEditable} type="button" onclick={() => runFileMenuAction(redoDocument)}>
               <span class="menu-glyph glyph-redo" aria-hidden="true"></span>
               <span class="menu-command-main"><span class="menu-command-label">{tr('redo')}</span></span>
               <span class="menu-shortcut">{shortcut('redo')}</span>
+            </button>
+            <button class="menu-command" disabled={!editorEditable} type="button" onclick={() => runFileMenuAction(pastePlainText)}>
+              <span class="menu-glyph"><ToolbarIcon name="paste" /></span>
+              <span class="menu-command-main"><span class="menu-command-label">{tr('pastePlainText')}</span></span>
             </button>
             <div class="menu-separator" role="separator"></div>
             <button class="menu-command" type="button" onclick={() => runFileMenuAction(() => openFindPanel('find'))}>
@@ -3051,6 +3539,13 @@
               <span class="menu-shortcut">{shortcut('replace')}</span>
             </button>
             <div class="menu-separator" role="separator"></div>
+            <button
+              disabled={!editorEditable || activeFormatting.blockType !== 'paragraph'}
+              type="button"
+              onclick={() => runFileMenuAction(() => runToolbarCommand(updateStyleFromSelection))}
+            >
+              {tr('updateStyleFromSelection')}
+            </button>
             <button
               class="menu-command"
               disabled={!editorEditable}
@@ -3075,7 +3570,7 @@
           {tr('insert')}
         </button>
         {#if activeMenu === 'insert'}
-          <div class="file-menu-popover menu-popover-narrow" aria-label={tr('insert')}>
+          <div use:fitPopup class="file-menu-popover menu-popover-narrow" aria-label={tr('insert')}>
             <div class="menu-popover-header" aria-hidden="true">
               <span>{tr('insert')}</span>
             </div>
@@ -3100,6 +3595,14 @@
             <button
               class="menu-command"
               type="button"
+              disabled={!editorEditable || !canInsertPageBreak(view, lastEditorSelection)}
+              onclick={() => runFileMenuAction(() => runToolbarCommand(addPageBreak))}
+            >
+              <ToolbarIcon name="page" />
+              <span class="menu-command-main"><span class="menu-command-label">{tr('pageBreak')}</span></span>
+              <span class="menu-shortcut">{shortcut('pageBreak')}</span>
+            </button>
+            <button class="menu-command" type="button"
               onclick={() => runFileMenuAction(toggleObjectsPanel)}
             >
               <span class="menu-glyph glyph-table" aria-hidden="true"></span>
@@ -3114,8 +3617,14 @@
               onclick={() => runFileMenuAction(insertOrUpdateTableOfContents)}
             >
               <span class="menu-glyph glyph-toc" aria-hidden="true"></span>
-              <span class="menu-command-main"><span class="menu-command-label">{tr('insertOrUpdateTableOfContents')}</span></span>
+              <span class="menu-command-main"><span class="menu-command-label">{tr(hasContents ? 'editContents' : 'tableOfContents')}</span></span>
             </button>
+            {#if hasContents}
+              <button class="menu-command" disabled={!editorEditable} type="button" onclick={() => runFileMenuAction(() => manageContents(true))}>
+                <span class="menu-glyph glyph-toc" aria-hidden="true"></span>
+                <span class="menu-command-main"><span class="menu-command-label">{tr('refreshContents')}</span></span>
+              </button>
+            {/if}
             <div class="menu-separator" role="separator"></div>
             <button
               class="menu-command"
@@ -3179,7 +3688,7 @@
           {tr('format')}
         </button>
         {#if activeMenu === 'format'}
-          <div class="file-menu-popover format-menu-popover" aria-label={tr('format')}>
+          <div use:fitPopup class="file-menu-popover format-menu-popover" aria-label={tr('format')}>
             <div class="menu-popover-header" aria-hidden="true">
               <span>{tr('format')}</span>
             </div>
@@ -3258,16 +3767,16 @@
               </button>
             </div>
             <div class="menu-control-grid block-menu-grid">
-              <button disabled={!editorEditable} type="button" onclick={() => runFileMenuAction(() => runToolbarCommand(applyParagraph))}>
+              <button aria-label={tr('normalParagraph')} disabled={!editorEditable} type="button" onclick={() => runFileMenuAction(() => runToolbarCommand(applyParagraph))}>
                 {tr('paragraph')}
               </button>
-              <button disabled={!editorEditable} type="button" onclick={() => runFileMenuAction(() => runToolbarCommand(() => applyHeading(1)))}>
+              <button aria-label={tr('headingLevel', { level: 1 })} disabled={!editorEditable} type="button" onclick={() => runFileMenuAction(() => runToolbarCommand(() => applyHeading(1)))}>
                 {tr('heading1')}
               </button>
-              <button disabled={!editorEditable} type="button" onclick={() => runFileMenuAction(() => runToolbarCommand(() => applyHeading(2)))}>
+              <button aria-label={tr('headingLevel', { level: 2 })} disabled={!editorEditable} type="button" onclick={() => runFileMenuAction(() => runToolbarCommand(() => applyHeading(2)))}>
                 {tr('heading2')}
               </button>
-              <button disabled={!editorEditable} type="button" onclick={() => runFileMenuAction(() => runToolbarCommand(() => applyHeading(3)))}>
+              <button aria-label={tr('headingLevel', { level: 3 })} disabled={!editorEditable} type="button" onclick={() => runFileMenuAction(() => runToolbarCommand(() => applyHeading(3)))}>
                 {tr('heading3')}
               </button>
             </div>
@@ -3306,7 +3815,7 @@
           {tr('tables')}
         </button>
         {#if activeMenu === 'table'}
-          <div class="file-menu-popover menu-popover-narrow" aria-label={tr('tables')}>
+          <div use:fitPopup class="file-menu-popover menu-popover-narrow" aria-label={tr('tables')}>
             <div class="menu-popover-header" aria-hidden="true">
               <span>{tr('tables')}</span>
             </div>
@@ -3364,7 +3873,7 @@
           {tr('review')}
         </button>
         {#if activeMenu === 'review'}
-          <div class="file-menu-popover menu-popover-narrow" aria-label={tr('review')}>
+          <div use:fitPopup class="file-menu-popover menu-popover-narrow" aria-label={tr('review')}>
             <div class="menu-popover-header" aria-hidden="true">
               <span>{tr('review')}</span>
             </div>
@@ -3377,6 +3886,10 @@
               <span class="menu-glyph glyph-track" aria-hidden="true"></span>
               <span class="menu-command-main"><span class="menu-command-label">{tr('recordChanges')}</span></span>
               <span class="menu-shortcut">{trackChangesRecording ? tr('recording') : tr('off')}</span>
+            </button>
+            <button class="menu-command" disabled={!editorEditable} type="button" onclick={() => runFileMenuAction(showHistory)}>
+              <ToolbarIcon name="history" />
+              <span class="menu-command-main"><span class="menu-command-label">{tr('revisionHistory')}</span></span>
             </button>
             <button class="menu-command" disabled={!editorEditable && trackedChangeCount === 0} type="button" onclick={() => runFileMenuAction(() => { reviewPanelOpen = !reviewPanelOpen; })}>
               <span class="menu-glyph glyph-review" aria-hidden="true"></span>
@@ -3422,7 +3935,7 @@
           {tr('view')}
         </button>
         {#if activeMenu === 'view'}
-          <div class="file-menu-popover menu-popover-narrow" aria-label={tr('view')}>
+          <div use:fitPopup class="file-menu-popover menu-popover-narrow" aria-label={tr('view')}>
             <div class="menu-popover-header" aria-hidden="true">
               <span>{tr('view')}</span>
             </div>
@@ -3490,7 +4003,7 @@
           {tr('tools')}
         </button>
         {#if activeMenu === 'tools'}
-          <div class="file-menu-popover menu-popover-narrow" aria-label={tr('tools')}>
+          <div use:fitPopup class="file-menu-popover menu-popover-narrow" aria-label={tr('tools')}>
             <div class="menu-popover-header" aria-hidden="true">
               <span>{tr('tools')}</span>
             </div>
@@ -3515,6 +4028,7 @@
         {/if}
       </div>
 
+      {/if}
       <div class="file-menu">
         <button
           aria-expanded={activeMenu === 'help'}
@@ -3526,7 +4040,7 @@
           {tr('help')}
         </button>
         {#if activeMenu === 'help'}
-          <div class="file-menu-popover menu-popover-narrow" aria-label={tr('help')}>
+          <div use:fitPopup class="file-menu-popover menu-popover-narrow" aria-label={tr('help')}>
             <div class="menu-popover-header" aria-hidden="true">
               <span>{tr('help')}</span>
             </div>
@@ -3546,6 +4060,7 @@
         id="start-tab"
         onkeydown={(event) => handleViewTabKeydown(event, 'start')}
         role="tab"
+        tabindex={activeView === 'start' ? 0 : -1}
         type="button"
         onclick={() => selectView('start')}
       >
@@ -3557,6 +4072,7 @@
         id="editor-tab"
         onkeydown={(event) => handleViewTabKeydown(event, 'editor')}
         role="tab"
+        tabindex={activeView === 'editor' ? 0 : -1}
         type="button"
         onclick={() => selectView('editor')}
       >
@@ -3568,6 +4084,7 @@
         id="settings-tab"
         onkeydown={(event) => handleViewTabKeydown(event, 'settings')}
         role="tab"
+        tabindex={activeView === 'settings' ? 0 : -1}
         type="button"
         onclick={() => selectView('settings')}
       >
@@ -3579,6 +4096,7 @@
         id="about-tab"
         onkeydown={(event) => handleViewTabKeydown(event, 'about')}
         role="tab"
+        tabindex={activeView === 'about' ? 0 : -1}
         type="button"
         onclick={() => selectView('about')}
       >
@@ -3587,54 +4105,90 @@
     </div>
   </nav>
 
-  <section class="command-bar ribbon-bar" aria-label={tr('editingToolbar')}>
+  <section class:hidden-view={activeView !== 'editor'} class="command-bar ribbon-bar" aria-label={tr('editingToolbar')}>
+    <div class="ribbon-heading">
     <div class="ribbon-tabs" role="tablist" aria-label={tr('ribbonTabs')}>
-      <button
-        aria-selected={activeRibbonTab === 'home'}
-        role="tab"
-        type="button"
-        onclick={() => (activeRibbonTab = 'home')}
-      >
-        {tr('home')}
-      </button>
-      <button
-        aria-selected={activeRibbonTab === 'insert'}
-        role="tab"
-        type="button"
-        onclick={() => (activeRibbonTab = 'insert')}
-      >
-        {tr('insert')}
-      </button>
-      <button
-        aria-selected={activeRibbonTab === 'layout'}
-        role="tab"
-        type="button"
-        onclick={() => (activeRibbonTab = 'layout')}
-      >
-        {tr('layout')}
-      </button>
-      <button
-        aria-selected={activeRibbonTab === 'review'}
-        role="tab"
-        type="button"
-        onclick={() => (activeRibbonTab = 'review')}
-      >
-        {tr('review')}
-      </button>
-      <button
-        aria-selected={activeRibbonTab === 'view'}
-        role="tab"
-        type="button"
-        onclick={() => (activeRibbonTab = 'view')}
-      >
-        {tr('view')}
-      </button>
+      {#each ribbonOrder as tabId (tabId)}
+        <button
+          aria-controls="ribbon-tabpanel"
+          aria-selected={activeRibbonTab === tabId}
+          id={`ribbon-${tabId}-tab`}
+          onkeydown={(event) => handleRibbonTabKeydown(event, tabId)}
+          role="tab"
+          tabindex={activeRibbonTab === tabId ? 0 : -1}
+          type="button"
+          onclick={() => (activeRibbonTab = tabId)}
+        >
+          {tr(tabId)}
+        </button>
+      {/each}
     </div>
 
-    <div class="ribbon-groups">
-    <div class:hidden-ribbon={activeRibbonTab !== 'home'} class="tool-group" role="group" aria-label={tr('history')}>
-      <button title={shortcutTitle(tr('undo'), 'undo')} type="button" onclick={undoDocument}>{tr('undo')}</button>
-      <button title={shortcutTitle(tr('redo'), 'redo')} type="button" onclick={redoDocument}>{tr('redo')}</button>
+    <div class="tool-group search-tools" role="search" aria-label={tr('findAndReplace')}>
+      <button
+        aria-controls="find-panel"
+        aria-expanded={findPanelOpen}
+        aria-label={tr('findAndReplace')}
+        class="search-toggle"
+        title={`${tr('findAndReplace')} (${shortcut('find')}, ${shortcut('replace')})`}
+        type="button"
+        onclick={toggleFindPanel}
+      >
+        <ToolbarIcon name="find" />{tr('find')}
+      </button>
+      <button
+        aria-expanded={navigationPanelOpen}
+        aria-label={tr('documentNavigation')}
+        class="navigation-toggle"
+        title={tr('documentNavigation')}
+        type="button"
+        onclick={toggleNavigationPanel}
+      >
+        <span aria-hidden="true" class="navigation-icon"></span>
+      </button>
+      {#if !settings.low_resource}
+        <button class="properties-toggle" type="button" aria-pressed={propertiesOpen} title={tr('properties')}
+          onclick={() => (propertiesOpen = !propertiesOpen)}>
+          <ToolbarIcon name="panel" />{tr('properties')}
+        </button>
+      {/if}
+      {#if findPanelOpen}
+        <div class="find-popover" id="find-panel" use:fitPopup>
+          <input
+            aria-label={tr('find')}
+            bind:this={findInput}
+            bind:value={findQuery}
+            onkeydown={handleFindInputKeydown}
+            oninput={() => queueMicrotask(refreshFindState)}
+            placeholder={tr('find')}
+            type="search"
+          />
+          <label class="check-row compact">
+            <input bind:checked={findCaseSensitive} onchange={() => queueMicrotask(refreshFindState)} type="checkbox" />
+            {tr('case')}
+          </label>
+          <button disabled={findRanges.length === 0} type="button" onclick={findPrevious}>{tr('previous')}</button>
+          <button disabled={findRanges.length === 0} type="button" onclick={findNext}>{tr('next')}</button>
+          <span class="match-count">{activeFindLabel}</span>
+          <input
+            aria-label={tr('replace')}
+            bind:this={replaceInput}
+            bind:value={replaceText}
+            placeholder={tr('replace')}
+            type="text"
+          />
+          <button disabled={!editorEditable || findRanges.length === 0} type="button" onclick={replaceCurrentMatch}>{tr('replace')}</button>
+          <button disabled={!editorEditable || findRanges.length === 0} type="button" onclick={replaceAllMatches}>{tr('all')}</button>
+          <button type="button" class="icon-action" aria-label={tr('close')} onclick={toggleFindPanel}><ToolbarIcon name="close" /></button>
+        </div>
+      {/if}
+    </div>
+    </div>
+    <div class="ribbon-groups" id="ribbon-tabpanel" role="tabpanel" aria-labelledby={`ribbon-${activeRibbonTab}-tab`}>
+    <div class:hidden-ribbon={activeRibbonTab !== 'home'} class="tool-group history-tools" role="group" aria-label={tr('history')}>
+      <button disabled={!editorEditable} title={shortcutTitle(tr('undo'), 'undo')} type="button" aria-label={tr('undo')} onclick={undoDocument}><ToolbarIcon name="undo" /></button>
+      <button disabled={!editorEditable} title={shortcutTitle(tr('redo'), 'redo')} type="button" aria-label={tr('redo')} onclick={redoDocument}><ToolbarIcon name="redo" /></button>
+      <button disabled={!editorEditable} title={tr('pastePlainText')} type="button" aria-label={tr('pastePlainText')} onclick={pastePlainText}><ToolbarIcon name="paste" /></button>
     </div>
 
     <div class:hidden-ribbon={activeRibbonTab !== 'view'} class="tool-group view-mode-tools" role="group" aria-label={tr('viewMode')}>
@@ -3705,6 +4259,7 @@
         {tr('pageSize')}
         <select
           aria-label={tr('pageSize')}
+          disabled={!editorEditable}
           value={currentPageFormatId()}
           onchange={(event) => updatePageFormat(event.currentTarget.value)}
         >
@@ -3718,6 +4273,7 @@
         {tr('margins')}
         <select
           aria-label={tr('margins')}
+          disabled={!editorEditable}
           value={currentMarginPresetId()}
           onchange={(event) => updatePageMarginsPreset(event.currentTarget.value)}
         >
@@ -3728,7 +4284,7 @@
         </select>
       </label>
       <button type="button" onclick={toggleLayoutPanel}>{tr('layoutStructure')}</button>
-      <button type="button" onclick={applyPageSetup}>{tr('applyPage')}</button>
+      <button disabled={!editorEditable} type="button" onclick={applyPageSetup}>{tr('applyPage')}</button>
     </div>
 
     <div class:hidden-ribbon={activeRibbonTab !== 'home'} class="tool-group style-tools" role="group" aria-label={tr('styles')}>
@@ -3745,16 +4301,8 @@
         {/each}
       </select>
       <button
-        disabled={!editorEditable || activeFormatting.blockType !== 'paragraph'}
-        title={tr('updateStyleFromSelection')}
-        type="button"
-        onpointerdown={(event) => runToolbarPointerCommand(event, updateStyleFromSelection)}
-        onclick={(event) => runToolbarKeyboardCommand(event, updateStyleFromSelection)}
-      >
-        {tr('updateStyle')}
-      </button>
-      <button
         disabled={!editorEditable}
+        aria-label={tr('clearFormatting')}
         title={tr('clearFormatting')}
         type="button"
         onpointerdown={(event) => runToolbarPointerCommand(event, clearFormatting)}
@@ -3851,7 +4399,34 @@
       </button>
     </div>
 
-    <div bind:this={linkToolsRoot} class:hidden-ribbon={activeRibbonTab !== 'home' && activeRibbonTab !== 'insert'} class="tool-group link-tools" role="group" aria-label={tr('linkTools')}>
+    <div class:hidden-ribbon={activeRibbonTab !== 'insert'} class="tool-group insert-tools" role="group" aria-label={tr('insert')}>
+      <button type="button" disabled={!editorEditable} onclick={insertImageWithDialog}>
+        <ToolbarIcon name="image" />{tr('insertImage')}
+      </button>
+      <button type="button" data-contents={hasContents ? 'edit' : 'insert'} disabled={!editorEditable}
+        onpointerdown={() => captureToolbarSelection(true)} onclick={insertOrUpdateTableOfContents}>
+        <ToolbarIcon name="contents" />{tr(hasContents ? 'editContents' : 'tableOfContents')}
+      </button>
+      {#if hasContents}
+        <button type="button" data-contents="refresh" disabled={!editorEditable} onclick={() => manageContents(true)}>
+          {tr('refreshContents')}
+        </button>
+      {/if}
+      <button type="button" data-insert="page-break" disabled={!editorEditable || !canInsertPageBreak(view, lastEditorSelection)}
+        title={shortcutTitle(tr('pageBreak'), 'pageBreak')} onpointerdown={() => captureToolbarSelection(true)}
+        onclick={() => runToolbarCommand(addPageBreak)}>
+        <ToolbarIcon name="page" />{tr('pageBreak')}
+      </button>
+      {#each ['footnote', 'endnote'] as kind}
+        <button type="button" data-insert={kind} disabled={!editorEditable}
+          onpointerdown={() => captureToolbarSelection(true)}
+          onclick={() => void insertNote(kind === 'footnote' ? 'footnote' : 'endnote')}>
+          {tr(kind === 'footnote' ? 'insertFootnote' : 'insertEndnote')}
+        </button>
+      {/each}
+    </div>
+
+    <div bind:this={linkToolsRoot} class:hidden-ribbon={activeRibbonTab !== 'insert'} class="tool-group link-tools" role="group" aria-label={tr('linkTools')}>
       <button
         aria-expanded={linkPanelOpen}
         aria-label={tr('openLinkPanel')}
@@ -3895,7 +4470,7 @@
         {tr('removeBookmarkShort')}
       </button>
       {#if linkPanelOpen}
-        <div class="link-popover" role="dialog" aria-label={tr('linkTools')}>
+        <div use:fitPopup class="link-popover" role="dialog" aria-label={tr('linkTools')}>
           {#if linkTargets.length > 0}
             <select
               aria-label={tr('linkTarget')}
@@ -3943,6 +4518,9 @@
         />
         {tr('recordChanges')}
       </label>
+      <button type="button" data-history="open" disabled={!editorEditable} onclick={showHistory}>
+        <ToolbarIcon name="history" />{tr('revisionHistory')}
+      </button>
       <button
         aria-expanded={reviewPanelOpen}
         class:active-format={reviewPanelOpen}
@@ -4049,9 +4627,11 @@
       />
     </div>
 
-    <div class:hidden-ribbon={activeRibbonTab !== 'home'} class="tool-group" role="group" aria-label={tr('blockFormatting')}>
+    <div class:hidden-ribbon={activeRibbonTab !== 'home'} class="tool-group block-tools" role="group" aria-label={tr('blockFormatting')}>
       <button
         disabled={!editorEditable}
+        aria-label={tr('normalParagraph')}
+        title={tr('normalParagraph')}
         onpointerdown={(event) => runToolbarPointerCommand(event, applyParagraph)}
         onmousedown={(event) => runToolbarMouseCommand(event, applyParagraph)}
         type="button"
@@ -4063,7 +4643,8 @@
         disabled={!editorEditable}
         onpointerdown={(event) => runToolbarPointerCommand(event, () => applyHeading(1))}
         onmousedown={(event) => runToolbarMouseCommand(event, () => applyHeading(1))}
-        title={shortcutTitle(tr('heading1'), 'heading1')}
+        aria-label={tr('headingLevel', { level: 1 })}
+        title={shortcutTitle(tr('headingLevel', { level: 1 }), 'heading1')}
         type="button"
         onclick={(event) => runToolbarKeyboardCommand(event, () => applyHeading(1))}
       >
@@ -4073,7 +4654,8 @@
         disabled={!editorEditable}
         onpointerdown={(event) => runToolbarPointerCommand(event, () => applyHeading(2))}
         onmousedown={(event) => runToolbarMouseCommand(event, () => applyHeading(2))}
-        title={shortcutTitle(tr('heading2'), 'heading2')}
+        aria-label={tr('headingLevel', { level: 2 })}
+        title={shortcutTitle(tr('headingLevel', { level: 2 }), 'heading2')}
         type="button"
         onclick={(event) => runToolbarKeyboardCommand(event, () => applyHeading(2))}
       >
@@ -4083,7 +4665,8 @@
         disabled={!editorEditable}
         onpointerdown={(event) => runToolbarPointerCommand(event, () => applyHeading(3))}
         onmousedown={(event) => runToolbarMouseCommand(event, () => applyHeading(3))}
-        title={shortcutTitle(tr('heading3'), 'heading3')}
+        aria-label={tr('headingLevel', { level: 3 })}
+        title={shortcutTitle(tr('headingLevel', { level: 3 }), 'heading3')}
         type="button"
         onclick={(event) => runToolbarKeyboardCommand(event, () => applyHeading(3))}
       >
@@ -4092,7 +4675,7 @@
     </div>
 
     <div class:hidden-ribbon={activeRibbonTab !== 'home' && activeRibbonTab !== 'layout'} class="tool-group paragraph-tools" role="group" aria-label={tr('paragraphControls')}>
-      <button
+      <button aria-label={tr('alignLeft')}
         aria-pressed={activeFormatting.paragraphFormat.align === 'left'}
         class:active-format={activeFormatting.paragraphFormat.align === 'left'}
         disabled={!editorEditable}
@@ -4101,9 +4684,9 @@
         onpointerdown={(event) => runToolbarPointerCommand(event, () => applyParagraphFormat({ align: 'left' }, tr('alignLeft')))}
         onclick={(event) => runToolbarKeyboardCommand(event, () => applyParagraphFormat({ align: 'left' }, tr('alignLeft')))}
       >
-        L
+        <ToolbarIcon name="left" />
       </button>
-      <button
+      <button aria-label={tr('alignCenter')}
         aria-pressed={activeFormatting.paragraphFormat.align === 'center'}
         class:active-format={activeFormatting.paragraphFormat.align === 'center'}
         disabled={!editorEditable}
@@ -4112,9 +4695,9 @@
         onpointerdown={(event) => runToolbarPointerCommand(event, () => applyParagraphFormat({ align: 'center' }, tr('alignCenter')))}
         onclick={(event) => runToolbarKeyboardCommand(event, () => applyParagraphFormat({ align: 'center' }, tr('alignCenter')))}
       >
-        C
+        <ToolbarIcon name="center" />
       </button>
-      <button
+      <button aria-label={tr('alignRight')}
         aria-pressed={activeFormatting.paragraphFormat.align === 'right'}
         class:active-format={activeFormatting.paragraphFormat.align === 'right'}
         disabled={!editorEditable}
@@ -4123,9 +4706,9 @@
         onpointerdown={(event) => runToolbarPointerCommand(event, () => applyParagraphFormat({ align: 'right' }, tr('alignRight')))}
         onclick={(event) => runToolbarKeyboardCommand(event, () => applyParagraphFormat({ align: 'right' }, tr('alignRight')))}
       >
-        R
+        <ToolbarIcon name="right" />
       </button>
-      <button
+      <button aria-label={tr('alignJustify')}
         aria-pressed={activeFormatting.paragraphFormat.align === 'justify'}
         class:active-format={activeFormatting.paragraphFormat.align === 'justify'}
         disabled={!editorEditable}
@@ -4134,8 +4717,9 @@
         onpointerdown={(event) => runToolbarPointerCommand(event, () => applyParagraphFormat({ align: 'justify' }, tr('alignJustify')))}
         onclick={(event) => runToolbarKeyboardCommand(event, () => applyParagraphFormat({ align: 'justify' }, tr('alignJustify')))}
       >
-        J
+        <ToolbarIcon name="justify" />
       </button>
+      {#if activeRibbonTab === 'layout'}
       <select
         aria-label={tr('lineSpacing')}
         disabled={!editorEditable}
@@ -4184,10 +4768,11 @@
           onchange={(event) => setSpacingField('firstLineIndent', event.currentTarget.valueAsNumber)}
         />
       </label>
+      {/if}
     </div>
 
     <div class:hidden-ribbon={activeRibbonTab !== 'home' && activeRibbonTab !== 'layout'} class="tool-group list-tools" role="group" aria-label={tr('lists')}>
-      <button
+      <button aria-label={tr('bulletList')}
         aria-pressed={activeFormatting.list?.type === 'bullet_list'}
         class:active-format={activeFormatting.list?.type === 'bullet_list'}
         disabled={!editorEditable}
@@ -4196,9 +4781,9 @@
         onpointerdown={(event) => runToolbarPointerCommand(event, () => applyList('bullet_list'))}
         onclick={(event) => runToolbarKeyboardCommand(event, () => applyList('bullet_list'))}
       >
-        UL
+        <ToolbarIcon name="bullets" />
       </button>
-      <button
+      <button aria-label={tr('numberedList')}
         aria-pressed={activeFormatting.list?.type === 'ordered_list'}
         class:active-format={activeFormatting.list?.type === 'ordered_list'}
         disabled={!editorEditable}
@@ -4207,31 +4792,31 @@
         onpointerdown={(event) => runToolbarPointerCommand(event, () => applyList('ordered_list'))}
         onclick={(event) => runToolbarKeyboardCommand(event, () => applyList('ordered_list'))}
       >
-        1.
+        <ToolbarIcon name="numbers" />
       </button>
-      <button
+      <button aria-label={tr('decreaseIndent')}
         disabled={!editorEditable}
         title={shortcutTitle(tr('decreaseIndent'), 'decreaseIndent')}
         type="button"
         onpointerdown={(event) => runToolbarPointerCommand(event, () => adjustListLevel(-1))}
         onclick={(event) => runToolbarKeyboardCommand(event, () => adjustListLevel(-1))}
       >
-        &lt;
+        <ToolbarIcon name="outdent" />
       </button>
-      <button
+      <button aria-label={tr('increaseIndent')}
         disabled={!editorEditable}
         title={shortcutTitle(tr('increaseIndent'), 'increaseIndent')}
         type="button"
         onpointerdown={(event) => runToolbarPointerCommand(event, () => adjustListLevel(1))}
         onclick={(event) => runToolbarKeyboardCommand(event, () => adjustListLevel(1))}
       >
-        &gt;
+        <ToolbarIcon name="indent" />
       </button>
     </div>
 
     <div class:hidden-ribbon={activeRibbonTab !== 'insert'} class="tool-group table-tools" role="group" aria-label={tr('tables')}>
       <label class="table-size-field" title={tr('tableRows')}>
-        {tr('rowsShort')}
+        {tr('rowsLabel')}
         <select
           aria-label={tr('tableRows')}
           disabled={!editorEditable}
@@ -4244,7 +4829,7 @@
         </select>
       </label>
       <label class="table-size-field" title={tr('tableColumns')}>
-        {tr('columnsShort')}
+        {tr('columnsLabel')}
         <select
           aria-label={tr('tableColumns')}
           disabled={!editorEditable}
@@ -4264,7 +4849,7 @@
         onpointerdown={(event) => runToolbarPointerCommand(event, insertTable)}
         onclick={(event) => runToolbarKeyboardCommand(event, insertTable)}
       >
-        {tr('insertTableShort')}
+        <ToolbarIcon name="table" />{tr('insertTable')}
       </button>
       <button
         class="table-insert-button"
@@ -4276,6 +4861,7 @@
       >
         {tr('objects')}
       </button>
+      {#if activeFormatting.table}
       <button
         disabled={!editorEditable || !activeFormatting.table?.canAddRow}
         title={tr('addRowAbove')}
@@ -4283,7 +4869,7 @@
         onpointerdown={(event) => runToolbarPointerCommand(event, () => editTable('add_row_above'))}
         onclick={(event) => runToolbarKeyboardCommand(event, () => editTable('add_row_above'))}
       >
-        +R^
+        {tr('addRowAbove')}
       </button>
       <button
         disabled={!editorEditable || !activeFormatting.table?.canAddRow}
@@ -4292,7 +4878,7 @@
         onpointerdown={(event) => runToolbarPointerCommand(event, () => editTable('add_row_below'))}
         onclick={(event) => runToolbarKeyboardCommand(event, () => editTable('add_row_below'))}
       >
-        +Rv
+        {tr('addRowBelow')}
       </button>
       <button
         disabled={!editorEditable || !activeFormatting.table?.canDeleteRow}
@@ -4301,7 +4887,7 @@
         onpointerdown={(event) => runToolbarPointerCommand(event, () => editTable('delete_row'))}
         onclick={(event) => runToolbarKeyboardCommand(event, () => editTable('delete_row'))}
       >
-        -R
+        {tr('deleteRow')}
       </button>
       <button
         disabled={!editorEditable || !activeFormatting.table?.canAddColumn}
@@ -4310,7 +4896,7 @@
         onpointerdown={(event) => runToolbarPointerCommand(event, () => editTable('add_column_left'))}
         onclick={(event) => runToolbarKeyboardCommand(event, () => editTable('add_column_left'))}
       >
-        +C&lt;
+        {tr('addColumnLeft')}
       </button>
       <button
         disabled={!editorEditable || !activeFormatting.table?.canAddColumn}
@@ -4319,7 +4905,7 @@
         onpointerdown={(event) => runToolbarPointerCommand(event, () => editTable('add_column_right'))}
         onclick={(event) => runToolbarKeyboardCommand(event, () => editTable('add_column_right'))}
       >
-        +C&gt;
+        {tr('addColumnRight')}
       </button>
       <button
         disabled={!editorEditable || !activeFormatting.table?.canDeleteColumn}
@@ -4328,7 +4914,7 @@
         onpointerdown={(event) => runToolbarPointerCommand(event, () => editTable('delete_column'))}
         onclick={(event) => runToolbarKeyboardCommand(event, () => editTable('delete_column'))}
       >
-        -C
+        {tr('deleteColumn')}
       </button>
       <button
         disabled={!editorEditable || !activeFormatting.table?.canDeleteTable}
@@ -4337,9 +4923,8 @@
         onpointerdown={(event) => runToolbarPointerCommand(event, () => editTable('delete_table'))}
         onclick={(event) => runToolbarKeyboardCommand(event, () => editTable('delete_table'))}
       >
-        Del
+        {tr('deleteTable')}
       </button>
-      {#if activeFormatting.table}
         <label class="compact-number table-column-width" title={tr('tableColumnWidth')}>
           {tr('tableColumnWidth')}
           <input
@@ -4466,79 +5051,6 @@
       </div>
     {/if}
 
-    <div class:hidden-ribbon={activeRibbonTab !== 'insert'} class="tool-group template-tools" role="group" aria-label={tr('templates')}>
-      <select aria-label={tr('templates')} bind:value={selectedTemplateId}>
-        {#each templates as template}
-          <option value={template.id}>{template.name}</option>
-        {/each}
-      </select>
-      <button type="button" onclick={newDocumentFromTemplate}>{tr('useTemplate')}</button>
-      <input
-        aria-label={tr('templateName')}
-        bind:value={userTemplateName}
-        maxlength="64"
-        placeholder={tr('templateName')}
-        type="text"
-      />
-      <button disabled={!canSaveUserTemplate} type="button" onclick={saveCurrentDocumentAsTemplate}>{tr('saveTemplate')}</button>
-      <button disabled={!selectedTemplate?.deletable} type="button" onclick={deleteSelectedUserTemplate}>{tr('deleteTemplate')}</button>
-      {#if selectedTemplate}
-        <span class="template-detail">{selectedTemplate.source} - {selectedTemplate.description}</span>
-      {/if}
-    </div>
-
-    <div class:hidden-ribbon={activeRibbonTab !== 'home'} class="tool-group search-tools" role="search" aria-label={tr('findAndReplace')}>
-      <button
-        aria-controls="find-panel"
-        aria-expanded={findPanelOpen}
-        aria-label={tr('findAndReplace')}
-        class="search-toggle"
-        title={`${tr('findAndReplace')} (${shortcut('find')}, ${shortcut('replace')})`}
-        type="button"
-        onclick={toggleFindPanel}
-      >
-        <span aria-hidden="true" class="search-icon"></span>
-      </button>
-      <button
-        aria-expanded={navigationPanelOpen}
-        aria-label={tr('documentNavigation')}
-        class="navigation-toggle"
-        title={tr('documentNavigation')}
-        type="button"
-        onclick={toggleNavigationPanel}
-      >
-        <span aria-hidden="true" class="navigation-icon"></span>
-      </button>
-      {#if findPanelOpen}
-        <div class="find-popover" id="find-panel">
-          <input
-            aria-label={tr('find')}
-            bind:this={findInput}
-            bind:value={findQuery}
-            onkeydown={handleFindInputKeydown}
-            oninput={refreshFindState}
-            placeholder={tr('find')}
-            type="search"
-          />
-          <label class="check-row compact">
-            <input bind:checked={findCaseSensitive} onchange={refreshFindState} type="checkbox" />
-            {tr('case')}
-          </label>
-          <button disabled={findRanges.length === 0} type="button" onclick={findPrevious}>{tr('previous')}</button>
-          <button disabled={findRanges.length === 0} type="button" onclick={findNext}>{tr('next')}</button>
-          <span class="match-count">{activeFindLabel}</span>
-          <input
-            aria-label={tr('replace')}
-            bind:this={replaceInput}
-            bind:value={replaceText}
-            placeholder={tr('replace')}
-            type="text"
-          />
-          <button disabled={!editorEditable || findRanges.length === 0} type="button" onclick={replaceCurrentMatch}>{tr('replace')}</button>
-          <button disabled={!editorEditable || findRanges.length === 0} type="button" onclick={replaceAllMatches}>{tr('all')}</button>
-        </div>
-      {/if}
-    </div>
     </div>
   </section>
 
@@ -4547,7 +5059,10 @@
     aria-label={tr('documentWorkspace')}
   >
     {#if showWorkspaceSidebar}
-      <aside class="sidebar" aria-label={tr('documentStatistics')}>
+      <aside class="sidebar" aria-label={tr('writingTools')}>
+        <button type="button" class="icon-action close-sidebar" aria-label={tr('close')} onclick={closeSidebar}>
+          <ToolbarIcon name="close" />
+        </button>
         {#if navigationPanelOpen}
           <section class="navigation-panel" aria-label={tr('documentNavigation')}>
             <div class="sidebar-section-heading">
@@ -4581,12 +5096,12 @@
                   bind:this={findInput}
                   bind:value={findQuery}
                   onkeydown={handleFindInputKeydown}
-                  oninput={refreshFindState}
+                  oninput={() => queueMicrotask(refreshFindState)}
                   placeholder={tr('find')}
                   type="search"
                 />
                 <label class="check-row compact">
-                  <input bind:checked={findCaseSensitive} onchange={refreshFindState} type="checkbox" />
+                  <input bind:checked={findCaseSensitive} onchange={() => queueMicrotask(refreshFindState)} type="checkbox" />
                   {tr('case')}
                 </label>
                 <button disabled={findRanges.length === 0} type="button" onclick={findPrevious}>{tr('previous')}</button>
@@ -4727,6 +5242,7 @@
                 {tr('pageSize')}
                 <select
                   aria-label={tr('pageSize')}
+                  disabled={!editorEditable}
                   value={currentPageFormatId()}
                   onchange={(event) => updatePageFormat(event.currentTarget.value)}
                 >
@@ -4740,6 +5256,7 @@
                 {tr('margins')}
                 <select
                   aria-label={tr('margins')}
+                  disabled={!editorEditable}
                   value={currentMarginPresetId()}
                   onchange={(event) => updatePageMarginsPreset(event.currentTarget.value)}
                 >
@@ -4757,6 +5274,7 @@
                   aria-pressed={currentMarginPresetId() === preset.id}
                   class:active-filter={currentMarginPresetId() === preset.id}
                   type="button"
+                  disabled={!editorEditable}
                   onclick={() => updatePageMarginsPreset(preset.id)}
                 >
                   {tr(preset.labelKey)}
@@ -4771,6 +5289,7 @@
                   min="50"
                   max="500"
                   type="number"
+                  disabled={!editorEditable}
                   value={pageSetup.width_mm}
                   oninput={(event) => updatePageSetupField('width_mm', event.currentTarget.valueAsNumber)}
                 />
@@ -4781,6 +5300,7 @@
                   min="50"
                   max="500"
                   type="number"
+                  disabled={!editorEditable}
                   value={pageSetup.height_mm}
                   oninput={(event) => updatePageSetupField('height_mm', event.currentTarget.valueAsNumber)}
                 />
@@ -4791,6 +5311,7 @@
                   min="0"
                   max="100"
                   type="number"
+                  disabled={!editorEditable}
                   value={pageSetup.margin_top_mm}
                   oninput={(event) => updatePageSetupField('margin_top_mm', event.currentTarget.valueAsNumber)}
                 />
@@ -4801,6 +5322,7 @@
                   min="0"
                   max="100"
                   type="number"
+                  disabled={!editorEditable}
                   value={pageSetup.margin_right_mm}
                   oninput={(event) => updatePageSetupField('margin_right_mm', event.currentTarget.valueAsNumber)}
                 />
@@ -4811,6 +5333,7 @@
                   min="0"
                   max="100"
                   type="number"
+                  disabled={!editorEditable}
                   value={pageSetup.margin_bottom_mm}
                   oninput={(event) => updatePageSetupField('margin_bottom_mm', event.currentTarget.valueAsNumber)}
                 />
@@ -4821,6 +5344,7 @@
                   min="0"
                   max="100"
                   type="number"
+                  disabled={!editorEditable}
                   value={pageSetup.margin_left_mm}
                   oninput={(event) => updatePageSetupField('margin_left_mm', event.currentTarget.valueAsNumber)}
                 />
@@ -4828,13 +5352,13 @@
             </div>
 
             <div class="layout-action-row">
-              <button type="button" onclick={applyPageSetup}>{tr('applyPage')}</button>
+              <button disabled={!editorEditable} type="button" onclick={applyPageSetup}>{tr('applyPage')}</button>
               <button
-                disabled={!editorEditable || navigatorHeadings.length === 0}
+                disabled={!editorEditable}
                 type="button"
                 onclick={insertOrUpdateTableOfContents}
               >
-                {tr('insertOrUpdateTableOfContents')}
+                {tr(hasContents ? 'editContents' : 'tableOfContents')}
               </button>
             </div>
 
@@ -5152,7 +5676,7 @@
               >
                 <span>{tr('notes')}</span>
                 <strong>{noteSummaries.length}</strong>
-                <small>{tr('footnotes')}</small>
+                <small>{tr('footnotes')} · {tr('endnotes')}</small>
               </button>
             </div>
           </section>
@@ -5303,10 +5827,10 @@
                       <span class="comment-body">{comment.body}</span>
                     </button>
                     <div class="comment-actions">
-                      <button type="button" onclick={() => setCommentResolved(comment, !comment.resolved)}>
+                      <button disabled={!editorEditable} type="button" onclick={() => setCommentResolved(comment, !comment.resolved)}>
                         {comment.resolved ? tr('reopen') : tr('resolve')}
                       </button>
-                      <button type="button" onclick={() => deleteComment(comment)}>{tr('deleteComment')}</button>
+                      <button disabled={!editorEditable} type="button" onclick={() => deleteComment(comment)}>{tr('deleteComment')}</button>
                     </div>
                   </li>
                 {/each}
@@ -5328,8 +5852,10 @@
                 {#each noteSummaries as note}
                   <li>
                     <span class="note-heading">
-                      <span class="note-kind">{noteKindLabel(note)}</span>
-                      <span class="note-label">[{note.label}]</span>
+                      <span class="note-kind">{noteKindLabel(note)} <bdi class="note-label">[{note.label}]</bdi></span>
+                      <button type="button" class="note-edit" disabled={!editorEditable}
+                        aria-label={tr('editNote', { label: note.label })}
+                        onclick={() => void editNote(note)}>{tr('edit')}</button>
                     </span>
                     <span class="note-body">{note.body}</span>
                   </li>
@@ -5390,7 +5916,7 @@
                 <div class="spell-suggestions" aria-label={tr('spellingSuggestions')}>
                   {#if activeSpellIssue.suggestions && activeSpellIssue.suggestions.length > 0}
                     {#each activeSpellIssue.suggestions as suggestion}
-                      <button type="button" onclick={() => replaceSpellIssue(suggestion, activeSpellIssue)}>
+                      <button disabled={!editorEditable} type="button" onclick={() => replaceSpellIssue(suggestion, activeSpellIssue)}>
                         {suggestion}
                       </button>
                     {/each}
@@ -5422,33 +5948,7 @@
           </section>
         {/if}
 
-        {#if !settings.low_resource && fileState.recent_documents.length > 0}
-          <h2>{tr('recent')}</h2>
-          <ul class="action-list">
-            {#each fileState.recent_documents as recent}
-              <li>
-                <button type="button" onclick={() => openRecentDocument(recent.token)}>
-                  {recent.label}{recent.is_current ? ' *' : ''}
-                </button>
-              </li>
-            {/each}
-          </ul>
-        {/if}
-
-        {#if fileState.recovery_documents.length > 0}
-          <h2>{tr('recovery')}</h2>
-          <ul class="action-list">
-            {#each fileState.recovery_documents as recovery}
-              <li>
-                <span>{recovery.label}</span>
-                <button type="button" onclick={() => recoverDocument(recovery.token)}>{tr('recover')}</button>
-                <button type="button" onclick={() => discardRecovery(recovery.token)}>{tr('discard')}</button>
-              </li>
-            {/each}
-          </ul>
-        {/if}
-
-        {#if projectionWarnings.length > 0}
+        {#if warningsOpen && projectionWarnings.length > 0}
           <h2>{tr('projection')}</h2>
           <ul>
             {#each projectionWarnings as warning}
@@ -5470,22 +5970,23 @@
       <div class="start-surface">
         <section class="start-primary" aria-label={tr('documentActions')}>
           <div class="start-heading">
-            <span>900Word</span>
-            <h2>{tr('startCenter')}</h2>
+            <h2>{tr('newFile')}</h2>
           </div>
           <div class="start-action-grid">
             <button class="start-action primary-start-action" type="button" onclick={() => newDocument()}>
-              <span class="start-action-icon glyph-new" aria-hidden="true"></span>
+              <ToolbarIcon name="new" />
               <span>{tr('blankDocument')}</span>
             </button>
             <button class="start-action" type="button" onclick={openDocumentWithDialog}>
-              <span class="start-action-icon glyph-open" aria-hidden="true"></span>
+              <ToolbarIcon name="open" />
               <span>{tr('open')}</span>
             </button>
-            <button class="start-action" type="button" onclick={() => selectView('editor')}>
-              <span class="start-action-icon glyph-editor" aria-hidden="true"></span>
-              <span>{tr('editor')}</span>
-            </button>
+            {#if fileState.has_current_path || fileState.dirty || editorHasStarted}
+              <button class="start-action" type="button" onclick={() => { selectView('editor'); void tick().then(() => view?.focus()); }}>
+                <ToolbarIcon name="write" />
+                <span>{tr('resumeDocument')}</span>
+              </button>
+            {/if}
           </div>
           <div class="start-document-setup" role="group" aria-label={tr('pageSetup')}>
             <div class="start-section-heading start-setup-heading">
@@ -5563,6 +6064,29 @@
             <h3>{tr('templateGallery')}</h3>
             <span>{templates.length}</span>
           </div>
+          <details class="template-library">
+            <summary>{tr('manageTemplates')}</summary>
+            <div class="tool-group template-tools" role="group" aria-label={tr('templates')}>
+              <select aria-label={tr('templates')} bind:value={selectedTemplateId}>
+                {#each templates as template}
+                  <option value={template.id}>{template.name}</option>
+                {/each}
+              </select>
+              <button type="button" onclick={() => newDocumentFromTemplate()}>{tr('useTemplate')}</button>
+              <input
+                aria-label={tr('templateName')}
+                bind:value={userTemplateName}
+                maxlength="64"
+                placeholder={tr('templateName')}
+                type="text"
+              />
+              <button disabled={!canSaveUserTemplate} type="button" onclick={saveCurrentDocumentAsTemplate}>{tr('saveTemplate')}</button>
+              <button disabled={!selectedTemplate?.deletable} type="button" onclick={deleteSelectedUserTemplate}>{tr('deleteTemplate')}</button>
+              {#if selectedTemplate}
+                <span class="template-detail">{selectedTemplate.source} - {selectedTemplate.description}</span>
+              {/if}
+            </div>
+          </details>
           <div class="template-gallery" role="list">
             {#each templateCards as card (card.template.id)}
               <article
@@ -5570,7 +6094,7 @@
                 class={`template-card template-kind-${card.metadata.previewKind} template-tone-${card.metadata.tone}`}
                 role="listitem"
               >
-                <button type="button" onclick={() => newDocumentFromTemplateId(card.template.id)}>
+                <button type="button" onclick={() => newDocumentFromTemplate(card.template.id)}>
                   <span class="template-preview" aria-hidden="true">
                     <span class="template-preview-paper">
                       <span class="template-preview-title" style={`--line-width: ${card.metadata.titleWidthPercent}%`}></span>
@@ -5629,7 +6153,7 @@
       tabindex={activeView === 'editor' ? 0 : -1}
     >
       <div
-        bind:clientWidth={editorViewportWidth}
+        use:observeViewportWidth
         class:rulers-enabled={showRulers}
         class="editor-viewport"
         style={editorSurfaceStyle}
@@ -5641,8 +6165,10 @@
           {/if}
           <div
             bind:this={editorHost}
-            class:empty-document={!editorHasStarted && editorIsEmpty}
+            use:contentsNavigation
+            class:empty-document={editorEditable && !editorHasStarted && editorIsEmpty}
             class="editor-host"
+            style:--page-break-label={JSON.stringify(tr('pageBreak'))}
             data-placeholder={tr('startWriting')}
           ></div>
         </div>
@@ -5657,7 +6183,7 @@
           <div class="spell-popover-title">{spellPopover.issue.word}</div>
           {#if spellPopover.issue.suggestions && spellPopover.issue.suggestions.length > 0}
             {#each spellPopover.issue.suggestions as suggestion}
-              <button type="button" onclick={() => replaceSpellIssue(suggestion)}>{suggestion}</button>
+              <button disabled={!editorEditable} type="button" onclick={() => replaceSpellIssue(suggestion)}>{suggestion}</button>
             {/each}
           {:else}
             <span class="spell-muted">{tr('noSuggestions')}</span>
@@ -6110,6 +6636,7 @@
                     class:active-preset={currentPageFormatId() === format.id}
                     class="page-format-preset"
                     type="button"
+                    disabled={!editorEditable}
                     onclick={() => updatePageFormat(format.id)}
                   >
                     <span class="preset-page-icon" style={pageFormatPreviewStyle(format)} aria-hidden="true">
@@ -6135,6 +6662,7 @@
                     class:active-preset={currentMarginPresetId() === preset.id}
                     class="margin-preset"
                     type="button"
+                    disabled={!editorEditable}
                     onclick={() => updatePageMarginsPreset(preset.id)}
                   >
                     <span class={`margin-preset-icon margin-preset-${preset.id}`} aria-hidden="true">
@@ -6156,6 +6684,7 @@
                 min="50"
                 max="500"
                 type="number"
+                disabled={!editorEditable}
                 value={pageSetup.width_mm}
                 oninput={(event) => updatePageSetupField('width_mm', event.currentTarget.valueAsNumber)}
               />
@@ -6166,6 +6695,7 @@
                 min="50"
                 max="500"
                 type="number"
+                disabled={!editorEditable}
                 value={pageSetup.height_mm}
                 oninput={(event) => updatePageSetupField('height_mm', event.currentTarget.valueAsNumber)}
               />
@@ -6176,6 +6706,7 @@
                 min="0"
                 max="100"
                 type="number"
+                disabled={!editorEditable}
                 value={pageSetup.margin_top_mm}
                 oninput={(event) => updatePageSetupField('margin_top_mm', event.currentTarget.valueAsNumber)}
               />
@@ -6186,6 +6717,7 @@
                 min="0"
                 max="100"
                 type="number"
+                disabled={!editorEditable}
                 value={pageSetup.margin_right_mm}
                 oninput={(event) => updatePageSetupField('margin_right_mm', event.currentTarget.valueAsNumber)}
               />
@@ -6196,6 +6728,7 @@
                 min="0"
                 max="100"
                 type="number"
+                disabled={!editorEditable}
                 value={pageSetup.margin_bottom_mm}
                 oninput={(event) => updatePageSetupField('margin_bottom_mm', event.currentTarget.valueAsNumber)}
               />
@@ -6206,80 +6739,61 @@
                 min="0"
                 max="100"
                 type="number"
+                disabled={!editorEditable}
                 value={pageSetup.margin_left_mm}
                 oninput={(event) => updatePageSetupField('margin_left_mm', event.currentTarget.valueAsNumber)}
               />
             </label>
-            <button type="button" onclick={applyPageSetup}>{tr('applyPage')}</button>
+            <button disabled={!editorEditable} type="button" onclick={applyPageSetup}>{tr('applyPage')}</button>
           </div>
         </section>
 
         <section class="settings-group" aria-labelledby="page-regions-heading">
           <h3 id="page-regions-heading">{tr('headersFooters')}</h3>
-          <label class="check-row">
-            <input bind:checked={differentFirstPage} disabled={pageRegionsReadOnly()} type="checkbox" />
-            {tr('differentFirstPage')}
-          </label>
-          <div class="page-regions-grid">
-            <label>
-              {tr('header')}
-              <textarea
-                bind:value={headerText}
-                disabled={pageRegionsReadOnly()}
-                rows="2"
-              ></textarea>
+          <div class="page-region-options">
+            <label class="check-row">
+              <input bind:checked={pageRegionDraft.differentFirstPage} disabled={!editorEditable || pageRegionsReadOnly()} type="checkbox" />
+              {tr('differentFirstPage')}
             </label>
-            <div class="field-button-row" role="group" aria-label={tr('headerFields')}>
-              <button disabled={pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('header', 'page_number')}>{tr('pageNumber')}</button>
-              <button disabled={pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('header', 'page_count')}>{tr('pageCount')}</button>
-              <button disabled={pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('header', 'date')}>{tr('dateField')}</button>
-            </div>
-
-            <label>
-              {tr('footer')}
-              <textarea
-                bind:value={footerText}
-                disabled={pageRegionsReadOnly()}
-                rows="2"
-              ></textarea>
+            <label class="check-row">
+              <input id="different-even-pages" bind:checked={pageRegionDraft.differentEvenPages} disabled={!editorEditable || pageRegionsReadOnly()} type="checkbox" />
+              {tr('differentEvenPages')}
             </label>
-            <div class="field-button-row" role="group" aria-label={tr('footerFields')}>
-              <button disabled={pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('footer', 'page_number')}>{tr('pageNumber')}</button>
-              <button disabled={pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('footer', 'page_count')}>{tr('pageCount')}</button>
-              <button disabled={pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('footer', 'date')}>{tr('dateField')}</button>
-            </div>
-
-            {#if differentFirstPage}
-              <label>
-                {tr('firstHeader')}
-                <textarea
-                  bind:value={firstHeaderText}
-                  disabled={pageRegionsReadOnly()}
-                  rows="2"
-                ></textarea>
-              </label>
-              <div class="field-button-row" role="group" aria-label={tr('firstHeaderFields')}>
-                <button disabled={pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('first_header', 'page_number')}>{tr('pageNumber')}</button>
-                <button disabled={pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('first_header', 'page_count')}>{tr('pageCount')}</button>
-                <button disabled={pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('first_header', 'date')}>{tr('dateField')}</button>
-              </div>
-
-              <label>
-                {tr('firstFooter')}
-                <textarea
-                  bind:value={firstFooterText}
-                  disabled={pageRegionsReadOnly()}
-                  rows="2"
-                ></textarea>
-              </label>
-              <div class="field-button-row" role="group" aria-label={tr('firstFooterFields')}>
-                <button disabled={pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('first_footer', 'page_number')}>{tr('pageNumber')}</button>
-                <button disabled={pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('first_footer', 'page_count')}>{tr('pageCount')}</button>
-                <button disabled={pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken('first_footer', 'date')}>{tr('dateField')}</button>
-              </div>
-            {/if}
+            <label class="page-region-date-format">
+              {tr('dateFieldFormat')}
+              <select id="page-region-date-format" bind:value={datePageField} disabled={!editorEditable || pageRegionsReadOnly()}>
+                <option value="date">{tr('dateFieldDefault')}</option>
+                {#each formattedDateFields as { field, pattern } (field)}
+                  <option value={field} dir="ltr">{pattern}</option>
+                {/each}
+              </select>
+            </label>
           </div>
-          <button disabled={pageRegionsReadOnly()} type="button" onclick={applyPageRegions}>{tr('applyHeadersFooters')}</button>
+          <div class="page-regions-grid page-region-editor-grid">
+            {#each pageRegionKinds as region (region)}
+              {#if (!region.startsWith('first_') || pageRegionDraft.differentFirstPage) &&
+                (!region.startsWith('even_') || pageRegionDraft.differentEvenPages)}
+                {@const labels = pageRegionLabels[region]}
+                <div class="page-region-editor">
+                  <label>
+                    {tr(labels.text)}
+                    <textarea
+                      id={labels.id}
+                      bind:value={pageRegionDraft.text[region]}
+                      disabled={!editorEditable || pageRegionsReadOnly()}
+                      rows="2"
+                    ></textarea>
+                  </label>
+                  <div class="field-button-row" role="group" aria-label={tr(labels.fields)}>
+                    <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken(region, 'page_number')}>{tr('pageNumber')}</button>
+                    <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken(region, 'page_count')}>{tr('pageCount')}</button>
+                    <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={() => insertPageFieldToken(region, datePageField)}>{tr('dateField')}</button>
+                  </div>
+                </div>
+              {/if}
+            {/each}
+          </div>
+          <button disabled={!editorEditable || pageRegionsReadOnly()} type="button" onclick={applyPageRegions}>{tr('applyHeadersFooters')}</button>
         </section>
 
         <section class="settings-group" aria-labelledby="dictionary-manager-heading">
@@ -6486,7 +7000,7 @@
       <div class="form-surface">
         <h2>900Word</h2>
         <dl>
-          <div><dt>{tr('version')}</dt><dd>0.1.0</dd></div>
+          <div><dt>{tr('version')}</dt><dd>{appVersion}</dd></div>
           <div><dt>{tr('license')}</dt><dd>GPL-3.0-or-later</dd></div>
           <div><dt>{tr('documentFormat')}</dt><dd>OpenDocument Text</dd></div>
           <div><dt>{tr('telemetry')}</dt><dd>{tr('off')}</dd></div>
@@ -6495,12 +7009,7 @@
     </div>
   </section>
 
-  <footer class="bottom-toolbar" aria-label={tr('documentStatistics')}>
-    <div class="bottom-group">
-      <span class="bottom-label">{tr('file')}</span>
-      <span>{tr('saved')}: <strong>{fileState.has_current_path ? tr('yes') : tr('no')}</strong></span>
-      <span>{tr('dirty')}: <strong>{fileState.dirty ? tr('yes') : tr('no')}</strong></span>
-    </div>
+  <footer class:hidden-view={activeView !== 'editor'} class="bottom-toolbar" aria-label={tr('documentStatistics')}>
     <div class="bottom-group">
       <button
         aria-expanded={statsPanelOpen}
@@ -6519,8 +7028,16 @@
         {tr('documentInspector')}
       </button>
       <span>{tr('words')}: <strong>{expandedStats.wordCount}</strong></span>
-      <span>{tr('selectionWords')}: <strong>{expandedStats.selectionWordCount}</strong></span>
-      <span>{tr('estimatedPages')}: <strong>{expandedStats.estimatedPageCount}</strong></span>
+      {#if expandedStats.selectionWordCount}
+        <span>{tr('selectionWords')}: <strong>{expandedStats.selectionWordCount}</strong></span>
+      {/if}
+      {#if projectionWarnings.length}
+        <button class="bottom-action warning-toggle" aria-expanded={warningsOpen} type="button"
+          onclick={() => (warningsOpen = !warningsOpen)}>{tr('warningDetails')} ({projectionWarnings.length})</button>
+      {/if}
+      {#if expandedStats.estimatedPageCount > 0}
+        <span class="page-estimate">{tr('estimatedPages')}: <strong>{expandedStats.estimatedPageCount}</strong></span>
+      {/if}
       {#if inspectorPanelOpen}
         <div class="status-panel inspector-panel" role="dialog" aria-label={tr('documentInspector')}>
           <div class="status-panel-heading">
@@ -6590,7 +7107,7 @@
       {/if}
     </div>
     <div class="bottom-group">
-      <span class="bottom-label">{tr('spelling')}</span>
+
       <button
         aria-expanded={spellingPanelOpen}
         class="bottom-action"
@@ -6600,21 +7117,64 @@
         {tr('languageTools')}
       </button>
       <button class="bottom-action" type="button" onclick={runSpellingPanelCheck}>{tr('checkSpelling')}</button>
+      {#if spellIssueRanges.length > 0}
       <button
         class="bottom-action"
-        disabled={spellIssueRanges.length === 0}
         type="button"
         onclick={clearSpellingPanel}
       >
         {tr('clearSpelling')}
       </button>
-      {#if spellIssues.length === 0}
-        <span>{tr('noIssues')}</span>
-      {:else}
+
         <span>{tr('spellIssueCount', { count: spellIssues.length })}</span>
       {/if}
     </div>
   </footer>
 
-  <iframe bind:this={printFrame} class="print-frame" title={tr('printFrame')} sandbox="allow-same-origin"></iframe>
 </main>
+
+<ContentsDialog bind:this={contentsDialog} locale={settings.ui_locale}
+  large={settings.large_toolbar} contrast={settings.high_contrast} />
+<PasteDialog bind:this={pasteDialog} locale={settings.ui_locale} shortcut={pasteShortcut}
+  large={settings.large_toolbar} contrast={settings.high_contrast} />
+<HistoryDialog bind:this={historyDialog} locale={settings.ui_locale}
+  large={settings.large_toolbar} contrast={settings.high_contrast} />
+<NoteDialog bind:this={noteDialog} locale={settings.ui_locale} limit={maxNoteBodyChars}
+  large={settings.large_toolbar} contrast={settings.high_contrast} />
+
+<div bind:this={printHost} aria-hidden="true"></div>
+
+<dialog lang={settings.ui_locale} dir={uiDirection}
+  bind:this={draftDialog}
+  class="draft-dialog"
+  aria-labelledby="draft-decision-title"
+  aria-describedby="draft-decision-description"
+  onclose={finishDraftDecision}
+  onkeydown={navigateDecision}
+>
+  <h2 id="draft-decision-title">{tr('draftDecisionTitle')}</h2>
+  <p id="draft-decision-description">{tr('draftDecisionDescription')}</p>
+  <form method="dialog">
+    <button value="cancel">{tr('draftDecisionCancel')}</button>
+    <button value="discard">{tr('discard')}</button>
+    <button value="save">{tr('save')}</button>
+  </form>
+</dialog>
+
+<dialog lang={settings.ui_locale} dir={uiDirection} bind:this={sharingDialog} class="sharing-dialog" onkeydown={navigateDecision} aria-labelledby="share-title" aria-describedby="share-note">
+  <form method="dialog">
+    {#if sharingDialogContent.kind === 'pdf'}
+      <h2 id="share-title">{tr('pdfReview')}</h2>
+      <p id="share-note">{sharingDialogContent.warning}</p>
+      <div><button type="submit" value="cancel">{tr('close')}</button></div>
+    {:else}
+      {@const onlyDeletions = sharingDialogContent.warning === 'pendingDeletions'}
+      <h2 id="share-title">{tr(onlyDeletions ? 'shareReview' : 'docxShareReview')}</h2>
+      <p id="share-note">{tr(sharingDialogContent.warning)}</p>
+      <div>
+        <button type="submit" value="cancel">{tr('cancelShare')}</button>
+        <button type="submit" value="continue">{tr(onlyDeletions ? 'shareAnyway' : 'continueDocxExport')}</button>
+      </div>
+    {/if}
+  </form>
+</dialog>

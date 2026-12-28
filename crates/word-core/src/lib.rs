@@ -1,8 +1,51 @@
-use chrono::{DateTime, Utc};
+use jiff::{civil::Date, tz::Offset, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    OnceLock,
+};
 use thiserror::Error;
+use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
+
+mod tracked_paragraphs;
+
+/// Reads the dimensions from a JPEG frame header before the first scan.
+pub fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut remaining = bytes.strip_prefix(&[0xFF, 0xD8])?;
+    loop {
+        remaining = remaining.strip_prefix(&[0xFF])?;
+        // A marker may be preceded by any number of FF fill bytes.
+        while let Some(rest) = remaining.strip_prefix(&[0xFF]) {
+            remaining = rest;
+        }
+        let (&marker, rest) = remaining.split_first()?;
+        remaining = rest;
+        match marker {
+            0x00 | 0xD8..=0xDA => return None,
+            0x01 | 0xD0..=0xD7 => continue,
+            _ => {}
+        }
+        let length = usize::from(u16::from_be_bytes(remaining.first_chunk::<2>().copied()?));
+        if length < 2 {
+            return None;
+        }
+        let segment = remaining.get(..length)?;
+        if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
+            let &[_, _, _, y_high, y_low, x_high, x_low, components, ..] = segment else {
+                return None;
+            };
+            if components == 0 || length != 8 + 3 * usize::from(components) {
+                return None;
+            }
+            let width = u32::from(u16::from_be_bytes([x_high, x_low]));
+            let height = u32::from(u16::from_be_bytes([y_high, y_low]));
+            return (width != 0 && height != 0).then_some((width, height));
+        }
+        remaining = &remaining[length..];
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Document {
@@ -55,7 +98,7 @@ impl Document {
             }
         }
 
-        let word_count = text.split_whitespace().count();
+        let word_count = count_words(&text);
         let character_count = text.chars().filter(|ch| !ch.is_control()).count();
 
         DocumentStats {
@@ -82,8 +125,95 @@ impl Document {
     }
 
     pub fn apply_command(&mut self, command: DocumentCommand) -> Result<(), DocumentError> {
+        if matches!(
+            command,
+            DocumentCommand::InsertBlock { .. }
+                | DocumentCommand::ReplaceBlock { .. }
+                | DocumentCommand::DeleteBlock { .. }
+                | DocumentCommand::InsertOrUpdateTableOfContents { .. }
+                | DocumentCommand::InsertNote { .. }
+                | DocumentCommand::UpdatePageRegion { .. }
+        ) {
+            self.apply_commands(vec![command]).map(|_| ())
+        } else {
+            self.apply_command_batch([command])
+        }
+    }
+
+    /// Validate the identities and positions of recorded paragraph boundary pairs.
+    pub fn validate_tracked_paragraph_boundaries(&self) -> Result<(), DocumentError> {
+        if self.sections.iter().any(|section| {
+            section.page_regions.all().iter().any(|region| {
+                region.blocks.iter().any(|block| {
+                    let PageRegionBlock::Paragraph(paragraph) = block;
+                    tracked_paragraphs::has_boundary_inline(&paragraph.inlines)
+                })
+            })
+        }) {
+            return Err(DocumentError::InvalidTrackedParagraphBreak {
+                reason: "the marker is outside a top-level paragraph",
+            });
+        }
+        tracked_paragraphs::plan_joins(&self.sections, None, TrackedChangeResolution::Accept)
+            .map(|_| ())
+    }
+
+    /// Applies a logical edit atomically, returning whether it changed the document.
+    pub fn apply_commands(
+        &mut self,
+        commands: Vec<DocumentCommand>,
+    ) -> Result<bool, DocumentError> {
+        let Some(candidate) = self.stage_commands(commands)? else {
+            return Ok(false);
+        };
+        *self = candidate;
+        Ok(true)
+    }
+
+    fn stage_commands(
+        &self,
+        commands: Vec<DocumentCommand>,
+    ) -> Result<Option<Self>, DocumentError> {
+        if commands.is_empty() {
+            return Ok(None);
+        }
+        let mut candidate = self.clone();
+        candidate.apply_command_batch(commands)?;
+        // A single editor batch can create or relocate both sides of a break.
+        // Check the completed document before committing it to the undo stack.
+        candidate.validate_tracked_paragraph_boundaries()?;
+        candidate.meta.modified_at = self.meta.modified_at;
+        if candidate == *self {
+            return Ok(None);
+        }
+        candidate.touch();
+        Ok(Some(candidate))
+    }
+
+    fn apply_command_batch(
+        &mut self,
+        commands: impl IntoIterator<Item = DocumentCommand>,
+    ) -> Result<(), DocumentError> {
+        // A later command in the same edit may restore an anchor removed earlier.
+        let mut prune_references = false;
+        for command in commands {
+            self.apply_unpruned_command(command, &mut prune_references)?;
+        }
+        if prune_references {
+            self.prune_unanchored_comments();
+            self.prune_unreferenced_notes();
+        }
+        Ok(())
+    }
+
+    fn apply_unpruned_command(
+        &mut self,
+        command: DocumentCommand,
+        prune_references: &mut bool,
+    ) -> Result<(), DocumentError> {
         match command {
             DocumentCommand::UpdateTitle { title } => {
+                let title = sanitize_model_text(&title);
                 validate_non_empty("title", &title)?;
                 self.meta.title = title;
                 self.touch();
@@ -102,9 +232,9 @@ impl Document {
                     return Err(DocumentError::BlockOutOfBounds { block_index });
                 }
                 normalize_comment_anchors_in_block(&mut block, 0);
+                sanitize_block_model_text(&mut block, 0);
                 section.blocks.insert(block_index, block);
-                self.prune_unanchored_comments();
-                self.prune_unreferenced_notes();
+                *prune_references = true;
                 self.touch();
                 Ok(())
             }
@@ -122,9 +252,9 @@ impl Document {
                     .get_mut(block_index)
                     .ok_or(DocumentError::BlockOutOfBounds { block_index })?;
                 normalize_comment_anchors_in_block(&mut block, 0);
+                sanitize_block_model_text(&mut block, 0);
                 *slot = block;
-                self.prune_unanchored_comments();
-                self.prune_unreferenced_notes();
+                *prune_references = true;
                 self.touch();
                 Ok(())
             }
@@ -140,8 +270,7 @@ impl Document {
                     return Err(DocumentError::BlockOutOfBounds { block_index });
                 }
                 section.blocks.remove(block_index);
-                self.prune_unanchored_comments();
-                self.prune_unreferenced_notes();
+                *prune_references = true;
                 self.touch();
                 Ok(())
             }
@@ -157,10 +286,17 @@ impl Document {
                 if block_index > section.blocks.len() {
                     return Err(DocumentError::BlockOutOfBounds { block_index });
                 }
-                let existing_index = section
-                    .blocks
-                    .iter()
-                    .position(|block| matches!(block, Block::TableOfContents(_)));
+                let existing_index = if matches!(
+                    section.blocks.get(block_index),
+                    Some(Block::TableOfContents(_))
+                ) {
+                    Some(block_index)
+                } else {
+                    section
+                        .blocks
+                        .iter()
+                        .position(|block| matches!(block, Block::TableOfContents(_)))
+                };
                 let existing_title =
                     existing_index.and_then(|index| match &section.blocks[index] {
                         Block::TableOfContents(table_of_contents) => {
@@ -182,6 +318,34 @@ impl Document {
                 self.touch();
                 Ok(())
             }
+            DocumentCommand::UpdateTableOfContents {
+                section_index,
+                block_index,
+                title,
+                entries,
+            } => {
+                let used_bookmark_ids = collect_safe_bookmark_id_counts(&self.sections);
+                let section = self
+                    .sections
+                    .get_mut(section_index)
+                    .ok_or(DocumentError::SectionOutOfBounds { section_index })?;
+                edit_table_of_contents(section, block_index, title, entries, &used_bookmark_ids)?;
+                self.touch();
+                Ok(())
+            }
+            DocumentCommand::RemoveTableOfContents {
+                section_index,
+                block_index,
+            } => {
+                let section = self
+                    .sections
+                    .get_mut(section_index)
+                    .ok_or(DocumentError::SectionOutOfBounds { section_index })?;
+                require_table_of_contents(section, block_index)?;
+                section.blocks.remove(block_index);
+                self.touch();
+                Ok(())
+            }
             DocumentCommand::UpdatePageSetup {
                 section_index,
                 page,
@@ -198,8 +362,11 @@ impl Document {
             DocumentCommand::UpdatePageRegion {
                 section_index,
                 region,
-                blocks,
+                mut blocks,
             } => {
+                for block in &mut blocks {
+                    sanitize_page_region_block_model_text(block);
+                }
                 let section = self
                     .sections
                     .get_mut(section_index)
@@ -224,6 +391,18 @@ impl Document {
                 self.touch();
                 Ok(())
             }
+            DocumentCommand::SetDifferentEvenPages {
+                section_index,
+                enabled,
+            } => {
+                let section = self
+                    .sections
+                    .get_mut(section_index)
+                    .ok_or(DocumentError::SectionOutOfBounds { section_index })?;
+                section.page_regions.different_even_pages = enabled;
+                self.touch();
+                Ok(())
+            }
             DocumentCommand::UpdateStyle { style } => self.register_style(style),
             DocumentCommand::SetTrackChangesRecording { enabled } => {
                 self.track_changes.recording = enabled;
@@ -231,19 +410,25 @@ impl Document {
                 Ok(())
             }
             DocumentCommand::AcceptTrackedChange { id } => {
-                self.resolve_tracked_change(&id, TrackedChangeResolution::Accept)
+                self.resolve_tracked_change(&id, TrackedChangeResolution::Accept)?;
+                *prune_references = true;
+                Ok(())
             }
             DocumentCommand::RejectTrackedChange { id } => {
-                self.resolve_tracked_change(&id, TrackedChangeResolution::Reject)
+                self.resolve_tracked_change(&id, TrackedChangeResolution::Reject)?;
+                *prune_references = true;
+                Ok(())
             }
             DocumentCommand::AcceptAllTrackedChanges => {
-                if self.resolve_all_tracked_changes(TrackedChangeResolution::Accept) {
+                if self.resolve_tracked_changes(None, TrackedChangeResolution::Accept)? {
+                    *prune_references = true;
                     self.touch();
                 }
                 Ok(())
             }
             DocumentCommand::RejectAllTrackedChanges => {
-                if self.resolve_all_tracked_changes(TrackedChangeResolution::Reject) {
+                if self.resolve_tracked_changes(None, TrackedChangeResolution::Reject)? {
+                    *prune_references = true;
                     self.touch();
                 }
                 Ok(())
@@ -264,9 +449,9 @@ impl Document {
                 if self.notes.len() >= MAX_NOTES {
                     return Err(DocumentError::TooManyNotes { max: MAX_NOTES });
                 }
-                let body = validate_note_body(&body)?;
+                let body = validate_note_body(&sanitize_model_text(&body))?;
                 let label = match label {
-                    Some(label) => validate_note_label(&label)?,
+                    Some(label) => validate_note_label(&sanitize_model_text(&label))?,
                     None => self.next_note_label(kind),
                 };
                 self.insert_note_reference(
@@ -294,14 +479,14 @@ impl Document {
                 if !note_is_referenced_with_kind(&self.sections, &id, kind) {
                     return Err(DocumentError::NoteNotReferenced { id });
                 }
-                let body = validate_note_body(&body)?;
+                let body = validate_note_body(&sanitize_model_text(&body))?;
                 self.notes.insert(id.clone(), Note { id, kind, body });
                 self.touch();
                 Ok(())
             }
             DocumentCommand::UpdateNote { id, body } => {
                 let id = validate_note_id(&id)?;
-                let body = validate_note_body(&body)?;
+                let body = validate_note_body(&sanitize_model_text(&body))?;
                 let note = self
                     .notes
                     .get_mut(&id)
@@ -324,12 +509,13 @@ impl Document {
                 if self.comments.contains_key(&id) {
                     return Err(DocumentError::CommentAlreadyExists { id });
                 }
-                let body = validate_comment_body(&body)?;
+                let body = validate_comment_body(&sanitize_model_text(&body))?;
+                let author = author.map(|value| sanitize_model_text(&value));
                 let author = normalize_comment_author(author.as_deref())?;
                 if !collect_comment_anchor_ids(&self.sections).contains(&id) {
                     return Err(DocumentError::CommentNotAnchored { id });
                 }
-                let now = Utc::now();
+                let now = Timestamp::now();
                 self.comments.insert(
                     id.clone(),
                     CommentThread {
@@ -351,7 +537,7 @@ impl Document {
                     .get_mut(&id)
                     .ok_or_else(|| DocumentError::CommentNotFound { id: id.clone() })?;
                 comment.resolved = resolved;
-                comment.updated_at = Utc::now();
+                comment.updated_at = Timestamp::now();
                 self.touch();
                 Ok(())
             }
@@ -373,33 +559,29 @@ impl Document {
         resolution: TrackedChangeResolution,
     ) -> Result<(), DocumentError> {
         let id = validate_tracked_change_id(id)?;
-        let mut changed = false;
-        for section in &mut self.sections {
-            changed |= resolve_tracked_change_in_blocks(&mut section.blocks, &id, resolution, 0);
-        }
-        if !changed {
+        if !self.resolve_tracked_changes(Some(&id), resolution)? {
             return Err(DocumentError::TrackedChangeNotFound { id });
         }
-        self.prune_unanchored_comments();
-        self.prune_unreferenced_notes();
         self.touch();
         Ok(())
     }
 
-    fn resolve_all_tracked_changes(&mut self, resolution: TrackedChangeResolution) -> bool {
+    fn resolve_tracked_changes(
+        &mut self,
+        id: Option<&str>,
+        resolution: TrackedChangeResolution,
+    ) -> Result<bool, DocumentError> {
+        let joins = tracked_paragraphs::plan_joins(&self.sections, id, resolution)?;
         let mut changed = false;
-        for section in &mut self.sections {
-            changed |= resolve_all_tracked_changes_in_blocks(&mut section.blocks, resolution, 0);
+        for (section, joins) in self.sections.iter_mut().zip(joins) {
+            changed |= resolve_tracked_changes_in_blocks(&mut section.blocks, id, resolution, 0);
+            tracked_paragraphs::join_paragraphs(&mut section.blocks, joins);
         }
-        if changed {
-            self.prune_unanchored_comments();
-            self.prune_unreferenced_notes();
-        }
-        changed
+        Ok(changed)
     }
 
     fn touch(&mut self) {
-        self.meta.modified_at = Utc::now();
+        self.meta.modified_at = Timestamp::now();
     }
 
     fn remove_comment_anchors(&mut self, comment_id: &str) {
@@ -481,14 +663,14 @@ pub struct DocumentMeta {
     pub title: String,
     pub subject: Option<String>,
     pub keywords: Vec<String>,
-    pub created_at: DateTime<Utc>,
-    pub modified_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub modified_at: Timestamp,
     pub generator: String,
 }
 
 impl DocumentMeta {
     pub fn new(title: impl Into<String>) -> Self {
-        let now = Utc::now();
+        let now = Timestamp::now();
         Self {
             title: title.into(),
             subject: None,
@@ -497,6 +679,10 @@ impl DocumentMeta {
             modified_at: now,
             generator: "900Word".to_string(),
         }
+    }
+
+    pub fn modified_date(&self) -> Date {
+        Offset::UTC.to_datetime(self.modified_at).date()
     }
 }
 
@@ -531,8 +717,8 @@ pub struct CommentThread {
     pub id: String,
     pub author: String,
     pub body: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
     #[serde(default, skip_serializing_if = "is_false")]
     pub resolved: bool,
 }
@@ -563,7 +749,7 @@ pub struct TrackedChange {
     pub id: String,
     pub kind: TrackedChangeKind,
     pub author: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -571,6 +757,18 @@ pub struct TrackedChange {
 pub enum TrackedChangeKind {
     Insertion,
     Deletion,
+    /// One side of a paragraph boundary added by an insertion revision.
+    ParagraphBreak {
+        ordinal: u16,
+        side: ParagraphBreakSide,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParagraphBreakSide {
+    Before,
+    After,
 }
 
 impl TrackedChange {
@@ -579,7 +777,7 @@ impl TrackedChange {
             id: format!("chg-{}", Uuid::new_v4().simple()),
             kind,
             author: DEFAULT_TRACKED_CHANGE_AUTHOR.to_string(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         }
     }
 }
@@ -678,6 +876,12 @@ pub struct PageRegions {
     pub first_footer: PageRegion,
     #[serde(default, skip_serializing_if = "is_false")]
     pub different_first_page: bool,
+    #[serde(default, skip_serializing_if = "PageRegion::is_default")]
+    pub even_header: PageRegion,
+    #[serde(default, skip_serializing_if = "PageRegion::is_default")]
+    pub even_footer: PageRegion,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub different_even_pages: bool,
 }
 
 impl PageRegions {
@@ -691,6 +895,8 @@ impl PageRegions {
             PageRegionKind::Footer => &self.footer,
             PageRegionKind::FirstHeader => &self.first_header,
             PageRegionKind::FirstFooter => &self.first_footer,
+            PageRegionKind::EvenHeader => &self.even_header,
+            PageRegionKind::EvenFooter => &self.even_footer,
         }
     }
 
@@ -700,29 +906,28 @@ impl PageRegions {
             PageRegionKind::Footer => &mut self.footer,
             PageRegionKind::FirstHeader => &mut self.first_header,
             PageRegionKind::FirstFooter => &mut self.first_footer,
+            PageRegionKind::EvenHeader => &mut self.even_header,
+            PageRegionKind::EvenFooter => &mut self.even_footer,
         }
     }
 
-    pub fn has_content(&self) -> bool {
+    fn all(&self) -> [&PageRegion; 6] {
         [
             self.header(),
             self.footer(),
             self.first_header(),
             self.first_footer(),
+            self.even_header(),
+            self.even_footer(),
         ]
-        .iter()
-        .any(|region| region.has_content())
+    }
+
+    pub fn has_content(&self) -> bool {
+        self.all().into_iter().any(PageRegion::has_content)
     }
 
     pub fn has_read_only_content(&self) -> bool {
-        [
-            self.header(),
-            self.footer(),
-            self.first_header(),
-            self.first_footer(),
-        ]
-        .iter()
-        .any(|region| region.read_only)
+        self.all().into_iter().any(|region| region.read_only)
     }
 
     pub fn header(&self) -> &PageRegion {
@@ -739,6 +944,30 @@ impl PageRegions {
 
     pub fn first_footer(&self) -> &PageRegion {
         &self.first_footer
+    }
+
+    pub fn even_header(&self) -> &PageRegion {
+        &self.even_header
+    }
+
+    pub fn even_footer(&self) -> &PageRegion {
+        &self.even_footer
+    }
+
+    /// Select regions by the one-based page in the original document. An
+    /// enabled but empty override intentionally suppresses the default.
+    pub fn for_page_in_section(
+        &self,
+        page_number: usize,
+        first_in_section: bool,
+    ) -> (&PageRegion, &PageRegion) {
+        if self.different_first_page && first_in_section {
+            (self.first_header(), self.first_footer())
+        } else if self.different_even_pages && page_number > 0 && page_number.is_multiple_of(2) {
+            (self.even_header(), self.even_footer())
+        } else {
+            (self.header(), self.footer())
+        }
     }
 }
 
@@ -767,6 +996,8 @@ pub enum PageRegionKind {
     Footer,
     FirstHeader,
     FirstFooter,
+    EvenHeader,
+    EvenFooter,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -927,6 +1158,14 @@ pub struct TableOfContentsEntry {
     pub target_bookmark_id: String,
 }
 
+/// An edited contents row addressed to a top-level heading in the same section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableOfContentsEntryEdit {
+    pub level: u8,
+    pub text: String,
+    pub target_block_index: usize,
+}
+
 fn default_table_of_contents_title() -> String {
     "Contents".to_string()
 }
@@ -951,7 +1190,7 @@ pub struct Inline {
 impl Inline {
     pub fn text(text: impl Into<String>) -> Self {
         Self {
-            text: text.into(),
+            text: sanitize_model_text(&text.into()),
             marks: Vec::new(),
             link: None,
             comment_ids: Vec::new(),
@@ -988,6 +1227,32 @@ impl Inline {
         }
     }
 
+    /// Creates a zero-width marker for one side of a recorded paragraph boundary.
+    pub fn tracked_paragraph_break(
+        mut change: TrackedChange,
+        ordinal: u16,
+        side: ParagraphBreakSide,
+    ) -> Self {
+        change.kind = TrackedChangeKind::ParagraphBreak { ordinal, side };
+        Self {
+            tracked_change: Some(change),
+            ..Self::text("")
+        }
+    }
+
+    pub fn paragraph_break_change(&self) -> Option<&TrackedChange> {
+        let change = self.tracked_change.as_ref()?;
+        (matches!(change.kind, TrackedChangeKind::ParagraphBreak { .. })
+            && self.text.is_empty()
+            && self.marks.is_empty()
+            && self.link.is_none()
+            && self.comment_ids.is_empty()
+            && self.style.is_default()
+            && self.field.is_none()
+            && self.note_reference.is_none())
+        .then_some(change)
+    }
+
     fn push_text(&self, output: &mut String) {
         if let Some(reference) = &self.note_reference {
             output.push_str(&reference.label);
@@ -1005,14 +1270,51 @@ pub enum PageField {
     PageNumber,
     PageCount,
     Date,
+    DateMdyShort,
+    DateMdy,
+    DateDmy,
+    DateIso,
 }
 
 impl PageField {
+    // Keep an explicit ISO format distinct from an unformatted date. Office
+    // applications are free to localize the latter on opening a document.
+    const DATE_PATTERNS: [(Self, &'static str); 4] = [
+        (Self::DateMdyShort, "M/d/yy"),
+        (Self::DateMdy, "MM/dd/yyyy"),
+        (Self::DateDmy, "dd/MM/yyyy"),
+        (Self::DateIso, "yyyy-MM-dd"),
+    ];
+
+    pub fn from_date_pattern(pattern: &str) -> Option<Self> {
+        Self::DATE_PATTERNS
+            .into_iter()
+            .find_map(|(field, name)| (name == pattern).then_some(field))
+    }
+
+    pub fn date_pattern(self) -> Option<&'static str> {
+        Self::DATE_PATTERNS
+            .into_iter()
+            .find_map(|(field, name)| (field == self).then_some(name))
+    }
+
+    pub fn display_text(self, date: Date) -> String {
+        let (year, month, day) = (date.year(), date.month(), date.day());
+        match self {
+            Self::PageNumber | Self::PageCount => self.fallback_text().to_owned(),
+            Self::Date | Self::DateIso => date.to_string(),
+            Self::DateMdyShort => format!("{month}/{day}/{:02}", year.rem_euclid(100)),
+            Self::DateMdy => format!("{month:02}/{day:02}/{year:04}"),
+            Self::DateDmy => format!("{day:02}/{month:02}/{year:04}"),
+        }
+    }
+
     pub fn fallback_text(self) -> &'static str {
         match self {
-            PageField::PageNumber => "1",
-            PageField::PageCount => "1",
-            PageField::Date => "1970-01-01",
+            Self::PageNumber | Self::PageCount => "1",
+            Self::Date | Self::DateIso => "1970-01-01",
+            Self::DateMdyShort => "1/1/70",
+            Self::DateMdy | Self::DateDmy => "01/01/1970",
         }
     }
 }
@@ -1271,6 +1573,19 @@ pub enum ImageAlignment {
     Right,
 }
 
+/// Office drawing extents in English Metric Units. The longer side is one
+/// inch at 100%. Keep legacy square sizing if dimensions cannot be read.
+pub fn scaled_image_extents_emu(dimensions: Option<(u32, u32)>, scale_percent: u16) -> (u32, u32) {
+    let long_side = 9_144 * u64::from(scale_percent.clamp(25, 200));
+    let (width, height) = dimensions
+        .filter(|&(w, h)| w != 0 && h != 0)
+        .unwrap_or((1, 1));
+    let longest = u64::from(width.max(height));
+    let scaled =
+        |pixels: u32| ((u64::from(pixels) * long_side + longest / 2) / longest).max(1) as u32;
+    (scaled(width), scaled(height))
+}
+
 fn default_image_scale_percent() -> u16 {
     100
 }
@@ -1358,6 +1673,16 @@ pub enum DocumentCommand {
         section_index: usize,
         block_index: usize,
     },
+    UpdateTableOfContents {
+        section_index: usize,
+        block_index: usize,
+        title: String,
+        entries: Vec<TableOfContentsEntryEdit>,
+    },
+    RemoveTableOfContents {
+        section_index: usize,
+        block_index: usize,
+    },
     UpdatePageSetup {
         section_index: usize,
         page: PageSetup,
@@ -1368,6 +1693,10 @@ pub enum DocumentCommand {
         blocks: Vec<PageRegionBlock>,
     },
     SetDifferentFirstPage {
+        section_index: usize,
+        enabled: bool,
+    },
+    SetDifferentEvenPages {
         section_index: usize,
         enabled: bool,
     },
@@ -1422,11 +1751,41 @@ pub enum DocumentCommand {
 
 const MAX_UNDO_ENTRIES: usize = 100;
 const MAX_BLOCK_DEPTH: usize = 256;
+const MAX_HISTORY_PREVIEW_CHARS: usize = 128;
+const MAX_HISTORY_COMPARE_CHARS: usize = 512;
+static NEXT_UNDO_ENTRY_ID: AtomicU64 = AtomicU64::new(1);
+
+// Never recycle a stale history handle. AtomicU64::try_update is newer than our MSRV.
+fn reserve_undo_id(counter: &AtomicU64) -> Option<u64> {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let next = current.checked_add(1)?;
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(id) => return Some(id),
+            Err(actual) => current = actual,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct UndoStack {
-    past: Vec<Document>,
+    past: Vec<UndoEntry>,
     future: Vec<Document>,
+}
+
+#[derive(Debug, Clone)]
+struct UndoEntry {
+    id: u64,
+    document: Document,
+    preview: String,
+    stats: OnceLock<DocumentStats>,
+}
+
+pub struct DocumentHistoryEntry<'a> {
+    pub id: u64,
+    pub modified_at: Timestamp,
+    pub stats: DocumentStats,
+    pub preview: &'a str,
 }
 
 impl UndoStack {
@@ -1435,7 +1794,41 @@ impl UndoStack {
         document: &mut Document,
         command: DocumentCommand,
     ) -> Result<(), DocumentError> {
-        self.apply_mutation(document, |document| document.apply_command(command))
+        self.apply_commands(document, vec![command]).map(|_| ())
+    }
+
+    /// Commits a logical edit as one undo step if it changes the document.
+    pub fn apply_commands(
+        &mut self,
+        document: &mut Document,
+        commands: Vec<DocumentCommand>,
+    ) -> Result<bool, DocumentError> {
+        let changed_block = commands
+            .iter()
+            .filter_map(|command| match command {
+                DocumentCommand::InsertBlock {
+                    section_index,
+                    block_index,
+                    ..
+                }
+                | DocumentCommand::ReplaceBlock {
+                    section_index,
+                    block_index,
+                    ..
+                }
+                | DocumentCommand::DeleteBlock {
+                    section_index,
+                    block_index,
+                } => Some((*section_index, *block_index)),
+                _ => None,
+            })
+            .min();
+        let Some(candidate) = document.stage_commands(commands)? else {
+            return Ok(false);
+        };
+        let before = std::mem::replace(document, candidate);
+        self.record_mutation(before, document, changed_block);
+        Ok(true)
     }
 
     pub fn apply_mutation<F>(
@@ -1446,35 +1839,168 @@ impl UndoStack {
     where
         F: FnOnce(&mut Document) -> Result<(), DocumentError>,
     {
-        let before = document.clone();
-        mutation(document)?;
-        self.past.push(before);
+        let mut candidate = document.clone();
+        mutation(&mut candidate)?;
+        candidate.validate_tracked_paragraph_boundaries()?;
+        let before = std::mem::replace(document, candidate);
+        self.record_mutation(before, document, None);
+        Ok(())
+    }
+
+    fn record_mutation(
+        &mut self,
+        before: Document,
+        after: &Document,
+        changed_block: Option<(usize, usize)>,
+    ) {
+        self.push_past(before, after, changed_block);
+        self.future.clear();
+    }
+
+    fn push_past(
+        &mut self,
+        before: Document,
+        after: &Document,
+        changed_block: Option<(usize, usize)>,
+    ) {
+        let id = reserve_undo_id(&NEXT_UNDO_ENTRY_ID).expect("undo entry ID space exhausted");
+        let preview = history_preview(&before, after, changed_block);
+        self.past.push(UndoEntry {
+            id,
+            document: before,
+            preview,
+            stats: OnceLock::new(),
+        });
         if self.past.len() > MAX_UNDO_ENTRIES {
             self.past.remove(0);
         }
-        self.future.clear();
-        Ok(())
     }
 
     pub fn undo(&mut self, document: &mut Document) -> Result<(), DocumentError> {
         let previous = self.past.pop().ok_or(DocumentError::NothingToUndo)?;
-        self.future.push(document.clone());
+        let before = std::mem::replace(document, previous.document);
+        self.future.push(before);
         if self.future.len() > MAX_UNDO_ENTRIES {
             self.future.remove(0);
         }
-        *document = previous;
         Ok(())
     }
 
     pub fn redo(&mut self, document: &mut Document) -> Result<(), DocumentError> {
         let next = self.future.pop().ok_or(DocumentError::NothingToRedo)?;
-        self.past.push(document.clone());
-        if self.past.len() > MAX_UNDO_ENTRIES {
-            self.past.remove(0);
-        }
-        *document = next;
+        let before = std::mem::replace(document, next);
+        self.push_past(before, document, None);
         Ok(())
     }
+
+    /// Browses retained undo snapshots newest first without cloning their content.
+    pub fn history_entries(&self) -> impl Iterator<Item = DocumentHistoryEntry<'_>> {
+        self.past.iter().rev().map(|entry| DocumentHistoryEntry {
+            id: entry.id,
+            modified_at: entry.document.meta.modified_at,
+            stats: *entry.stats.get_or_init(|| entry.document.stats()),
+            preview: &entry.preview,
+        })
+    }
+
+    /// Restores a retained snapshot as one edit. An unavailable ID leaves both stacks intact.
+    pub fn restore_history(&mut self, document: &mut Document, id: u64) -> bool {
+        let Some(entry) = self.past.iter().find(|entry| entry.id == id) else {
+            return false;
+        };
+        let mut restored = entry.document.clone();
+        restored.touch();
+        let before = std::mem::replace(document, restored);
+        self.record_mutation(before, document, None);
+        true
+    }
+}
+
+fn history_preview(
+    before: &Document,
+    after: &Document,
+    changed_block: Option<(usize, usize)>,
+) -> String {
+    if let Some((section_index, block_index)) = changed_block {
+        if let Some(block) = before
+            .sections
+            .get(section_index)
+            .and_then(|section| section.blocks.get(block_index))
+        {
+            let next_block = after
+                .sections
+                .get(section_index)
+                .and_then(|section| section.blocks.get(block_index));
+            let excerpt = history_block_excerpt(block, next_block);
+            if !excerpt.is_empty() {
+                return excerpt;
+            }
+        }
+    }
+
+    before
+        .sections
+        .iter()
+        .take(4)
+        .flat_map(|section| section.blocks.iter().take(12))
+        .map(|block| history_block_excerpt(block, None))
+        .find(|excerpt| !excerpt.is_empty())
+        .unwrap_or_default()
+}
+
+fn history_block_excerpt(block: &Block, next_block: Option<&Block>) -> String {
+    let start = next_block
+        .map(|next| history_excerpt_start(history_block_chars(block), history_block_chars(next)))
+        .unwrap_or_default();
+    let mut chars = history_block_chars(block).skip(start);
+    let excerpt: String = chars
+        .by_ref()
+        .take(MAX_HISTORY_PREVIEW_CHARS - 2)
+        .filter(|ch| !ch.is_control() || ch.is_whitespace())
+        .collect();
+    let text = excerpt.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        return text;
+    }
+    let start_marker = if start > 0 { "…" } else { "" };
+    let end_marker = if chars.next().is_some() { "…" } else { "" };
+    format!("{start_marker}{text}{end_marker}")
+}
+
+fn history_excerpt_start(
+    mut before: impl Iterator<Item = char>,
+    mut after: impl Iterator<Item = char>,
+) -> usize {
+    for offset in 0..MAX_HISTORY_COMPARE_CHARS {
+        match (before.next(), after.next()) {
+            (Some(left), Some(right)) if left == right => {}
+            (None, None) => break,
+            _ => return offset.saturating_sub(32),
+        }
+    }
+    0
+}
+
+fn history_block_chars(block: &Block) -> impl Iterator<Item = char> + '_ {
+    let (inlines, label): (&[Inline], _) = match block {
+        Block::Paragraph(paragraph) => (&paragraph.inlines, None),
+        Block::Heading(heading) => (&heading.inlines, None),
+        Block::TableOfContents(toc) => (&[], Some(toc.title.as_str())),
+        Block::Image(image) => (
+            &[],
+            image
+                .presentation
+                .caption
+                .as_deref()
+                .or(image.alt_text.as_deref()),
+        ),
+        _ => (&[], None),
+    };
+    inlines
+        .iter()
+        .take(64)
+        .flat_map(|inline| inline.text.chars())
+        .chain(label.into_iter().flat_map(str::chars))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1498,6 +2024,8 @@ pub enum DocumentError {
     SectionOutOfBounds { section_index: usize },
     #[error("block index {block_index} is out of bounds")]
     BlockOutOfBounds { block_index: usize },
+    #[error("invalid table of contents: {reason}")]
+    InvalidTableOfContents { reason: &'static str },
     #[error("nothing to undo")]
     NothingToUndo,
     #[error("nothing to redo")]
@@ -1544,6 +2072,8 @@ pub enum DocumentError {
     InvalidTrackedChangeId,
     #[error("tracked change {id} was not found")]
     TrackedChangeNotFound { id: String },
+    #[error("could not resolve a recorded paragraph break: {reason}")]
+    InvalidTrackedParagraphBreak { reason: &'static str },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1562,6 +2092,71 @@ fn validate_non_empty(field: &'static str, value: &str) -> Result<(), DocumentEr
     } else {
         Ok(())
     }
+}
+
+fn count_words(text: &str) -> usize {
+    let mut count = 0;
+    let mut in_word_run = false;
+    // Keep in sync with the desktop selection count. NFC makes decomposed syllables equivalent.
+    for ch in text.nfc() {
+        if is_thai_combining_mark(ch) {
+            continue;
+        }
+        if is_unspaced_script_word_char(ch) {
+            count += 1;
+            in_word_run = false;
+        } else if ch.is_whitespace() {
+            in_word_run = false;
+        } else if !in_word_run {
+            count += 1;
+            in_word_run = true;
+        }
+    }
+    count
+}
+
+fn is_unspaced_script_word_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{1100}'..='\u{11FF}'
+            | '\u{3040}'..='\u{309F}'
+            | '\u{30A0}'..='\u{30FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7AF}'
+    ) || is_thai_base_char(ch)
+}
+
+fn is_thai_base_char(ch: char) -> bool {
+    ('\u{0E00}'..='\u{0E7F}').contains(&ch) && !is_thai_combining_mark(ch)
+}
+
+fn is_thai_combining_mark(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0E31}' | '\u{0E34}'..='\u{0E3A}' | '\u{0E47}'..='\u{0E4E}'
+    )
+}
+
+fn sanitize_model_text(text: &str) -> String {
+    if !text.chars().any(is_disallowed_model_text_char) {
+        return text.to_string();
+    }
+    text.chars()
+        .filter(|ch| !is_disallowed_model_text_char(*ch))
+        .collect()
+}
+
+fn is_disallowed_model_text_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0}'..='\u{8}'
+            | '\u{B}'..='\u{C}'
+            | '\u{E}'..='\u{1F}'
+            | '\u{7F}'
+            | '\u{FFFE}'
+            | '\u{FFFF}'
+    )
 }
 
 pub fn sanitize_bookmark_id(value: &str) -> Option<String> {
@@ -1586,66 +2181,190 @@ fn build_table_of_contents(
         .keys()
         .cloned()
         .collect::<BTreeSet<_>>();
-    let mut assigned_ids = BTreeSet::new();
     let mut entries = Vec::new();
 
     for block in &mut section.blocks {
         let Block::Heading(heading) = block else {
             continue;
         };
-        let level = heading.level;
-        if !(1..=3).contains(&level) {
+        let Some(text) = table_of_contents_heading_text(heading) else {
             continue;
-        }
-        let text = heading_plain_text(heading);
-        if text.is_empty() {
-            continue;
-        }
-
-        let current = heading
-            .bookmark_id
-            .as_deref()
-            .and_then(sanitize_bookmark_id);
-        let target_bookmark_id = match current {
-            Some(id)
-                if safe_bookmark_counts.get(&id).copied() == Some(1)
-                    && assigned_ids.insert(id.clone()) =>
-            {
-                if heading.bookmark_id.as_deref() != Some(id.as_str()) {
-                    heading.bookmark_id = Some(id.clone());
-                }
-                id
-            }
-            _ => {
-                let id = unique_toc_bookmark_id(&text, &mut reserved_ids);
-                heading.bookmark_id = Some(id.clone());
-                assigned_ids.insert(id.clone());
-                id
-            }
         };
-
+        let target_bookmark_id =
+            table_of_contents_bookmark(heading, &text, safe_bookmark_counts, &mut reserved_ids);
+        heading.bookmark_id = Some(target_bookmark_id.clone());
         entries.push(TableOfContentsEntry {
-            level,
+            level: heading.level,
             text,
             target_bookmark_id,
         });
+        if entries.len() == MAX_TABLE_OF_CONTENTS_ENTRIES {
+            break;
+        }
     }
 
     TableOfContents::new(entries)
 }
 
-fn heading_plain_text(heading: &Heading) -> String {
+fn edit_table_of_contents(
+    section: &mut Section,
+    block_index: usize,
+    title: String,
+    edits: Vec<TableOfContentsEntryEdit>,
+    safe_bookmark_counts: &BTreeMap<String, usize>,
+) -> Result<(), DocumentError> {
+    require_table_of_contents(section, block_index)?;
+    let title = validate_table_of_contents_text(
+        &title,
+        MAX_TABLE_OF_CONTENTS_TITLE_CHARS,
+        "title must contain 1 to 120 printable characters",
+    )?;
+    if edits.len() > MAX_TABLE_OF_CONTENTS_ENTRIES {
+        return Err(DocumentError::InvalidTableOfContents {
+            reason: "too many entries",
+        });
+    }
+
+    let mut reserved_ids = safe_bookmark_counts.keys().cloned().collect();
+    let mut targets = BTreeSet::new();
+    let mut entries = Vec::with_capacity(edits.len());
+    // Validate all rows and reserve their bookmarks before changing any blocks.
+    for edit in edits {
+        if !(1..=3).contains(&edit.level) {
+            return Err(DocumentError::InvalidTableOfContents {
+                reason: "entry level must be 1, 2 or 3",
+            });
+        }
+        let text = validate_table_of_contents_text(
+            &edit.text,
+            MAX_TABLE_OF_CONTENTS_ENTRY_TEXT_CHARS,
+            "entry text must contain 1 to 240 printable characters",
+        )?;
+        let target =
+            section
+                .blocks
+                .get(edit.target_block_index)
+                .ok_or(DocumentError::BlockOutOfBounds {
+                    block_index: edit.target_block_index,
+                })?;
+        let Block::Heading(heading) = target else {
+            return Err(DocumentError::InvalidTableOfContents {
+                reason: "entry target must be a heading",
+            });
+        };
+        let heading_text = table_of_contents_heading_text(heading).ok_or(
+            DocumentError::InvalidTableOfContents {
+                reason: "entry target must be a visible level 1, 2 or 3 heading",
+            },
+        )?;
+        if !targets.insert(edit.target_block_index) {
+            return Err(DocumentError::InvalidTableOfContents {
+                reason: "multiple entries target the same heading",
+            });
+        }
+        let target_bookmark_id = table_of_contents_bookmark(
+            heading,
+            &heading_text,
+            safe_bookmark_counts,
+            &mut reserved_ids,
+        );
+        entries.push((
+            edit.target_block_index,
+            TableOfContentsEntry {
+                level: edit.level,
+                text,
+                target_bookmark_id,
+            },
+        ));
+    }
+    let entries = entries
+        .into_iter()
+        .map(|(index, entry)| {
+            if let Block::Heading(heading) = &mut section.blocks[index] {
+                heading.bookmark_id = Some(entry.target_bookmark_id.clone());
+            }
+            entry
+        })
+        .collect();
+    section.blocks[block_index] = Block::TableOfContents(TableOfContents { title, entries });
+    Ok(())
+}
+
+fn require_table_of_contents(section: &Section, block_index: usize) -> Result<(), DocumentError> {
+    match section.blocks.get(block_index) {
+        Some(Block::TableOfContents(_)) => Ok(()),
+        Some(_) => Err(DocumentError::InvalidTableOfContents {
+            reason: "block is not a table of contents",
+        }),
+        None => Err(DocumentError::BlockOutOfBounds { block_index }),
+    }
+}
+
+fn table_of_contents_bookmark(
+    heading: &Heading,
+    text: &str,
+    safe_bookmark_counts: &BTreeMap<String, usize>,
+    reserved_ids: &mut BTreeSet<String>,
+) -> String {
+    heading
+        .bookmark_id
+        .as_deref()
+        .and_then(sanitize_bookmark_id)
+        .filter(|id| safe_bookmark_counts.get(id) == Some(&1))
+        .unwrap_or_else(|| unique_toc_bookmark_id(text, reserved_ids))
+}
+
+fn table_of_contents_heading_text(heading: &Heading) -> Option<String> {
+    if !(1..=3).contains(&heading.level) {
+        return None;
+    }
     let mut text = String::new();
     for inline in &heading.inlines {
-        inline.push_text(&mut text);
+        if !inline
+            .tracked_change
+            .as_ref()
+            .is_some_and(|change| change.kind == TrackedChangeKind::Deletion)
+        {
+            inline.push_text(&mut text);
+        }
     }
-    text.trim().to_string()
+    let label = text
+        .chars()
+        .filter_map(|ch| match ch {
+            '\t' | '\r' | '\n' => Some(' '),
+            ch if is_table_of_contents_text_char(ch) => Some(ch),
+            _ => None,
+        })
+        .skip_while(|ch| ch.is_whitespace())
+        .take(MAX_TABLE_OF_CONTENTS_ENTRY_TEXT_CHARS)
+        .collect::<String>();
+    let label = label.trim_end();
+    (!label.is_empty()).then(|| label.to_string())
+}
+
+fn is_table_of_contents_text_char(ch: char) -> bool {
+    !ch.is_control() && !is_disallowed_model_text_char(ch)
+}
+
+fn validate_table_of_contents_text(
+    value: &str,
+    max_chars: usize,
+    reason: &'static str,
+) -> Result<String, DocumentError> {
+    let value = value.trim();
+    if value.is_empty()
+        || value.chars().take(max_chars + 1).count() > max_chars
+        || !value.chars().all(is_table_of_contents_text_char)
+    {
+        return Err(DocumentError::InvalidTableOfContents { reason });
+    }
+    Ok(value.to_string())
 }
 
 fn sanitized_table_of_contents_title(value: &str) -> Option<String> {
     let title = value
         .chars()
-        .filter(|ch| !ch.is_control())
+        .filter(|ch| is_table_of_contents_text_char(*ch))
         .take(MAX_TABLE_OF_CONTENTS_TITLE_CHARS)
         .collect::<String>();
     let trimmed = title.trim();
@@ -1949,9 +2668,70 @@ fn normalize_inline_metadata(inlines: &mut [Inline]) {
     }
 }
 
-fn resolve_tracked_change_in_blocks(
+fn sanitize_block_model_text(block: &mut Block, depth: usize) {
+    if depth > MAX_BLOCK_DEPTH {
+        return;
+    }
+    match block {
+        Block::Paragraph(paragraph) => sanitize_inline_model_text(&mut paragraph.inlines),
+        Block::Heading(heading) => sanitize_inline_model_text(&mut heading.inlines),
+        Block::TableOfContents(table_of_contents) => {
+            table_of_contents.title = sanitize_model_text(&table_of_contents.title);
+            for entry in &mut table_of_contents.entries {
+                entry.text = sanitize_model_text(&entry.text);
+            }
+        }
+        Block::List(list) => {
+            for item in &mut list.items {
+                for block in &mut item.blocks {
+                    sanitize_block_model_text(block, depth + 1);
+                }
+            }
+        }
+        Block::Table(table) => {
+            for row in &mut table.rows {
+                for cell in &mut row.cells {
+                    for block in &mut cell.blocks {
+                        sanitize_block_model_text(block, depth + 1);
+                    }
+                }
+            }
+        }
+        Block::Image(image) => {
+            if let Some(alt_text) = &mut image.alt_text {
+                *alt_text = sanitize_model_text(alt_text);
+            }
+            if let Some(caption) = &mut image.presentation.caption {
+                *caption = sanitize_model_text(caption);
+            }
+        }
+        Block::PageBreak => {}
+    }
+}
+
+fn sanitize_page_region_block_model_text(block: &mut PageRegionBlock) {
+    match block {
+        PageRegionBlock::Paragraph(paragraph) => sanitize_inline_model_text(&mut paragraph.inlines),
+    }
+}
+
+fn sanitize_inline_model_text(inlines: &mut Vec<Inline>) {
+    inlines.retain_mut(|inline| {
+        if inline.text.is_empty() {
+            return true;
+        }
+        inline.text.retain(|ch| !is_disallowed_model_text_char(ch));
+        !inline.text.is_empty()
+            || inline.note_reference.is_some()
+            || inline.field.is_some()
+            || inline.tracked_change.is_some()
+            || !inline.comment_ids.is_empty()
+    });
+}
+
+fn resolve_tracked_changes_in_blocks(
     blocks: &mut [Block],
-    change_id: &str,
+    change_id: Option<&str>,
     resolution: TrackedChangeResolution,
     depth: usize,
 ) -> bool {
@@ -1962,7 +2742,7 @@ fn resolve_tracked_change_in_blocks(
     for block in blocks {
         match block {
             Block::Paragraph(paragraph) => {
-                changed |= resolve_tracked_change_in_inlines(
+                changed |= resolve_tracked_changes_in_inlines(
                     &mut paragraph.inlines,
                     change_id,
                     resolution,
@@ -1970,12 +2750,12 @@ fn resolve_tracked_change_in_blocks(
             }
             Block::Heading(heading) => {
                 changed |=
-                    resolve_tracked_change_in_inlines(&mut heading.inlines, change_id, resolution);
+                    resolve_tracked_changes_in_inlines(&mut heading.inlines, change_id, resolution);
             }
             Block::TableOfContents(_) => {}
             Block::List(list) => {
                 for item in &mut list.items {
-                    changed |= resolve_tracked_change_in_blocks(
+                    changed |= resolve_tracked_changes_in_blocks(
                         &mut item.blocks,
                         change_id,
                         resolution,
@@ -1986,7 +2766,7 @@ fn resolve_tracked_change_in_blocks(
             Block::Table(table) => {
                 for row in &mut table.rows {
                     for cell in &mut row.cells {
-                        changed |= resolve_tracked_change_in_blocks(
+                        changed |= resolve_tracked_changes_in_blocks(
                             &mut cell.blocks,
                             change_id,
                             resolution,
@@ -2001,96 +2781,34 @@ fn resolve_tracked_change_in_blocks(
     changed
 }
 
-fn resolve_all_tracked_changes_in_blocks(
-    blocks: &mut [Block],
-    resolution: TrackedChangeResolution,
-    depth: usize,
-) -> bool {
-    if depth > MAX_BLOCK_DEPTH {
-        return false;
-    }
-    let mut changed = false;
-    for block in blocks {
-        match block {
-            Block::Paragraph(paragraph) => {
-                changed |=
-                    resolve_all_tracked_changes_in_inlines(&mut paragraph.inlines, resolution);
-            }
-            Block::Heading(heading) => {
-                changed |= resolve_all_tracked_changes_in_inlines(&mut heading.inlines, resolution);
-            }
-            Block::TableOfContents(_) => {}
-            Block::List(list) => {
-                for item in &mut list.items {
-                    changed |= resolve_all_tracked_changes_in_blocks(
-                        &mut item.blocks,
-                        resolution,
-                        depth + 1,
-                    );
-                }
-            }
-            Block::Table(table) => {
-                for row in &mut table.rows {
-                    for cell in &mut row.cells {
-                        changed |= resolve_all_tracked_changes_in_blocks(
-                            &mut cell.blocks,
-                            resolution,
-                            depth + 1,
-                        );
-                    }
-                }
-            }
-            Block::Image(_) | Block::PageBreak => {}
-        }
-    }
-    changed
-}
-
-fn resolve_tracked_change_in_inlines(
+fn resolve_tracked_changes_in_inlines(
     inlines: &mut Vec<Inline>,
-    change_id: &str,
+    change_id: Option<&str>,
     resolution: TrackedChangeResolution,
 ) -> bool {
-    resolve_tracked_changes_in_inlines(inlines, resolution, |change| change.id == change_id)
-}
-
-fn resolve_all_tracked_changes_in_inlines(
-    inlines: &mut Vec<Inline>,
-    resolution: TrackedChangeResolution,
-) -> bool {
-    resolve_tracked_changes_in_inlines(inlines, resolution, |_| true)
-}
-
-fn resolve_tracked_changes_in_inlines<F>(
-    inlines: &mut Vec<Inline>,
-    resolution: TrackedChangeResolution,
-    mut matches_change: F,
-) -> bool
-where
-    F: FnMut(&TrackedChange) -> bool,
-{
     let mut changed = false;
     let mut next = Vec::with_capacity(inlines.len());
     for mut inline in std::mem::take(inlines) {
-        let Some(change) = inline.tracked_change.clone() else {
+        let Some(change) = inline.tracked_change.as_ref() else {
             next.push(inline);
             continue;
         };
-        if !matches_change(&change) {
+        if change_id.is_some_and(|id| change.id != id) {
             next.push(inline);
             continue;
         }
 
         changed = true;
-        let remove_text = matches!(
-            (resolution, change.kind),
-            (TrackedChangeResolution::Accept, TrackedChangeKind::Deletion)
-                | (
-                    TrackedChangeResolution::Reject,
-                    TrackedChangeKind::Insertion
-                )
-        );
-        if !remove_text {
+        let remove = inline.paragraph_break_change().is_some()
+            || matches!(
+                (resolution, change.kind),
+                (TrackedChangeResolution::Accept, TrackedChangeKind::Deletion)
+                    | (
+                        TrackedChangeResolution::Reject,
+                        TrackedChangeKind::Insertion
+                    )
+            );
+        if !remove {
             inline.tracked_change = None;
             next.push(inline);
         }
@@ -2368,6 +3086,23 @@ fn default_list_definitions() -> BTreeMap<String, ListDefinition> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn legacy_json_timestamp_keeps_its_instant_and_nanoseconds() {
+        let legacy = serde_json::json!({
+            "title": "Legacy draft",
+            "subject": null,
+            "keywords": [],
+            "created_at": "2026-06-25T13:30:45.123456789+01:30",
+            "modified_at": "2026-06-25T00:30:00+01:30",
+            "generator": "900Word"
+        });
+        let meta: DocumentMeta = serde_json::from_value(legacy).expect("legacy meta should load");
+        assert_eq!(meta.modified_date().to_string(), "2026-06-24");
+        let serialized = serde_json::to_value(meta).expect("meta should serialize");
+        assert_eq!(serialized["created_at"], "2026-06-25T12:00:45.123456789Z");
+        assert_eq!(serialized["modified_at"], "2026-06-24T23:00:00Z");
+    }
+
     fn text_table_cell(text: &str) -> TableCell {
         TableCell {
             presentation: Default::default(),
@@ -2378,6 +3113,104 @@ mod tests {
                 inlines: vec![Inline::text(text)],
             })],
         }
+    }
+
+    #[test]
+    fn date_fields_keep_explicit_numeric_patterns_and_stable_wire_names() {
+        let leap_day = Date::new(2004, 2, 29).unwrap();
+        let epoch = Date::new(1970, 1, 1).unwrap();
+        for (field, name, pattern, expected) in [
+            (PageField::Date, "date", None, "2004-02-29"),
+            (
+                PageField::DateMdyShort,
+                "date_mdy_short",
+                Some("M/d/yy"),
+                "2/29/04",
+            ),
+            (
+                PageField::DateMdy,
+                "date_mdy",
+                Some("MM/dd/yyyy"),
+                "02/29/2004",
+            ),
+            (
+                PageField::DateDmy,
+                "date_dmy",
+                Some("dd/MM/yyyy"),
+                "29/02/2004",
+            ),
+            (
+                PageField::DateIso,
+                "date_iso",
+                Some("yyyy-MM-dd"),
+                "2004-02-29",
+            ),
+        ] {
+            let value = serde_json::to_value(field).unwrap();
+            assert_eq!(value, name);
+            assert_eq!(serde_json::from_value::<PageField>(value).unwrap(), field);
+            assert_eq!(field.display_text(leap_day), expected);
+            assert_eq!(field.fallback_text(), field.display_text(epoch));
+            assert_eq!(field.date_pattern(), pattern);
+            if let Some(pattern) = pattern {
+                assert_eq!(PageField::from_date_pattern(pattern), Some(field));
+            }
+        }
+        assert_eq!(
+            PageField::DateMdyShort.display_text(Date::new(2000, 1, 3).unwrap()),
+            "1/3/00"
+        );
+        for unknown in ["", "date", "mm/dd/yyyy", "M/d/yy ", "yyyy-MM-dd HH:mm"] {
+            assert_eq!(PageField::from_date_pattern(unknown), None);
+        }
+    }
+
+    #[test]
+    fn office_extents_fit_the_longer_axis_without_stretching() {
+        assert_eq!(
+            scaled_image_extents_emu(Some((960, 540)), 200),
+            (1_828_800, 1_028_700)
+        );
+        assert_eq!(
+            scaled_image_extents_emu(Some((480, 720)), 175),
+            (1_066_800, 1_600_200)
+        );
+        for dimensions in [None, Some((0, 27)), Some((42, 0)), Some((300, 300))] {
+            assert_eq!(
+                scaled_image_extents_emu(dimensions, 125),
+                (1_143_000, 1_143_000)
+            );
+        }
+        assert_eq!(
+            scaled_image_extents_emu(Some((1, u32::MAX)), 0),
+            (1, 228_600)
+        );
+        assert_eq!(
+            scaled_image_extents_emu(Some((u32::MAX, 1)), u16::MAX),
+            (1_828_800, 1)
+        );
+    }
+
+    #[test]
+    fn jpeg_dimensions_accepts_marker_fill_and_rejects_truncation() {
+        let frame = [
+            0xC0, 0x00, 0x0B, 0x08, 0x00, 0x0C, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00,
+        ];
+        let app = [0xE0, 0x00, 0x04, 0xFF, 0xC0];
+        for fill in [&[0xFF][..], &[0xFF, 0xFF, 0xFF][..]] {
+            let bytes = [&[0xFF, 0xD8], fill, &app, fill, &frame].concat();
+            assert_eq!(jpeg_dimensions(&bytes), Some((16, 12)));
+            for end in 0..bytes.len() {
+                assert_eq!(jpeg_dimensions(&bytes[..end]), None);
+            }
+        }
+
+        let mut malformed = [&[0xFF, 0xD8, 0xFF][..], &frame].concat();
+        malformed[5] = 0x0A;
+        assert_eq!(jpeg_dimensions(&malformed), None);
+
+        let after_end = [&[0xFF, 0xD8, 0xFF, 0xD9, 0xFF][..], &frame].concat();
+        assert_eq!(jpeg_dimensions(&after_end), None);
     }
 
     #[test]
@@ -2621,6 +3454,244 @@ mod tests {
     }
 
     #[test]
+    fn table_of_contents_manual_edit_and_remove_preserve_links_through_undo_redo() {
+        let mut document = Document::new_untitled();
+        document.sections[0].blocks = vec![
+            Block::TableOfContents(TableOfContents::new(vec![
+                TableOfContentsEntry {
+                    level: 1,
+                    text: "First heading".to_string(),
+                    target_bookmark_id: "first".to_string(),
+                },
+                TableOfContentsEntry {
+                    level: 2,
+                    text: "Second heading".to_string(),
+                    target_bookmark_id: "second".to_string(),
+                },
+            ])),
+            toc_test_heading(1, Some("first"), "First heading"),
+            toc_test_heading(2, Some("second"), "Second heading"),
+            toc_test_heading(1, None, "A new heading"),
+            Block::Paragraph(Paragraph {
+                bookmark_id: Some("toc-a-new-heading".to_string()),
+                style: StyleId::from("body"),
+                format: ParagraphFormat::default(),
+                inlines: vec![Inline::text("Reserved")],
+            }),
+        ];
+        let original = document.clone();
+        let mut undo = UndoStack::default();
+        let edit: DocumentCommand = serde_json::from_value(serde_json::json!({
+            "type": "update_table_of_contents",
+            "section_index": 0,
+            "block_index": 0,
+            "title": " Report overview ",
+            "entries": [
+                { "level": 1, "text": " New label ", "target_block_index": 3 },
+                { "level": 3, "text": "Second label", "target_block_index": 2 }
+            ]
+        }))
+        .unwrap();
+        assert!(undo
+            .apply_commands(&mut document, vec![edit.clone()])
+            .unwrap());
+        assert!(!undo.apply_commands(&mut document, vec![edit]).unwrap());
+
+        let Block::TableOfContents(contents) = &document.sections[0].blocks[0] else {
+            panic!("expected edited contents");
+        };
+        assert_eq!(contents.title, "Report overview");
+        assert_eq!(
+            contents.entries,
+            [
+                TableOfContentsEntry {
+                    level: 1,
+                    text: "New label".to_string(),
+                    target_bookmark_id: "toc-a-new-heading-2".to_string(),
+                },
+                TableOfContentsEntry {
+                    level: 3,
+                    text: "Second label".to_string(),
+                    target_bookmark_id: "second".to_string(),
+                },
+            ]
+        );
+        assert_eq!(
+            document.sections[0].blocks[3],
+            toc_test_heading(1, Some("toc-a-new-heading-2"), "A new heading")
+        );
+        let edited = document.clone();
+        undo.undo(&mut document).unwrap();
+        assert_eq!(document, original);
+        undo.redo(&mut document).unwrap();
+        assert_eq!(document, edited);
+
+        undo.apply(
+            &mut document,
+            DocumentCommand::RemoveTableOfContents {
+                section_index: 0,
+                block_index: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(document.sections[0].blocks, edited.sections[0].blocks[1..]);
+        let removed = document.clone();
+        undo.undo(&mut document).unwrap();
+        assert_eq!(document, edited);
+        undo.redo(&mut document).unwrap();
+        assert_eq!(document, removed);
+    }
+
+    #[test]
+    fn table_of_contents_manual_edits_validate_every_row_before_changing_headings() {
+        let mut document = Document::new_untitled();
+        document.sections[0].blocks = vec![
+            Block::TableOfContents(TableOfContents::new(vec![])),
+            toc_test_heading(1, None, "First"),
+            toc_test_heading(2, None, "Second"),
+            toc_test_heading(4, None, "Level four"),
+            Block::PageBreak,
+            toc_test_heading(3, None, "   "),
+        ];
+        let original = document.clone();
+        let entry = |level, text: &str, target_block_index| TableOfContentsEntryEdit {
+            level,
+            text: text.to_string(),
+            target_block_index,
+        };
+        let edit = |title: &str, entries| DocumentCommand::UpdateTableOfContents {
+            section_index: 0,
+            block_index: 0,
+            title: title.to_string(),
+            entries,
+        };
+        let valid = entry(1, "Entry", 1);
+        for invalid in [
+            entry(4, "Entry", 2),
+            entry(1, "", 2),
+            entry(1, "Line\nbreak", 2),
+            entry(1, "Invalid\u{ffff}", 2),
+            entry(
+                1,
+                &"é".repeat(MAX_TABLE_OF_CONTENTS_ENTRY_TEXT_CHARS + 1),
+                2,
+            ),
+            entry(1, "Duplicate target", 1),
+            entry(1, "Target outside document", 99),
+            entry(1, "Unsupported heading level", 3),
+            entry(1, "Target is not a heading", 4),
+            entry(1, "Target is a blank heading", 5),
+        ] {
+            assert!(document
+                .apply_command(edit("New title", vec![valid.clone(), invalid]))
+                .is_err());
+            assert_eq!(document, original);
+        }
+        for invalid in [
+            edit("  ", vec![]),
+            edit(&"é".repeat(MAX_TABLE_OF_CONTENTS_TITLE_CHARS + 1), vec![]),
+            edit("Too many", vec![valid; MAX_TABLE_OF_CONTENTS_ENTRIES + 1]),
+            DocumentCommand::UpdateTableOfContents {
+                section_index: 0,
+                block_index: 1,
+                title: "Not contents".to_string(),
+                entries: vec![],
+            },
+            DocumentCommand::RemoveTableOfContents {
+                section_index: 0,
+                block_index: 1,
+            },
+            DocumentCommand::RemoveTableOfContents {
+                section_index: 1,
+                block_index: 0,
+            },
+        ] {
+            assert!(document.apply_command(invalid).is_err());
+            assert_eq!(document, original);
+        }
+        document.apply_command(edit("Title only", vec![])).unwrap();
+        assert_eq!(
+            document.sections[0].blocks[0],
+            Block::TableOfContents(TableOfContents {
+                title: "Title only".to_string(),
+                entries: vec![]
+            })
+        );
+    }
+
+    #[test]
+    fn table_of_contents_refresh_omits_pending_deletions_and_bounds_generated_labels() {
+        let mut document = Document::new_untitled();
+        let change = |text, kind| Inline {
+            tracked_change: Some(TrackedChange {
+                id: "chg-heading".to_string(),
+                kind,
+                author: "Editor".to_string(),
+                created_at: Timestamp::UNIX_EPOCH,
+            }),
+            ..Inline::text(text)
+        };
+        document.sections[0].blocks = vec![
+            Block::TableOfContents(TableOfContents {
+                title: "Report index".to_string(),
+                entries: vec![],
+            }),
+            Block::Heading(Heading {
+                bookmark_id: Some("mixed".to_string()),
+                level: 1,
+                inlines: vec![
+                    Inline::text("Heading\n"),
+                    change("deleted ", TrackedChangeKind::Deletion),
+                    change("inserted", TrackedChangeKind::Insertion),
+                ],
+            }),
+            Block::Heading(Heading {
+                bookmark_id: None,
+                level: 2,
+                inlines: vec![change("invisible", TrackedChangeKind::Deletion)],
+            }),
+            toc_test_heading(
+                3,
+                None,
+                &"é".repeat(MAX_TABLE_OF_CONTENTS_ENTRY_TEXT_CHARS + 1),
+            ),
+        ];
+        document.sections[0].blocks.extend(
+            (0..MAX_TABLE_OF_CONTENTS_ENTRIES)
+                .map(|index| toc_test_heading(2, None, &format!("Extra heading {index}"))),
+        );
+        document
+            .apply_command(DocumentCommand::InsertOrUpdateTableOfContents {
+                section_index: 0,
+                block_index: 0,
+            })
+            .unwrap();
+        let Block::TableOfContents(contents) = &document.sections[0].blocks[0] else {
+            panic!("expected refreshed contents");
+        };
+        assert_eq!(contents.title, "Report index");
+        assert_eq!(contents.entries.len(), MAX_TABLE_OF_CONTENTS_ENTRIES);
+        assert_eq!(contents.entries[0].text, "Heading inserted");
+        assert_eq!(contents.entries[0].target_bookmark_id, "mixed");
+        assert_eq!(
+            contents.entries[1].text,
+            "é".repeat(MAX_TABLE_OF_CONTENTS_ENTRY_TEXT_CHARS)
+        );
+        assert!(!contents
+            .entries
+            .iter()
+            .any(|entry| entry.text.contains("invisible")));
+    }
+
+    fn toc_test_heading(level: u8, bookmark_id: Option<&str>, text: &str) -> Block {
+        Block::Heading(Heading {
+            bookmark_id: bookmark_id.map(str::to_string),
+            level,
+            inlines: vec![Inline::text(text)],
+        })
+    }
+
+    #[test]
     fn command_updates_title_and_undo_redo_restores_state() {
         let mut document = Document::new_untitled();
         let original_title = document.meta.title.clone();
@@ -2640,6 +3711,162 @@ mod tests {
 
         undo.redo(&mut document).expect("redo should reapply title");
         assert_eq!(document.meta.title, "Draft");
+    }
+
+    #[test]
+    fn command_batches_preserve_moved_annotations_and_one_step_history() {
+        let mut document = Document::new_untitled();
+        let mut marked = Inline::text("reviewed claim");
+        marked.comment_ids.push("cmt-claim".to_string());
+        let Block::Paragraph(original_paragraph) = &mut document.sections[0].blocks[0] else {
+            panic!("initial paragraph expected");
+        };
+        original_paragraph.inlines = vec![Inline::text("Unmarked "), marked];
+        document
+            .apply_commands(vec![
+                DocumentCommand::AddComment {
+                    id: "cmt-claim".to_string(),
+                    author: None,
+                    body: "Check the wording".to_string(),
+                },
+                DocumentCommand::InsertNote {
+                    section_index: 0,
+                    block_index: 0,
+                    inline_index: 2,
+                    id: "note-source".to_string(),
+                    kind: NoteKind::Footnote,
+                    label: None,
+                    body: "Source for the claim".to_string(),
+                },
+            ])
+            .expect("annotations should be added");
+        let original = document.clone();
+        let joined = original.sections[0].blocks[0].clone();
+        let Block::Paragraph(mut last) = joined.clone() else {
+            panic!("annotated paragraph expected");
+        };
+        last.inlines.remove(0);
+
+        let mut undo = UndoStack::default();
+        assert!(undo
+            .apply_commands(
+                &mut document,
+                vec![
+                    DocumentCommand::ReplaceBlock {
+                        section_index: 0,
+                        block_index: 0,
+                        block: body_paragraph("Unmarked "),
+                    },
+                    DocumentCommand::InsertBlock {
+                        section_index: 0,
+                        block_index: 1,
+                        block: Block::Paragraph(last),
+                    },
+                ],
+            )
+            .expect("split should apply"));
+        assert_eq!(document.sections[0].blocks.len(), 2);
+        assert_eq!(document.comments, original.comments);
+        assert_eq!(document.notes, original.notes);
+        let split = document.clone();
+        undo.undo(&mut document).expect("one undo should join");
+        assert_eq!(document, original);
+        assert_eq!(undo.undo(&mut document), Err(DocumentError::NothingToUndo));
+        undo.redo(&mut document).expect("one redo should split");
+        assert_eq!(document, split);
+
+        assert!(undo
+            .apply_commands(
+                &mut document,
+                vec![
+                    DocumentCommand::DeleteBlock {
+                        section_index: 0,
+                        block_index: 1,
+                    },
+                    DocumentCommand::ReplaceBlock {
+                        section_index: 0,
+                        block_index: 0,
+                        block: joined,
+                    },
+                ],
+            )
+            .expect("join should apply"));
+        assert_eq!(document.sections[0].blocks, original.sections[0].blocks);
+        assert_eq!(document.comments, original.comments);
+        assert_eq!(document.notes, original.notes);
+        undo.undo(&mut document).expect("one undo should split");
+        assert_eq!(document, split);
+        undo.redo(&mut document).expect("one redo should join");
+
+        undo.apply_commands(
+            &mut document,
+            vec![DocumentCommand::ReplaceBlock {
+                section_index: 0,
+                block_index: 0,
+                block: body_paragraph("Unmarked"),
+            }],
+        )
+        .expect("removing the annotated text should apply");
+        assert!(document.comments.is_empty());
+        assert!(document.notes.is_empty());
+    }
+
+    #[test]
+    fn failed_and_sanitized_noop_batches_preserve_state_and_redo() {
+        let mut document = Document::new_untitled();
+        let before = document.clone();
+        let mut undo = UndoStack::default();
+        undo.apply(
+            &mut document,
+            DocumentCommand::UpdateTitle {
+                title: "Draft".to_string(),
+            },
+        )
+        .expect("title should update");
+        let after = document.clone();
+        undo.undo(&mut document).expect("title should revert");
+
+        let invalid_batch = vec![
+            DocumentCommand::UpdateTitle {
+                title: "Invalid batch".to_string(),
+            },
+            DocumentCommand::DeleteBlock {
+                section_index: 0,
+                block_index: 1,
+            },
+        ];
+        let invalid_error = Err(DocumentError::BlockOutOfBounds { block_index: 1 });
+        assert_eq!(
+            document.apply_commands(invalid_batch.clone()),
+            invalid_error
+        );
+        assert_eq!(
+            undo.apply_commands(&mut document, invalid_batch),
+            invalid_error
+        );
+
+        let mut block = document.sections[0].blocks[0].clone();
+        let Block::Paragraph(paragraph) = &mut block else {
+            panic!("initial paragraph expected");
+        };
+        let mut inline = Inline::text("");
+        inline.text.push_str("\u{0C}\u{7F}\u{FFFF}");
+        paragraph.inlines.push(inline);
+        assert!(!undo
+            .apply_commands(
+                &mut document,
+                vec![DocumentCommand::ReplaceBlock {
+                    section_index: 0,
+                    block_index: 0,
+                    block,
+                }],
+            )
+            .expect("stripped text should leave the document untouched"));
+        assert_eq!(document, before);
+        assert_eq!(undo.undo(&mut document), Err(DocumentError::NothingToUndo));
+        undo.redo(&mut document)
+            .expect("redo should remain available");
+        assert_eq!(document, after);
     }
 
     #[test]
@@ -2693,6 +3920,105 @@ mod tests {
     }
 
     #[test]
+    fn region_selection_uses_physical_parity_and_respects_blank_overrides() {
+        let region = |label| PageRegion {
+            blocks: vec![PageRegionBlock::Paragraph(PageRegionParagraph {
+                inlines: vec![Inline::text(label)],
+            })],
+            read_only: false,
+        };
+        let mut r = PageRegions {
+            header: region("Odd header"),
+            footer: region("Odd footer"),
+            first_header: region("First header"),
+            even_footer: region("Even footer"),
+            different_first_page: true,
+            different_even_pages: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            r.for_page_in_section(1, true),
+            (&r.first_header, &r.first_footer)
+        );
+        assert_eq!(
+            r.for_page_in_section(2, false),
+            (&r.even_header, &r.even_footer)
+        );
+        assert_eq!(r.for_page_in_section(3, false), (&r.header, &r.footer));
+        assert_eq!(
+            r.for_page_in_section(4, true),
+            (&r.first_header, &r.first_footer)
+        );
+        r.different_first_page = false;
+        assert_eq!(
+            r.for_page_in_section(4, true),
+            (&r.even_header, &r.even_footer)
+        );
+        r.different_even_pages = false;
+        assert_eq!(r.for_page_in_section(4, false), (&r.header, &r.footer));
+    }
+
+    #[test]
+    fn even_page_commands_are_atomic_and_compatible_with_older_documents() {
+        let mut doc = Document::new_untitled();
+        let mut undo = UndoStack::default();
+        let legacy: PageRegions = serde_json::from_str(r#"{"different_first_page":true}"#).unwrap();
+        assert_eq!(
+            serde_json::to_string(&legacy).unwrap(),
+            r#"{"different_first_page":true}"#
+        );
+        assert!(!legacy.different_even_pages);
+        let toggle: DocumentCommand = serde_json::from_str(
+            r#"{"type":"set_different_even_pages","section_index":0,"enabled":true}"#,
+        )
+        .unwrap();
+        let mut commands = vec![toggle];
+        for region in [PageRegionKind::EvenHeader, PageRegionKind::EvenFooter] {
+            commands.push(DocumentCommand::UpdatePageRegion {
+                section_index: 0,
+                region,
+                blocks: vec![PageRegionBlock::Paragraph(PageRegionParagraph {
+                    inlines: vec![
+                        Inline::text("Even\u{0001} "),
+                        Inline::field(PageField::PageNumber),
+                    ],
+                })],
+            });
+        }
+        let mut protected = doc.clone();
+        protected.sections[0].page_regions.even_footer.read_only = true;
+        assert!(protected.sections[0].page_regions.has_read_only_content());
+        let before = protected.clone();
+        assert_eq!(
+            protected.apply_commands(commands.clone()),
+            Err(DocumentError::ReadOnlyPageRegion {
+                region: PageRegionKind::EvenFooter
+            })
+        );
+        assert_eq!(protected, before);
+        assert!(undo.apply_commands(&mut doc, commands).unwrap());
+        let edited = doc.sections[0].page_regions.clone();
+        assert!(edited.different_even_pages && edited.has_content());
+        for region in [PageRegionKind::EvenHeader, PageRegionKind::EvenFooter] {
+            let PageRegionBlock::Paragraph(p) = &edited.region(region).blocks[0];
+            assert_eq!(p.inlines[0].text, "Even ");
+            assert_eq!(p.inlines[1].field, Some(PageField::PageNumber));
+        }
+        undo.undo(&mut doc).unwrap();
+        assert!(doc.sections[0].page_regions.is_default());
+        undo.redo(&mut doc).unwrap();
+        assert_eq!(doc.sections[0].page_regions, edited);
+        doc.apply_command(DocumentCommand::SetDifferentEvenPages {
+            section_index: 0,
+            enabled: false,
+        })
+        .unwrap();
+        let r = &doc.sections[0].page_regions;
+        assert_eq!(r.even_footer, edited.even_footer);
+        assert_eq!(r.for_page_in_section(2, false), (&r.header, &r.footer));
+    }
+
+    #[test]
     fn track_changes_recording_toggle_is_document_state() {
         let mut document = Document::new_untitled();
 
@@ -2709,9 +4035,7 @@ mod tests {
 
     #[test]
     fn tracked_change_accept_and_reject_individual_changes() {
-        let created_at = DateTime::parse_from_rfc3339("2026-06-25T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let created_at = "2026-06-25T12:00:00Z".parse::<Timestamp>().unwrap();
         let insertion = TrackedChange {
             id: "chg-insert".to_string(),
             kind: TrackedChangeKind::Insertion,
@@ -2794,9 +4118,7 @@ mod tests {
 
     #[test]
     fn tracked_change_accept_all_and_reject_all_cleanup_text_and_comments() {
-        let created_at = DateTime::parse_from_rfc3339("2026-06-25T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let created_at = "2026-06-25T12:00:00Z".parse::<Timestamp>().unwrap();
         let mut reject_document = Document::new_untitled();
         reject_document.comments.insert(
             "cmt-insert".to_string(),
@@ -3025,6 +4347,185 @@ mod tests {
 
         assert_eq!(stats.word_count, 4);
         assert_eq!(stats.character_count, "Chart altVisible caption".len());
+    }
+
+    #[test]
+    fn stats_count_unspaced_script_characters_as_words() {
+        let mut document = Document::new_untitled();
+        document.sections[0].blocks = vec![
+            body_paragraph("你好"),
+            body_paragraph("こんにちは"),
+            body_paragraph("안녕"),
+        ];
+
+        let stats = document.stats();
+
+        assert_eq!(stats.word_count, 2 + 5 + 2);
+        assert_eq!(stats.character_count, 9);
+    }
+
+    #[test]
+    fn stats_count_mixed_script_runs_per_word_and_per_character() {
+        let mut document = Document::new_untitled();
+        document.sections[0].blocks =
+            vec![body_paragraph("hello 你好"), body_paragraph("abc你好def")];
+
+        let stats = document.stats();
+
+        assert_eq!(stats.word_count, 3 + 4);
+    }
+
+    #[test]
+    fn stats_count_canonically_equivalent_hangul_the_same() {
+        let mut document = Document::new_untitled();
+        document.sections[0].blocks = vec![body_paragraph("abc안녕 def\u{85}words")];
+        let composed = document.stats();
+        document.sections[0].blocks = vec![body_paragraph("abc안녕 def\u{85}words")];
+        let decomposed = document.stats();
+
+        assert_eq!(composed.word_count, 5);
+        assert_eq!(decomposed.word_count, composed.word_count);
+        assert_eq!(decomposed.character_count, composed.character_count + 4);
+    }
+
+    #[test]
+    fn stats_count_thai_base_characters_and_skip_combining_marks() {
+        let mut document = Document::new_untitled();
+        document.sections[0].blocks = vec![body_paragraph("สวัสดีครับ")];
+
+        let stats = document.stats();
+
+        assert_eq!(stats.word_count, 7);
+        assert_eq!(stats.character_count, 10);
+    }
+
+    #[test]
+    fn inline_text_strips_characters_forbidden_in_xml() {
+        assert_eq!(
+            Inline::text("paste\u{0C}and\u{7F}\u{FFFE}\u{FFFF}").text,
+            "pasteand"
+        );
+        assert_eq!(
+            Inline::text("tab\tnewline\nreturn\r").text,
+            "tab\tnewline\nreturn\r"
+        );
+    }
+
+    #[test]
+    fn block_commands_strip_characters_forbidden_in_xml() {
+        let mut document = Document::new_untitled();
+        let inline = |text: &str| Inline {
+            text: text.to_string(),
+            marks: Vec::new(),
+            link: None,
+            comment_ids: Vec::new(),
+            style: InlineStyle::default(),
+            field: None,
+            note_reference: None,
+            tracked_change: None,
+        };
+
+        document
+            .apply_command(DocumentCommand::ReplaceBlock {
+                section_index: 0,
+                block_index: 0,
+                block: Block::Table(Table {
+                    column_widths: Vec::new(),
+                    rows: vec![TableRow {
+                        cells: vec![TableCell {
+                            presentation: Default::default(),
+                            blocks: vec![Block::Paragraph(Paragraph {
+                                bookmark_id: None,
+                                style: StyleId::from("body"),
+                                format: Default::default(),
+                                inlines: vec![inline("cell\u{0C}text\u{7F}")],
+                            })],
+                        }],
+                    }],
+                }),
+            })
+            .expect("table should replace");
+
+        document
+            .apply_command(DocumentCommand::InsertBlock {
+                section_index: 0,
+                block_index: 0,
+                block: Block::Image(ImageBlock {
+                    asset_id: "image-1.png".to_string(),
+                    presentation: ImagePresentation {
+                        caption: Some("caption\u{0C}".to_string()),
+                        ..Default::default()
+                    },
+                    alt_text: Some("alt\u{7F}".to_string()),
+                }),
+            })
+            .expect("image should insert");
+
+        let Block::Table(table) = &document.sections[0].blocks[1] else {
+            panic!("table block should be preserved");
+        };
+        let Block::Paragraph(paragraph) = &table.rows[0].cells[0].blocks[0] else {
+            panic!("cell block should be a paragraph");
+        };
+        assert_eq!(paragraph.inlines[0].text, "celltext");
+        let Block::Image(image) = &document.sections[0].blocks[0] else {
+            panic!("image block should be first");
+        };
+        assert_eq!(image.alt_text.as_deref(), Some("alt"));
+        assert_eq!(image.presentation.caption.as_deref(), Some("caption"));
+    }
+
+    #[test]
+    fn note_comment_and_title_commands_strip_characters_forbidden_in_xml() {
+        let mut document = Document::new_untitled();
+        document.sections[0].blocks = vec![Block::Paragraph(Paragraph {
+            bookmark_id: None,
+            style: StyleId::from("body"),
+            format: Default::default(),
+            inlines: vec![Inline {
+                text: "Claim".to_string(),
+                marks: Vec::new(),
+                link: None,
+                comment_ids: vec!["cmt-claim".to_string()],
+                style: Default::default(),
+                field: None,
+                note_reference: None,
+                tracked_change: None,
+            }],
+        })];
+
+        document
+            .apply_command(DocumentCommand::UpdateTitle {
+                title: "Report\u{0C}".to_string(),
+            })
+            .expect("title should update");
+        document
+            .apply_command(DocumentCommand::InsertNote {
+                section_index: 0,
+                block_index: 0,
+                inline_index: 1,
+                id: "note-source".to_string(),
+                kind: NoteKind::Footnote,
+                body: "Source\u{FFFF}".to_string(),
+                label: Some("1\u{0C}".to_string()),
+            })
+            .expect("note should insert");
+        document
+            .apply_command(DocumentCommand::AddComment {
+                id: "cmt-claim".to_string(),
+                author: Some("Local\u{0C}User".to_string()),
+                body: "Check\u{7F}wording".to_string(),
+            })
+            .expect("comment should add");
+
+        assert_eq!(document.meta.title, "Report");
+        assert_eq!(document.notes["note-source"].body, "Source");
+        let Block::Paragraph(paragraph) = &document.sections[0].blocks[0] else {
+            panic!("block should remain a paragraph");
+        };
+        assert_eq!(paragraph.inlines[1].text, "1");
+        assert_eq!(document.comments["cmt-claim"].body, "Checkwording");
+        assert_eq!(document.comments["cmt-claim"].author, "LocalUser");
     }
 
     #[test]
@@ -3510,9 +5011,18 @@ mod tests {
     }
 
     #[test]
+    fn undo_ids_stop_before_wrapping() {
+        let counter = AtomicU64::new(u64::MAX - 1);
+        assert_eq!(reserve_undo_id(&counter), Some(u64::MAX - 1));
+        assert_eq!(reserve_undo_id(&counter), None);
+        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
+    }
+
+    #[test]
     fn undo_history_is_capped_and_remains_usable() {
         let mut document = Document::new_untitled();
         let mut undo = UndoStack::default();
+        let mut oldest_id = None;
         for index in 0..(MAX_UNDO_ENTRIES + 25) {
             let block_index = document.sections[0].blocks.len();
             undo.apply(
@@ -3524,13 +5034,57 @@ mod tests {
                 },
             )
             .expect("insert should apply");
+            if index == 0 {
+                oldest_id = undo.history_entries().next().map(|entry| entry.id);
+            }
         }
-        assert!(undo.past.len() <= MAX_UNDO_ENTRIES);
+        assert_eq!(undo.past.len(), MAX_UNDO_ENTRIES);
 
         let snapshot = document.clone();
-        undo.undo(&mut document).expect("undo within window");
-        undo.redo(&mut document).expect("redo within window");
+        assert!(!undo.restore_history(&mut document, oldest_id.unwrap()));
         assert_eq!(document, snapshot);
+
+        let newest_id = undo.history_entries().next().unwrap().id;
+        undo.undo(&mut document).expect("undo within window");
+        assert!(!undo.restore_history(&mut document, newest_id));
+        undo.redo(&mut document).expect("redo within window");
+        assert_ne!(undo.history_entries().next().unwrap().id, newest_id);
+        assert!(!undo.restore_history(&mut document, newest_id));
+        assert_eq!(document, snapshot);
+    }
+
+    #[test]
+    fn restoring_a_snapshot_is_one_edit_and_discards_the_old_redo_branch() {
+        let mut document = Document::new_untitled();
+        document.meta.modified_at = Timestamp::UNIX_EPOCH;
+        document.sections[0].blocks = vec![body_paragraph("Historical version")];
+        let original = document.clone();
+        let mut undo = UndoStack::default();
+        for title in ["Second version", "Third version"] {
+            undo.apply(
+                &mut document,
+                DocumentCommand::UpdateTitle {
+                    title: title.into(),
+                },
+            )
+            .unwrap();
+        }
+
+        undo.undo(&mut document).unwrap();
+        let before_restore = document.clone();
+        let original_id = undo.history_entries().next().unwrap().id;
+        assert!(undo.restore_history(&mut document, original_id));
+        let restored = document.clone();
+        assert!(restored.meta.modified_at > original.meta.modified_at);
+        document.meta.modified_at = original.meta.modified_at;
+        assert_eq!(document, original);
+        document = restored.clone();
+
+        assert_eq!(undo.redo(&mut document), Err(DocumentError::NothingToRedo));
+        undo.undo(&mut document).unwrap();
+        assert_eq!(document, before_restore);
+        undo.redo(&mut document).unwrap();
+        assert_eq!(document, restored);
     }
 
     #[test]

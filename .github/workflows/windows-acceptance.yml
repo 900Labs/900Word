@@ -1,0 +1,64 @@
+name: Windows acceptance
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  push:
+    branches: [codex/sprint-082-windows-acceptance]
+    paths: ['apps/**', 'crates/**', 'Cargo.*', 'package*.json', '.github/workflows/windows-acceptance.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  webview2:
+    name: Native editing workflow / Windows
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache/restore@v6
+        id: cache
+        with:
+          path: target/debug
+          key: windows-native-${{ hashFiles('Cargo.lock') }}
+          restore-keys: windows-native-
+      - run: npm ci
+      - run: npm run build
+      - name: Record the test environment
+        run: |
+          (Get-CimInstance Win32_OperatingSystem).Caption
+          [Environment]::OSVersion.Version
+          (Get-UICulture).Name
+          [Environment]::UserInteractive
+          rustc --version
+      - name: Build the native acceptance examples
+        id: build
+        run: cargo build --locked -p nine-hundred-word --features tauri/custom-protocol --example native_workflow --example native_print
+      - uses: actions/cache/save@v6
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: target/debug
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      - name: Edit, save, reopen and protect a generated draft
+        timeout-minutes: 3
+        run: cargo run --locked -p nine-hundred-word --features tauri/custom-protocol --example native_workflow
+      - name: Check and dismiss both native WebView2 print previews
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        timeout-minutes: 2
+        env:
+          WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: --force-renderer-accessibility
+        run: cargo run --locked -p nine-hundred-word --features tauri/custom-protocol --example native_print -- --auto-cancel
+      - name: Run the Windows workspace tests including file protection and print shortcut routing
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: cargo test --locked --workspace --features tauri/custom-protocol
