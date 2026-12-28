@@ -13,12 +13,22 @@
     }
   }
   const pages = [];
+  const printing = [];
+  const dismissed = [];
   if (!window.macSheetCheck) {
     document.addEventListener('load', event => {
       const frame = event.target;
       if (frame instanceof HTMLIFrameElement && frame.matches('.print-frame') &&
           frame.contentDocument?.URL === 'about:srcdoc') {
-        pages.push(frame.contentDocument.body.innerText.trim());
+        const doc = frame.contentDocument;
+        pages.push(doc.body.innerText.trim());
+        if (window.windowsCheck) {
+          // A loaded iframe can exist even when the browser blocks print().
+          // Observe the exact document chosen for printing, before it is removed.
+          const target = frame.contentWindow;
+          target.addEventListener('beforeprint', () => printing.push(doc.body.innerText.trim()));
+          target.addEventListener('afterprint', () => dismissed.push(doc));
+        }
       }
     }, true);
   }
@@ -40,12 +50,19 @@
         $('.file-menu .menu-button').click();
         await until('File menu', () => $('.glyph-print'));
         $('.glyph-print').closest('button').click();
-      } else {
+      } else if (window.windowsCheck !== 'manual') {
         window.dispatchEvent(new KeyboardEvent('keydown', {
           key: 'p', metaKey: !!window.macSheetCheck, ctrlKey: !window.macSheetCheck, bubbles: true, cancelable: true
         }));
       }
       await until('dismissal', () => window.cancelledSheet === index + 1 && idle());
+      if (window.windowsCheck) {
+        await until('missing WebView2 afterprint event', () => dismissed.length >= index + 1);
+        if (printing.length !== index + 1 || printing[index] !== expected ||
+            dismissed.length !== index + 1 || (index && dismissed[0] === dismissed[1])) {
+          throw new Error('WebView2 did not print the expected fresh document exactly once');
+        }
+      }
       if ($('.document-status')?.textContent !== 'Print requested') throw new Error('Print failed');
       if (!window.macSheetCheck && (pages.length !== index + 1 || pages[index] !== expected)) {
         throw new Error('Print frame did not contain the current draft');
@@ -54,7 +71,8 @@
         throw new Error('Cancel changed the draft');
       }
     }
-    await done({ ok: true, cancelled: 2, draftPreserved: true, pageTextVerified: true });
+    await done({ ok: true, cancelled: 2, draftPreserved: true, pageTextVerified: true,
+      ...(window.windowsCheck && { mode: window.windowsCheck, beforePrint: printing, afterPrint: dismissed.length }) });
   } catch (error) {
     await done({ ok: false, error: String(error), status: $('.document-status')?.textContent });
   }

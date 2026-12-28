@@ -25,7 +25,8 @@ jobs:
           node-version: 24
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v6
+      - uses: actions/cache/restore@v6
+        id: cache
         with:
           path: target/debug
           key: windows-native-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
@@ -39,7 +40,22 @@ jobs:
           Get-UICulture
           rustc --version
       - name: Build the native acceptance examples
+        id: build
         run: cargo build --locked -p nine-hundred-word --features tauri/custom-protocol --example native_workflow --example native_print
+      - uses: actions/cache/save@v6
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: target/debug
+          key: ${{ steps.cache.outputs.cache-primary-key }}
       - name: Edit, save, reopen and protect a generated draft
         timeout-minutes: 3
         run: .\target\debug\examples\native_workflow.exe
+      - name: Check and dismiss both native WebView2 print previews
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        timeout-minutes: 2
+        env:
+          WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: --force-renderer-accessibility
+        run: .\target\debug\examples\native_print.exe --auto-cancel
+      - name: Check Windows document replacement and blocked saves
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: cargo test --locked -p nine-hundred-word --lib --features tauri/custom-protocol windows_save_

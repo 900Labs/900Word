@@ -64,6 +64,14 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSSavePanel",
 ] }
 
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.61.3", features = [
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+] }
+
 [dev-dependencies]
 tempfile.workspace = true
 zip.workspace = true

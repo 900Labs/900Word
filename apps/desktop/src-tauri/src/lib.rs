@@ -4367,6 +4367,127 @@ mod tests {
         assert_eq!(mode, 0o400);
     }
 
+    #[cfg(windows)]
+    mod windows_save {
+        use super::*;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const EDITED_TEXT: &str = "Updated generated draft 雪";
+
+        fn edited_draft(root: &Path) -> (PathBuf, DocumentSession, Vec<u8>) {
+            let folder = root.join("Generated drafts Café");
+            fs::create_dir(&folder).expect("temporary Unicode folder should be writable");
+            let path = folder.join("Sample résumé 雪.odt");
+            let path = validate_path(path.to_str().expect("UTF-8 test path"), "odt")
+                .expect("generated Windows ODT path should validate");
+            let mut original = Document::new_untitled();
+            original.sections[0].blocks[0] = paragraph_block("Original generated draft");
+            write_document_to_path(&original, &path).expect("original ODT should save");
+            let original_bytes = fs::read(&path).expect("original bytes should be readable");
+
+            let mut session = DocumentSession::default();
+            session
+                .open_odt(path.clone())
+                .expect("original ODT should open");
+            session
+                .apply_commands(vec![DocumentCommand::ReplaceBlock {
+                    section_index: 0,
+                    block_index: 0,
+                    block: paragraph_block(EDITED_TEXT),
+                }])
+                .expect("open ODT should accept an edit");
+            assert!(session.dirty);
+            (path, session, original_bytes)
+        }
+
+        fn assert_failed_save_preserved_draft(
+            session: &DocumentSession,
+            path: &Path,
+            original_bytes: &[u8],
+        ) {
+            assert!(session.dirty);
+            assert_eq!(session.current_path.as_deref(), Some(path));
+            assert_eq!(
+                session.document.sections[0].blocks,
+                vec![paragraph_block(EDITED_TEXT)]
+            );
+            assert_eq!(
+                fs::read(path).expect("original should remain readable"),
+                original_bytes
+            );
+            assert_eq!(
+                regular_files_in(path.parent().unwrap()),
+                vec![path.to_owned()]
+            );
+        }
+
+        #[test]
+        fn windows_save_replaces_existing_document() {
+            let root = tempfile::tempdir().expect("temporary root should be created");
+            let (path, mut session, original_bytes) = edited_draft(root.path());
+            let state = session
+                .save_odt(path.clone(), &root.path().join("recovery"))
+                .expect("Save should replace the existing ODT");
+
+            assert!(state.has_current_path);
+            assert!(!state.dirty);
+            assert_eq!(session.current_path.as_deref(), Some(path.as_path()));
+            assert_ne!(
+                fs::read(&path).expect("replaced bytes should be readable"),
+                original_bytes
+            );
+            let reopened = DocumentSession::default()
+                .open_odt(path)
+                .expect("replaced ODT should reopen");
+            assert_eq!(
+                reopened.sections[0].blocks,
+                vec![paragraph_block(EDITED_TEXT)]
+            );
+        }
+
+        #[test]
+        fn windows_save_rejects_read_only_target() {
+            let root = tempfile::tempdir().expect("temporary root should be created");
+            let (path, mut session, original_bytes) = edited_draft(root.path());
+            let original_permissions = fs::metadata(&path).unwrap().permissions();
+            let mut readonly_permissions = original_permissions.clone();
+            readonly_permissions.set_readonly(true);
+            fs::set_permissions(&path, readonly_permissions)
+                .expect("set Windows read-only attribute");
+
+            let result = session.save_odt(path.clone(), &root.path().join("recovery"));
+            let still_readonly = fs::metadata(&path).unwrap().permissions().readonly();
+            fs::set_permissions(&path, original_permissions)
+                .expect("restore test file attributes for cleanup");
+            assert_eq!(
+                result.expect_err("read-only target should reject Save"),
+                "target document is read-only"
+            );
+            assert!(still_readonly);
+            assert_failed_save_preserved_draft(&session, &path, &original_bytes);
+        }
+
+        #[test]
+        fn windows_save_rejects_target_open_without_delete_sharing() {
+            const FILE_SHARE_READ: u32 = 0x0000_0001;
+            const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+
+            let root = tempfile::tempdir().expect("temporary root should be created");
+            let (path, mut session, original_bytes) = edited_draft(root.path());
+            let locked = OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .open(&path)
+                .expect("open the target without FILE_SHARE_DELETE");
+
+            session
+                .save_odt(path.clone(), &root.path().join("recovery"))
+                .expect_err("target without delete sharing should reject Save");
+            assert_failed_save_preserved_draft(&session, &path, &original_bytes);
+            drop(locked);
+        }
+    }
+
     #[test]
     fn settings_never_enable_telemetry() {
         let settings = sanitize_settings(Settings {
